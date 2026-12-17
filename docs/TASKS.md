@@ -1,99 +1,133 @@
 # TASKS: spock
 
-One task per engineer session, in order. Design is in TRD.md.
+One task per engineer session, in order. Design is in TRD.md; ids refer to PRD.md.
 
-Every task is done when, in addition to its own checks:
+Every task is done when, besides its own checks:
 - `cargo fmt --check` passes;
 - `cargo clippy --all-targets -- -D warnings` passes;
 - `cargo test` passes;
-- new tests use a temp warehouse and no network.
+- tests use temp `file://` indexes and no network, unless the task says otherwise.
 
 ## Phase 1: core (local filesystem)
 
-### P1.1 Crate, schemas, table open/create
-- Does: crate `spock` (lib + bin), dependencies pinned as in the TRD. Iceberg and Tantivy schemas, `Doc`, `Doc`s → Arrow `RecordBatch`. `SpockCatalog` (SqlCatalog on SQLite + its pool). `create_table` / `open_table` with the TRD's table properties. Data path ↔ index path helpers. A file name generator that returns `<uuid>.parquet`.
-- Files: `Cargo.toml`, `src/lib.rs`, `src/config.rs`, `src/schema.rs`, `src/catalog.rs`, `src/table.rs`, `tests/table.rs`.
-- Done when: tests show that create then open in a second `SpockCatalog` returns the same schema and properties; creating twice is an error; `index_dir(data_path)` round-trips.
+### P1.1 Store, iceberg IO, root CAS, namespaces
+- **Does:**
+  - `Store` over opendal `fs`, with a counting layer, range and suffix reads, conditional PUT, delimited list;
+  - the local CAS (lock file + compare + rename);
+  - spock `StorageFactory` for iceberg `FileIO`;
+  - `root.json` read, create and CAS;
+  - root / namespace / index addressing and listing;
+  - `SpockCatalog`, the iceberg `Catalog` impl over the root CAS.
+- **Files:** `Cargo.toml` (features `server`, `bench`), `src/lib.rs`, `src/storage/{store,local_cas,iceberg_io}.rs`, `src/catalog/{root,namespace,catalog}.rs`, `tests/catalog.rs`.
+- **Done when** tests show that:
+  - two commits from the same base give one success and one `Conflict`;
+  - the same holds for several OS processes racing on one fs root, with no lost commit;
+  - creating an existing index fails;
+  - listing returns the namespaces and indexes created;
+  - a crate `Transaction` (set a property) commits through `SpockCatalog`;
+  - the counters see every metadata read.
 
-### P1.2 Writer: one commit
-- Does: `Writer` with `add` and `commit(offset)`. Streams rows to Parquet in `batch_rows` batches, indexes them with `pos`, rolls at `file_docs`. Commits with fast append, snapshot properties and the offset property in one transaction. `resume_offset`.
-- Files: `src/writer.rs`, `tests/writer.rs`.
-- Done when: tests show that after a commit of 2.5 × `file_docs` docs:
-  - the snapshot has 3 data files, each with an index directory;
-  - the Iceberg row count equals the doc count;
-  - for sampled docs, the Tantivy `pos` points at the same `id` in Parquet;
-  - `resume_offset` returns the committed offset;
-  - files written but not committed are not in any snapshot (AC1).
+### P1.2 Schema and batches
+- **Does:** Tantivy schema and analyzer; JSONL and `_bulk` parsing; whole-file validation with line numbers; the last-wins plan (pass 1).
+- **Files:** `src/format/schema.rs`, `src/ingest/{batch,plan}.rs`, `fixtures/batches/*`, `tests/batch.rs`.
+- **Done when:**
+  - each invalid fixture fails with the expected line number;
+  - each `_bulk` fixture yields the same ops as its JSONL twin;
+  - the plan keeps only each id's last line (AC1, AC10 bulk part).
 
-### P1.3 Reader: pinned search with global BM25
-- Does: `Reader::open`, `at`, `refresh`. Plans files for the pinned snapshot, keeps open indexes keyed by path, `GlobalStats`, per-index search on blocking threads, top-k merge with the tie-break. `Hit` with stored fields.
-- Files: `src/reader.rs`, `tests/reader.rs`.
-- Done when: tests show that:
-  - the same corpus in 1 file vs 8 files gives equal scores and equal top-10 up to ties (AC4);
-  - a reader pinned before an append returns unchanged results after it (AC3, append part);
-  - a phrase query matches only adjacent terms.
+### P1.3 Segment build and Puffin file
+- **Does:** build one merged segment from a stream of docs in a temp dir; write it as `*.seg.puffin` with the segment meta and the recorded hotcache.
+- **Files:** `src/format/segment.rs`, `tests/segment.rs`.
+- **Done when** tests show that:
+  - the Puffin footer lists every segment file;
+  - the hotcache covers every range read by open + searcher + probe term lookups (a reopen from it makes no other reads);
+  - peak heap stays near `heap_mib` for a 50k-doc build.
 
-### P1.4 Reader: date filter and row fetch
-- Does: `date_range` → Iceberg predicate for planning + Tantivy range query. `fetch_rows` → Parquet `RowSelection` by position, grouped by file.
-- Files: `src/reader.rs`, `tests/reader_filter.rs`.
-- Done when: tests show that:
-  - with files over disjoint date ranges, a narrow range plans only the matching files;
-  - filtered hits all fall in the range and equal the unfiltered hits restricted to it;
-  - fetched rows equal the written docs.
+### P1.4 Snapshots and deletion vectors
+- **Does:** DV framing and `*.dv.puffin` files; Append, Overwrite and Replace v3 snapshots with row lineage; the one-DV-per-segment union rule.
+- **Files:** `src/format/dv.rs`, `src/table/snapshot.rs`, `tests/snapshot.rs`.
+- **Done when** tests show that, after Append → Overwrite → Overwrite on the same segment → Replace:
+  - `plan_files` returns the expected segments, each with exactly its current DV;
+  - DVs round-trip;
+  - `next_row_id` advances by the added docs.
 
-### P1.5 Concurrent writers
-- Does: harden the writer for parallel commits (retry properties, per-writer offsets). Test helper that runs N writers in separate tasks, each with its own `SpockCatalog`.
-- Files: `src/writer.rs`, `tests/concurrency.rs`.
-- Done when: a test with 4 writers × 5 commits shows that every doc is searchable at head, there are 20 snapshots, each writer's offset is its last one, and no `id` is duplicated (AC2).
+### P1.5 Reader: snapshot directory, query, get
+- **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json` and `.del`), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
+- **Files:** `src/index/directory.rs`, `src/query/{search,get}.rs`, `src/reader.rs`, `tests/reader.rs`.
+- **Done when** tests show that:
+  - 3 segments with DVs give the same top 10 and scores as one in-memory Tantivy index over the live docs (G16 initial case);
+  - deleted docs never appear;
+  - a view pinned to an old snapshot is unchanged by later commits.
 
-### P1.6 Replace commit
-- Does: `commit_replace` (manifest, manifest list, snapshot, metadata, `swap_metadata`) with `Conflict` and `Gone`.
-- Files: `src/replace.rs`, `src/catalog.rs`, `tests/replace.rs`.
-- Done when: tests show that:
-  - replacing files A and B with C gives a head whose scan has the same rows, operation `Replace`, and a readable parent snapshot;
-  - a stale base returns `Conflict`;
-  - removing a file that is not live returns `Gone`;
-  - a fast append after the Replace keeps all rows.
+### P1.6 Writer
+- **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, DVs, commit, conflict rebase, exit code 3), and the library `Writer`.
+- **Files:** `src/writer.rs`, `tests/writer.rs`.
+- **Done when** tests show that:
+  - a failure injected at each step before the commit leaves readers on the old snapshot (AC2);
+  - two writers racing end in batch-id order or "lost race", with no lost or duplicate id (AC3);
+  - after a change batch, updated ids return only the new version and deleted ids nothing (AC4);
+  - re-running a failed batch gives the same docs.
 
-### P1.7 Maintainer: compact
-- Does: bin planning, rewrite of each bin into one data file + index, Replace commit with rebase on `Conflict` and cleanup on `Gone`.
-- Files: `src/maintainer.rs`, `tests/compact.rs`.
-- Done when: tests show that:
-  - 20 small files become `ceil(total / target)` files, and top-10 and scores are unchanged (AC5);
-  - a writer committing during compaction keeps its rows;
-  - two compactions started on the same head end with every row present exactly once.
+### P1.7 Cold-read path
+- **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
+- **Files:** `src/index/{directory,cache}.rs`, `src/query/search.rs`, `src/reader.rs`, `tests/cold.rs`.
+- **Done when** tests show that:
+  - a fresh view's open plus first query take ≤ 5 + 3 rounds, and the sync search step makes no reads;
+  - a repeated query makes no reads;
+  - a following reader switches to a new snapshot within `reload_secs` while a request in flight finishes on the old one.
 
-### P1.8 Maintainer: expire and orphans
-- Does: `reach(snapshots)`, `expire(older_than, retain_last)` with file deletion, `orphans(grace)` over `data/`, `index/` and `metadata/`.
-- Files: `src/reach.rs`, `src/maintainer.rs`, `tests/expire.rs`.
-- Done when: tests show that:
-  - after compact + expire, the replaced files and indexes are gone and every file kept snapshots reference exists (AC6);
-  - a reader pinned to a kept snapshot still returns results;
-  - an uncommitted writer's files are removed by `orphans` after the grace period and kept before it (AC1).
+### P1.8 Maintainer: merge
+- **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict.
+- **Files:** `src/maintainer/merge.rs`, `tests/merge.rs`.
+- **Done when** tests show that:
+  - after a merge, top 10 and scores equal the single-index reference exactly (G16 merged case);
+  - a writer committing during a merge loses nothing (AC7);
+  - deleted docs are gone from the merged segment.
 
-### P1.9 CLI and end-to-end test
-- Does: `spock init | write | search | compact | expire | orphans | info`. `write` reads JSONL (`{id, title, body, date}`) from a file or stdin. `search` prints hits as JSON lines. `info` prints snapshots, file counts and bytes for data, index and metadata.
-- Files: `src/main.rs`, `tests/cli.rs`.
-- Done when: an end-to-end test runs the binary through init → 3 writes → search → compact → expire → orphans → search with identical results, and `info` matches the expected counts.
+### P1.9 Maintainer: expire and gc
+- **Does:** expire through `SpockCatalog`, reachability, deletion of unreachable files, and gc over a LIST with grace.
+- **Files:** `src/maintainer/{expire,gc}.rs`, `tests/expire.rs`.
+- **Done when** tests show that:
+  - after load → change → merge → expire → gc, every file a kept snapshot references exists, and leftovers of a failed writer and a losing committer's metadata file are removed after the grace period but not before (AC8);
+  - a view on a kept snapshot still answers.
+
+### P1.10 CLI and end-to-end test
+- **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.
+- **Files:** `src/bin/spock.rs`, `tests/cli.rs`.
+- **Done when** an end-to-end test runs the binary through create → load → change batch → query → merge → expire → gc → query with the expected results, and `ls` and `info` match.
 
 ## Phase 2: utilities
 
-### P2.1 Dataset loader
-- Does: `spock load --dataset w1m|pmc --input <file.jsonl.gz>`. Streams gzip JSONL, parses W1M and PMC dates, skips non-upsert lines, commits every `commit_docs`, resumes from the writer offset. `--limit`.
-- Files: `src/load.rs`, `src/main.rs`, `tests/load.rs`.
-- Done when: a test on a small gzip fixture of both formats, stopped after the first commit and restarted, ends with row count = input upserts and no duplicate `id` (AC7).
+### P2.1 S3
+- **Does:** `s3://` roots: opendal `s3` config, multipart upload, root CAS with `If-Match` and creation with `If-None-Match: *`, region and credentials from the environment.
+- **Files:** `src/storage/store.rs`, `src/catalog/root.rs`, `tests/s3.rs` (runs only with `SPOCK_S3_TEST_URL`).
+- **Done when:**
+  - the P1.10 flow passes on a real S3 prefix with the same results as `file://` (AC9);
+  - a two-writer race on S3 gives one `Conflict` (412).
 
-### P2.2 Bench harness
-- Does: `spock bench --phases ... --out <dir> --run-id <id>`. Phases: `load` (B1, AC8), `writers` (B2), `query` (B3, B7), `fanout` (B4), `cold` (B5), `filter` (B6), `storage` (B8), `maintain` (B9). Per-phase JSON with options, host, git commit, percentiles and peak RSS. Skips completed phases; `load` resumes.
-- Files: `src/bench/*.rs`, `src/main.rs`, `tests/bench_smoke.rs`.
-- Done when: a smoke test runs every phase on a 2,000-doc fixture; a rerun with the same run id skips all phases.
+### P2.2 OpenSearch query DSL in the library
+- **Does:** `query/opensearch.rs` (request parsing, translation, response types, error shapes); `query --dsl <file>`.
+- **Files:** `src/query/opensearch.rs`, `src/bin/spock.rs`, `tests/opensearch.rs`.
+- **Done when** every clause in the TRD table is covered, and unknown clauses give `parsing_exception`.
 
-### P2.3 S3 storage
-- Does: `s3://` warehouses via `iceberg-storage-opendal`. Index upload before commit; reader index cache on local disk; `orphans` listing through opendal.
-- Files: `src/table.rs`, `src/writer.rs`, `src/reader.rs`, `src/maintainer.rs`, `tests/s3.rs` (ignored unless `SPOCK_S3_TEST_URI` is set).
-- Done when: the P1.9 end-to-end flow passes against a real S3 prefix with `SPOCK_S3_TEST_URI` set.
+### P2.3 Server
+- **Does:** `spock serve --root <url> --namespace <ns>` (feature `server`): axum routes for the OpenSearch subset, `/{index}` resolved inside the namespace, indexes opened lazily and following their roots.
+- **Files:** `src/server/*.rs`, `src/bin/spock.rs`, `fixtures/opensearch/*`, `tests/server.rs`.
+- **Done when:**
+  - the fixture requests return the expected shapes and status codes (AC10);
+  - an index outside the namespace returns 404;
+  - `cargo build` without the feature pulls in no axum.
 
-### P2.4 EC2 bench runner
-- Does: scripts to build on a spot instance, run `spock bench` with a run id, sync results to S3 after each phase, and resume after an interruption. Plus a cleanup script.
-- Files: `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
-- Done when: `shellcheck` passes, and a run interrupted mid-load and restarted produces the same per-phase files as an uninterrupted run.
+### P2.4 Bench harness
+- **Does:**
+  - `spock-bench` (feature `bench`) `--root <url> --namespace <ns> --data $SPOCK_DATA --phases ... --out <dir> --run <id>`, with the TRD phases;
+  - per-phase JSON with percentiles, rounds, requests, bytes and peak RSS;
+  - resume by skipping phases that have a file;
+  - a `parity` phase against an in-memory Tantivy index.
+- **Files:** `src/bench/*.rs`, `src/bin/spock-bench.rs`, `tests/bench_smoke.rs`.
+- **Done when** a smoke run on a 2,000-doc fixture writes every phase, and a rerun with the same run id skips them all.
+
+### P2.5 EC2 runner
+- **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.
+- **Files:** `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
+- **Done when** `shellcheck` passes, and a run killed mid-phase and restarted finishes with the same phase files.

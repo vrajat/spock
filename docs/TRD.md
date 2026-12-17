@@ -1,189 +1,326 @@
 # TRD: spock
 
-Design for the PRD. Requirement ids (FR#, AC#, B#) refer to PRD.md.
+Design for PRD.md. Ids (G#, FR#, AC#) refer to it.
+
+## Summary
+
+| Decision | Choice |
+|---|---|
+| Index | One Iceberg v3 table under `<root-url>/<namespace>/<index>/`. No catalog service: `metadata/root.json` names the current metadata file, so the index is just an S3 prefix |
+| Namespace | A prefix that groups indexes (a tenant, an app). It has no metadata of its own |
+| Segment | One Tantivy segment = one Iceberg data file: a Puffin file whose blobs are the segment's files, a segment meta and a hotcache. Puffin because a data file must be one object in an Iceberg file format, and Puffin is the only one that holds arbitrary blobs with a range-readable footer |
+| Deletes | Iceberg v3 deletion vectors on the segment's data file (v3 stores DVs in Puffin files); DV position = Tantivy doc id |
+| Documents | Stored in the segment's doc store (`_source`); no Parquet |
+| Commit | Write `metadata/<uuid>.metadata.json`, then CAS `root.json` (S3 `If-Match`; on local fs, a lock file plus compare and rename). Winning the CAS is the commit |
+| Reader | A read-only Tantivy `Directory` over the snapshot: segment files map to Puffin blob ranges; `meta.json` and `.del` files are built in memory from Iceberg metadata. One `Searcher` spans all segments, so BM25 statistics cover the snapshot |
+| Cold reads | Open in 5 rounds: root → metadata → manifest list → manifests → segment suffixes (footer + hotcache) and DVs. Query: three async rounds (term blocks, postings, docs) |
+| Writer | Two passes over the batch; resolve ids against the head; one new segment per batch; DVs for replaced and deleted docs |
+| Maintainer | Tantivy merge of chosen segments, committed as a Replace snapshot; expire through the crate; gc by reachability plus grace |
+| IO | One counted opendal store per root (fs, S3); iceberg's `FileIO` runs on it through a spock `StorageFactory` |
+
+Java Iceberg's file-based (Hadoop) tables cannot read this layout. That is accepted, since Puffin segments already rule out reading the documents with other engines.
 
 ## Crates
 
-| Crate | Version | Used for |
+| Crate | Version | Use |
 |---|---|---|
-| `iceberg` | 0.11.0 | Table metadata, Parquet data file writer, fast append, scan planning, manifest read/write, expire snapshots |
-| `iceberg-catalog-sql` | 0.11.0 | Catalog on SQLite; no server |
-| `tantivy` | 0.27.0 | One index per data file |
-| `parquet`, `arrow-array`, `arrow-schema` | 58.4 (the line `iceberg` 0.11 pins) | Writer properties, row fetch by position |
-| `sqlx` | 0.8 (`sqlite`, `any`, `runtime-tokio`) | SQLite driver for the catalog; the maintainer's commit |
-| `tokio`, `futures`, `uuid`, `chrono`, `clap`, `serde_json`, `flate2` | current | Runtime, CLI, JSONL input |
+| `iceberg` | 0.11.0 (latest release) | Metadata, manifests, manifest lists, scan planning with deletes, Puffin, expire snapshots |
+| `tantivy` | 0.27.0, feature `quickwit` | Index, sstable term dictionary, async warm-up (`get_async`, `warm_postings`, `doc_async`) |
+| `tantivy-common` | 0.27.0 | `BitSet` for `.del` files |
+| `opendal` | 0.58 (`services-fs`, `services-s3`) | Range reads, conditional PUT (`if_match`, `if_not_exists`), delimited list, delete |
+| `roaring`, `crc32fast` | 0.11, 1 | Deletion vector bitmaps and framing |
+| `tokio`, `futures`, `serde_json`, `uuid`, `clap`, `flate2`, `arc-swap` | current | Runtime, CLI, input |
+| `axum` | current, feature `server` only | OpenSearch HTTP |
 
-`iceberg` 0.11.0 is the latest release (2026-11-03). Rust 1.95 or newer.
+Rust 1.95 or newer (iceberg's MSRV). The local CAS uses `std::fs::File::lock` (stable since 1.89).
 
-## What the spike proved
+## What the spikes proved
 
-The spike ran against a local warehouse with the versions above (code kept out of the repo). Each line is an observed result.
+Two spikes ran against local warehouses; the code is outside the repo. Each line is an observed result.
 
-| # | Check | Result | API used |
+| # | Check | Result | API |
 |---|---|---|---|
-| 1 | Local catalog without a server | Works | `SqlCatalogBuilder` + `LocalFsStorageFactory`, URI `sqlite:<path>?mode=rwc`, `SqlBindStyle::QMark`; `sqlx::any::install_default_drivers()` first |
-| 2 | Write path | Works | `ParquetWriterBuilder` → `RollingFileWriterBuilder` → `DataFileWriterBuilder::build(None)`, `write(RecordBatch)`, `close()` → `Vec<DataFile>` |
-| 3 | Concurrent fast append | 4 writers × 3 commits, each writer with its own catalog instance: 12 snapshots, 12 files, none lost | `Transaction::fast_append().add_data_files().set_snapshot_properties()`, `Transaction::commit` (retries `CatalogCommitConflicts` and re-applies the actions on the new head) |
-| 4 | Writer offset in the same commit | Each writer's last offset present after the concurrent run | `update_table_properties().set(..)` in the same `Transaction` as the append |
-| 5 | File pruning | `date`-style filter planned 2 of 12 files | `table.scan().snapshot_id(id).with_filter(pred).build()?.plan_files()` |
-| 6 | Multi-index BM25 | Scores over 12 per-file indexes equal a single index over the same docs; top-5 equal up to ties | `Searcher::search_with_statistics_provider` + a `Bm25StatisticsProvider` summing over all searchers |
-| 7 | Rewrite / replace action | **Not in the crate** (0.11.0 or `main`; only open PRs). Hand-built Replace snapshot works: 6 files → 1, rows unchanged, old snapshot still readable, later fast append rebases on it | `ManifestWriterBuilder::build_v2_data` with `add_file` / `add_existing_file` / `add_delete_file`; `ManifestListWriter::v2`; `Snapshot::builder`; `TableMetadataBuilder::new_from_metadata().add_snapshot().set_ref()`; `TableMetadata::write_to`; `MetadataLocation::with_next_version` |
-| 8 | Maintainer commit | CAS on the catalog row; of two maintainers on the same base, one wins and one gets a conflict | `UPDATE iceberg_tables SET metadata_location=?, previous_metadata_location=? WHERE … AND metadata_location=?` (the statement `SqlCatalog::update_table` runs) |
-| 9 | Expire snapshots | Works on metadata only: 15 → 2 snapshots; the files stay on disk | `Transaction::expire_snapshots().expire_older_than_ms().retain_last()` |
-| 10 | Puffin and statistics files | Write, read back, and set on a snapshot all work | `PuffinWriter`, `PuffinReader`, `update_statistics().set_statistics(StatisticsFile)` |
+| 1 | Rewrite/replace action in the crate | **Absent** in 0.11.0 and on `main` (open PRs only); `TableCommit`'s builder is crate-private | — |
+| 2 | Hand-built snapshot | Works for v2 (Replace) and v3 (Append, Overwrite with row lineage: `next_row_id` advanced to the doc count) | `ManifestWriterBuilder::build_v3_data` / `build_v3_deletes`, `add_file` / `add_existing_file` / `add_delete_file`; `ManifestListWriter::v3(.., first_row_id)`; `Snapshot::builder().with_row_range(..)`; `TableMetadataBuilder::new_from_metadata().add_snapshot().set_ref()`; `TableMetadata::write_to` |
+| 3 | Optimistic commit | Two committers on one base: one wins, one gets a conflict and can rebase | CAS on the metadata pointer |
+| 4 | Expire snapshots | Metadata only (15 → 2 snapshots); files stay | `Transaction::expire_snapshots()` |
+| 5 | Puffin data files | A Puffin file with `content = Data`, `file_format = Puffin` is planned like any data file | `DataFileBuilder`, `scan().plan_files()` |
+| 6 | Deletion vectors | A spec-framed `deletion-vector-v1` blob in a Puffin file is attached to its data file by planning, with `content_offset` and `content_size_in_bytes` | `FileScanTask::deletes()` |
+| 7 | Tantivy over Puffin blobs | Two segments from two Puffin files open as one index through a read-only `Directory` with an in-memory `meta.json`; `num_docs` = 9,450 as expected | `Index::open(dir)`, `ReloadPolicy::Manual` |
+| 8 | DV → Tantivy deletes | A `.del` file built from the DV (`write_alive_bitset` through `ManagedDirectory` over `RamDirectory`, for Tantivy's footer) hides deleted docs: 50 deleted ids found 0 times; 50 upserted ids found exactly once | `SegmentMeta.deletes` in `meta.json` |
+| 9 | Global BM25 | One `Searcher` over all segments; per-file indexes with summed statistics also matched a single index exactly | `Searcher`, `Bm25StatisticsProvider` |
+| 10 | Cold reads, W1M sample, 2 segments, no hotcache | Open: 55 range reads, 138 KB. First query: term blocks 20 reads, postings 1, sync search 1, docs 4. Warm repeat: 0 | counted range reads |
+| 11 | Hotcache | The open-time ranges are 50 ranges, 4 KB. Seeding them, a reopen made only 5 reads (2 footers, 2 segment metas, 1 DV) | — |
+| 12 | Merge order | Merging a batch's flushed segments does not keep insertion order (7 flushes → 1 segment, ids out of order) | — |
 
-Other facts that shape the design:
-- `FileIO` has no `list`. Orphan cleanup lists the table directory itself (`std::fs` locally; opendal on S3).
-- The core crate ships only local and memory storage. S3 needs `iceberg-storage-opendal` 0.11.0.
-- Fast append accepts only data files (`Only data content type is allowed for fast append`).
-
-## Decisions
-
-| Topic | Decision | Why |
-|---|---|---|
-| Catalog | `SqlCatalog` on SQLite at `<warehouse>/catalog.db` | No server; SQLite locking makes it safe across processes on one host |
-| Index granularity | One Tantivy index per data file | Data and index share a lifecycle: append adds both, compaction replaces both, expiry deletes both |
-| Snapshot ↔ index binding | Index path is a pure function of the data file path: `data/<uuid>.parquet` ↔ `index/<uuid>/` | A snapshot's file list is also its index list; no extra metadata to commit or keep consistent |
-| Index visibility | The index is complete and durable before the data file is committed | FR3: no snapshot can name a file without an index |
-| Doc → row | Tantivy stores `id`, `title` and a `pos` (row position in the file). `body` is indexed, not stored. Full rows come from Parquet by `(file, pos)` | Small stored fields; no copy of `body`; the row fetch is a real Iceberg read for B7 |
-| Scoring | Global BM25 statistics summed over the searched indexes | FR9; per-index statistics would rank documents differently depending on which file they landed in |
-| Filter | Iceberg predicate for file pruning, plus a Tantivy range query on `date` | Pruning is coarse (column bounds per file); Tantivy makes it exact |
-| Replace commit | spock builds the manifest, manifest list, snapshot and metadata itself, then CAS-swaps the catalog row | The crate has no rewrite action and `TableCommit`'s builder is crate-private |
-| Puffin | Not used in phase 1 | Tantivy reads a directory of files by mmap; per-file directories need no container |
-| Deletes | Not supported | No delete-file commit in the crate; see PRD "Left for later" |
+Consequences:
+- No external row mapping may rely on doc order (#12). spock maps nothing outside the segment: DV positions come from Tantivy doc ids directly.
+- The crate's DV codec is private, so spock writes and reads the DV framing itself (#6, #8).
+- `FileIO` has no `list`, so gc and namespace listing go through opendal.
+- **Conditional writes in opendal 0.58** (checked in source, not yet against S3):
+  - The `s3` service supports `write_with_if_match` (it sends `If-Match` on PUT) and `write_with_if_not_exists`.
+  - The `fs` service supports only `if_not_exists`, so spock adds its own local CAS (below).
 
 ## Repo layout (root of vrajat/spock)
 
+Layers at the bottom, roles on top. Roles depend on layers, never the reverse.
+
 ```
-Cargo.toml
+Cargo.toml            features: server (axum), bench
 src/
   lib.rs
-  main.rs          CLI (clap): init, write, search, compact, expire, orphans, info; later load, bench
-  config.rs        TableConfig: warehouse path, table ident, writer and reader knobs
-  schema.rs        Iceberg schema, Tantivy schema, Doc, Arrow batch building
-  table.rs         open/create table, paths (data file ↔ index dir), file name generator
-  catalog.rs       SpockCatalog: SqlCatalog + SQLite pool; swap_metadata (CAS)
-  writer.rs        Writer
-  reader.rs        Reader, GlobalStats, Hit
-  replace.rs       Build and commit a Replace snapshot
-  maintainer.rs    compact, expire, orphans
-  reach.rs         Set of files reachable from a set of snapshots
-tests/             one file per role plus an end-to-end CLI test
-docs/              PRD.md, TRD.md, TASKS.md
+  storage/
+    store.rs          opendal operator, request counting, range/suffix reads, conditional PUT, list, delete
+    local_cas.rs      lock file + compare + rename, for fs roots
+    iceberg_io.rs     StorageFactory/Storage for iceberg FileIO over Store
+  catalog/
+    root.rs           root.json read and CAS
+    namespace.rs      root URL / namespace / index addressing, delimited listing
+    catalog.rs        SpockCatalog: iceberg Catalog impl over root.rs
+  format/
+    schema.rs         Tantivy schema, analyzer, document type
+    segment.rs        build a segment; Puffin file with segment meta and hotcache
+    dv.rs             DV framing, Puffin DV files, DV → .del bytes
+  table/
+    snapshot.rs       append / overwrite / replace snapshot builders
+  index/
+    directory.rs      SnapshotDirectory: Tantivy Directory over one snapshot
+    cache.rs          hotcache, block cache (memory LRU, optional disk)
+  query/
+    search.rs         query rounds, filters, top k
+    get.rs            get by id
+    opensearch.rs     OpenSearch query DSL → Tantivy query; request and response types
+  ingest/
+    batch.rs          JSONL and _bulk parsing, validation
+    plan.rs           last-wins plan (pass 1)
+  writer.rs
+  reader.rs           Reader, View, follow root
+  maintainer/
+    merge.rs  expire.rs  gc.rs
+  server/             feature "server": axum, OpenSearch HTTP
+  bench/              feature "bench": phases, reports
+  bin/
+    spock.rs          CLI
+    spock-bench.rs    required-features = ["bench"]
+tests/
+fixtures/             batches, _bulk twins, OpenSearch requests and responses
+docs/
 ```
 
-One crate, library plus one binary `spock`. Every role is a library type the CLI wraps.
-
-## On-disk layout
+## Addressing and object layout
 
 ```
-<warehouse>/
-  catalog.db                           SqlCatalog tables (iceberg_tables, iceberg_namespace_properties)
-  <namespace>/<table>/
-    metadata/  NNNNN-<uuid>.metadata.json, snap-*.avro (manifest lists), *-m*.avro (manifests)
-    data/      <uuid>.parquet
-    index/     <uuid>/meta.json, <segment>.{idx,term,pos,store,fast,fieldnorm}
+<root-url>/                          file:///… or s3://bucket/prefix
+  <namespace>/                       [a-z0-9_-]{1,64}
+    <index>/                         [a-z0-9_-]{1,64}
+      metadata/
+        root.json                    {version, metadata_location}; CAS target
+        root.json.lock               local fs only
+        <uuid>.metadata.json         table metadata, one per commit attempt
+        snap-<id>-<uuid>.avro        manifest lists
+        <uuid>-m{0,1}.avro           data and delete manifests
+      data/
+        <uuid>.seg.puffin            one Tantivy segment
+        <uuid>.dv.puffin             deletion vectors of one commit
 ```
 
-- Table format v2, unpartitioned.
-- Default table ident `spock.docs`; the CLI takes `--warehouse` (env `SPOCK_WAREHOUSE`) and `--table`.
-- Table properties set at `init`: `spock.index-format=1`, `commit.retry.num-retries=20`, `commit.retry.min-wait-ms=20`, `commit.retry.max-wait-ms=2000`, `commit.retry.total-timeout-ms=300000`.
+- **Namespace:** only a prefix.
+  - It gives per-tenant IAM policies, listing, cost reports and bulk delete.
+  - List namespaces = delimited LIST of `<root-url>/`. List indexes = delimited LIST of `<root-url>/<ns>/`, keeping entries that have `metadata/root.json`.
+- **Addressing:**
+  - CLI: `--root <url> --namespace <ns> --index <name>` (env `SPOCK_ROOT`, `SPOCK_NAMESPACE`), or `--index-url <url>` for one index.
+  - Library: `Root::open(url)?.namespace(ns)?.index(name)?` → `IndexRef`, which the roles take.
+- **Table:** format v3, unpartitioned. Schema `id`, `title`, `body`, `url` (strings) describes the documents; nothing reads segments through it.
+- **Table properties:** `spock.format=1`, `spock.analyzer=default-v1`, `spock.last-batch-id`.
+- **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`.
 
-## Schemas
+### Segment file (`*.seg.puffin`)
 
-| Field | Iceberg (id) | Tantivy |
+| Order | Blob type | Content |
 |---|---|---|
-| `id` | string, required (1) | `STRING | STORED` |
-| `title` | string, required (2) | `TEXT | STORED` (positions on) |
-| `body` | string, required (3) | `TEXT` (positions on, not stored) |
-| `date` | date, optional (4) | `i64` days since epoch, `INDEXED | FAST` |
-| `pos` | — | `u64`, `FAST | STORED`: row position in the data file |
+| 1..n | `spock-tantivy-file-v1`, property `file` | One Tantivy segment file each (`<seg>.term`, `.idx`, `.pos`, `.store`, `.fast`, `.fieldnorm`), Tantivy footer included |
+| n+1 | `spock-segment-meta-v1` | Segment id, `max_doc`, Tantivy schema and index settings (JSON) |
+| n+2 | `spock-hotcache-v1` | Sorted `(file, offset, length)` entries plus bytes |
+| — | Puffin footer | Uncompressed |
 
-## Writer
+- **Hotcache:** every range that `Index::open`, `reader()` and `searcher()` read, plus `get_async` of one probe term per indexed field, plus all `.fieldnorm` bytes. Fieldnorms are 1 byte per doc per text field.
+- **Data file entry:** `content = Data`, `file_format = Puffin`, `record_count = max_doc`.
+- **First read:** one suffix GET of `first_read` bytes (default 1 MiB) gets the footer, meta and hotcache. If they are larger, a second GET reads the rest.
 
-`Writer::new(table, WriterConfig { writer_id, file_docs, index_heap_bytes, batch_rows })`; `add(Doc)`; `commit(offset) -> SnapshotId`.
+### Deletion vectors (`*.dv.puffin`)
 
-1. On the first `add` after a commit, pick a `uuid`. Open a `DataFileWriter` whose file name generator returns exactly `<uuid>.parquet` (one file, `target_file_size = usize::MAX`), and a Tantivy `IndexWriter` at `index/<uuid>/` with `index_heap_bytes`.
-2. `add` appends the doc to an Arrow row buffer and to the `IndexWriter` with `pos = rows so far in this file`. When the buffer reaches `batch_rows`, it goes to the Parquet writer as one `RecordBatch`. Memory is the row buffer, the Parquet row group and the index heap (FR5).
-3. At `file_docs`, roll: flush the buffer, close the Parquet file, `IndexWriter::commit()` then `wait_merging_threads()`, and start the next file.
-4. `commit(offset)`: roll the open file, then one `Transaction`:
-   - `fast_append().add_data_files(files)` with snapshot properties `spock.writer-id` and `spock.docs`;
-   - `update_table_properties().set("spock.writer.<id>.offset", offset)`.
-5. `Transaction::commit` retries conflicts with the table's retry properties. On a conflict it reloads the head and re-applies both actions, so the writer never conflicts with another writer or with the maintainer.
-6. If the commit fails for good, the files stay as orphans for `orphans` to remove.
+- One blob per touched segment, type `deletion-vector-v1`, properties `referenced-data-file` and `cardinality`.
+- Framing per the Iceberg spec: big-endian length, magic `D1 D3 39 64`, portable 64-bit roaring bitmap, big-endian CRC-32.
+- **Entry:** `content = PositionDeletes`, `file_format = Puffin`, `referenced_data_file`, `content_offset`, `content_size_in_bytes`, `record_count` = cardinality.
+- **One DV per segment per snapshot:** a new DV is the union with the old one, and the old entry is removed in the same snapshot.
 
-Resume (FR6): `Writer::resume_offset(table, writer_id)` reads `spock.writer.<id>.offset` from the head metadata. The loader skips that many input lines.
+## Commit protocol (`catalog/`)
 
-## Reader
+**Root file:** `metadata/root.json` = `{"version": N, "metadata_location": "…/metadata/<uuid>.metadata.json"}`. It is the root of the current snapshot.
 
-`Reader::open(table)` pins the head snapshot; `Reader::at(table, snapshot_id)` pins one by id; `refresh()` moves to the head.
+**Read root:** GET `root.json` → `(Root, Tag)`. The tag is the S3 ETag, or `version` on fs.
 
-`search(SearchRequest { query, k, date_range, fetch_rows }) -> Vec<Hit>`:
-1. `table.scan().snapshot_id(pinned).select_empty()`, plus `with_filter(date >= from AND date < to)` when a range is given. `plan_files()` gives the data file paths.
-2. Open `index/<uuid>/` for each file (`Index::open_in_dir`, mmap). The reader keeps the open `IndexReader`s in a map keyed by path. Paths are immutable, so the map never goes stale.
-3. Parse the query with `QueryParser` over `title` and `body`. With a range, wrap it as `Must(text) + Must(RangeQuery on date)`.
-4. `GlobalStats` sums `total_num_tokens`, `total_num_docs` and `doc_freq` over the planned searchers. Run `search_with_statistics_provider(query, TopDocs(k), &stats)` on each searcher, on blocking threads in parallel.
-5. Merge to top-k by score, breaking ties by `(file path, pos)`.
-6. `Hit { score, id, title, file, pos }`. With `fetch_rows`, group hits by file and read the rows with a Parquet `RowSelection` built from the positions.
+**Commit(base tag, new metadata):**
+1. Write the metadata to `metadata/<uuid>.metadata.json`. The name is unique, so no write can collide.
+2. CAS `root.json` to `{N+1, new location}`:
+   - S3: PUT with `If-Match: <base ETag>`. 412 → `Conflict`.
+   - fs: the local CAS below.
+3. Winning the CAS is the commit. A loser's metadata file is never referenced, and `gc` removes it.
 
-With a filter, the statistics cover only the planned files. AC4 is checked without a filter.
+**Create an index:** write the first metadata, then PUT `root.json` with `If-None-Match: *` (fs: `if_not_exists`). If it exists, the index already exists.
 
-## Maintainer
+**Local CAS (`storage/local_cas.rs`), for fs roots:**
+1. Open `root.json.lock` (create if missing) and take an exclusive `std::fs::File::lock()`. This is `flock(2)` on macOS and Linux; it blocks, and the OS releases it if the process dies.
+2. Read `root.json`. If its `version` differs from the base tag → `Conflict`.
+3. Write `root.json.tmp-<uuid>`, fsync it, `rename` it over `root.json`, then fsync the directory.
+4. Unlock.
 
-### Replace commit (`replace.rs`)
+- Readers do not lock: `rename` is atomic, so a reader sees either the old or the new root.
+- This is correct across processes on one host. It is not for network file systems.
 
-`commit_replace(table, remove: Set<path>, add: Vec<DataFile>, props) -> Result<SnapshotId, Conflict>`:
-1. Read the head snapshot's manifest list and manifests (`table.manifest_list_reader`, `table.manifest_reader`).
-2. Write one new manifest (`ManifestWriterBuilder::build_v2_data`, snapshot id = new id) with:
-   - each live entry in `remove`: `add_delete_file(file, seq, file_seq)`;
-   - each other live entry: `add_existing_file(file, snapshot_id, seq, file_seq)`;
-   - each new file: `add_file(file, new_seq)`.
-   If an entry in `remove` is not live, return `Gone`.
-3. Write the manifest list (`ManifestListWriter::v2`). Build a `Snapshot` with operation `Replace`, parent = head and `sequence_number = last_sequence_number + 1`.
-4. `TableMetadataBuilder::new_from_metadata(head, Some(head_location)).add_snapshot(s)?.set_ref(MAIN_BRANCH, branch(s))?.build()`, then write it to `MetadataLocation::with_next_version()`.
-5. `SpockCatalog::swap_metadata(ident, head_location, new_location)`: the `UPDATE … WHERE metadata_location = head_location` from the spike. No row changed means `Conflict`.
+**`SpockCatalog`** implements iceberg's `Catalog` (`load_table`, `create_table`, `update_table`, `table_exists`, `list_tables` via the namespace listing; the rest return `FeatureUnsupported`).
+- `update_table` applies the `TableCommit`, then runs Commit.
+- So the crate's `Transaction` actions (expire snapshots, set properties) commit through the same CAS, and their built-in retry handles `Conflict` (returned as a retryable `CatalogCommitConflicts`).
 
-### Compact
+**spock snapshots (`table/snapshot.rs`)** are built by hand (spike #2) and committed with Commit:
+- Append: keep the base's manifests; add one data manifest for the new segment.
+- Overwrite: also rewrite the delete manifest, replacing the touched segments' DVs.
+- Replace: rewrite the data manifests without the merged segments; drop their DVs.
+- Each sets `first_row_id = next_row_id` and `added_rows` = new segment docs.
 
-1. Load the head. Group live files below `small_file_docs` into bins of up to `target_file_docs`, by commit order.
-2. For each bin, read the rows from Parquet in file order and write them through a `Writer`-style file builder. This gives one new data file and one new index.
-3. `commit_replace`. On `Conflict`, reload and run step 3 of the Replace commit again on the new head; the new file is reused. On `Gone`, delete the new file and index and skip the bin.
+## Writer (`writer.rs`)
 
-A writer that commits during compaction is not affected: its fast append rebases on the Replace snapshot, and the Replace rebases on its append.
+1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → last line number`. Memory: ids only.
+2. **Head:** read root and metadata. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8).
+3. **Resolve:** open the head as a view. For each id in the plan, look up `_id` in every segment (`get_async` rounds, ids sorted) → per segment, the doc ids to delete. Skipped when the index is empty.
+4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, one thread). Commit, merge the flushed segments into one, and record the hotcache by opening the segment through a recording directory.
+5. **Upload:** `data/<uuid>.seg.puffin` (multipart). Write `data/<uuid>.dv.puffin` with the union DVs.
+6. **Commit** an Append (no deletes) or Overwrite snapshot with `spock.last-batch-id = batch_id`.
+7. **On `Conflict`:** read the root again.
+   - If its last batch id is now ≥ ours, exit with code 3 ("lost race").
+   - Otherwise repeat steps 3, 5 (DVs only) and 6; the new segment is reused.
+8. Files of a failed or lost run are orphans for `gc`.
 
-### Expire
+Memory (FR10, G12): the id map, the index heap, and merge buffers. It does not depend on document sizes or the batch length.
 
-1. `reach(before)` = every file the current snapshots reference: manifest lists, manifests, data files, their index directories and statistics files.
-2. Commit `expire_snapshots().expire_older_than_ms(now - older_than).retain_last(n)`.
-3. Delete `reach(before) − reach(after)`. Old metadata JSON files beyond the metadata log are deleted too.
+## Reader (`reader.rs`, `index/`, `query/`)
 
-Readers pinned to a snapshot older than `older_than` may lose files. The default `older_than` is 1 h.
+**Open a view** of the head or of a snapshot id. Each operation pins one view for its whole run: a CLI run, a library `Reader::open`, or one server refresh.
+1. Round 1: GET `root.json`. Round 2: GET the metadata it names.
+2. `scan().snapshot_id(s).plan_files()` → tasks (segment path, size, `max_doc`, DV range). This is round 3 (manifest list) and round 4 (manifests, in parallel), through `FileIO` on the counted store.
+3. Round 5: a suffix GET per segment (footer, meta, hotcache) and a range GET per DV blob, all in parallel.
+4. `SnapshotDirectory`:
+   - `meta.json` lists every segment, with `deletes = {num_deleted_docs, opstamp}` where a DV exists;
+   - `<seg>.<opstamp>.del` comes from the DV;
+   - every other path is a blob range in its segment file.
+   - Writes are errors; the lock is a no-op; `watch` is empty.
+5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher.
 
-### Orphans
+A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2).
 
-List `data/`, `index/` and `metadata/` under the table location. Delete each entry that is not in `reach(all current snapshots)` and whose modification time is older than `grace` (default 1 h). An index directory goes when its data file is unreachable.
+**Query (`query/search.rs`):** `QueryParser` over `title` and `body`, or an OpenSearch DSL query. Filters become `ConstScore(Term(attrs.k = v))` under `Must`.
+1. Collect the terms. Round 1: `get_async` for each term in each segment.
+2. Round 2: `warm_postings` (positions only for phrases).
+3. Sync `search` with `TopDocs`, served from cache.
+4. Round 3: `doc_async` for the top k.
+
+**Get by id (`query/get.rs`):** the same three rounds with `_id`.
+
+**Caches (`index/cache.rs`):**
+- Segment and DV objects are immutable, so cache entries never go stale.
+- Hotcache entries stay in memory while their segment is open.
+- Other reads go through a block cache keyed by (path, 64 KiB block): a memory LRU with a byte budget, and optionally a disk directory.
+
+**Follow root (server, long-lived library use):**
+- Every `reload_secs` (default 10), GET `root.json`. If the metadata location changed, open a new view.
+- A new view reuses open segments by path; `ArcSwap` swaps views.
+- Requests in flight keep their view.
+- Queries never read root themselves, so a warm query does no metadata GETs (G3).
+
+## Maintainer (`maintainer/`)
+
+**Merge (`merge.rs`):**
+1. Pick segments: default all, when there is more than one segment or more than 10% of docs are deleted.
+2. Download them into a temp dir, then write their `.del` files and a `meta.json`.
+3. `IndexWriter::merge(ids)` gives one segment without deleted docs. Write it as a Puffin file and upload it.
+4. Commit a Replace snapshot.
+5. On `Conflict`, re-read the root. If any merged segment got a new DV or is gone, discard and start over (bounded retries). Otherwise rebase the Replace on the new head.
+
+**Expire (`expire.rs`):** `expire_snapshots().expire_older_than_ms(now − older_than).retain_last(n)` through `SpockCatalog` (default 1 h, keep 3). Then delete `reach(before) − reach(after)`.
+- `reach` = metadata files in the log, manifest lists, manifests, segment files and DV files referenced by the snapshots.
+- A DV file goes only when none of its blobs is referenced.
+
+**gc (`gc.rs`):**
+- LIST the index prefix.
+- Delete objects not in `reach(kept snapshots)` whose last-modified time is older than `grace` (default 1 h). This covers losers' metadata files and failed writers' segments.
+- Never delete `root.json`, its lock, or the metadata file the root names.
+
+**Reader safety:** a view older than `older_than` may lose files. A server's views live at most `reload_secs` plus its longest request.
 
 ## Concurrency
 
-| Race | Who detects it | Outcome |
+| Race | Detected by | Outcome |
 |---|---|---|
-| Writer vs writer | Catalog CAS inside `SqlCatalog::update_table` | The loser's `Transaction::commit` reloads the head, re-applies append and properties, and retries |
-| Writer vs maintainer (writer loses) | Same | The writer rebases on the Replace snapshot |
-| Maintainer vs writer (maintainer loses) | `swap_metadata` | The maintainer rebuilds the manifests on the new head and reuses its compacted file |
-| Maintainer vs maintainer | `swap_metadata` or `Gone` | One wins; the other rebases, or drops a bin whose inputs are gone |
-| Reader vs anyone | — | A reader never writes. Its snapshot's files are immutable until `expire` removes them, after `older_than` |
+| Writer vs writer | Root CAS | Loser re-reads the root; it re-resolves ids and rewrites DVs, or exits "lost race" if its batch id is no longer greater |
+| Writer vs maintainer, writer loses | Root CAS | Writer re-resolves ids against the merged segment and recommits |
+| Maintainer vs writer, maintainer loses | Root CAS | Rebase if only new segments arrived; otherwise redo the merge |
+| Expire vs anyone | Root CAS, crate retry in `Transaction::commit` | Re-applied on the new head |
+| Reader vs anyone | — | Readers never write; a view's files are immutable until `expire` + `gc` after `older_than` / `grace` |
 
-Assumptions: one host for the SQLite catalog file; only spock writes the table.
+## Query semantics and OpenSearch subset
 
-## Storage
+**Tantivy schema** (`format/schema.rs`):
 
-- Local: `file://` warehouse, `LocalFsStorageFactory`.
-- S3 (phase 2): `iceberg-storage-opendal` for Iceberg files. The writer builds the index in a local temp directory and uploads its files to `index/<uuid>/` before the commit. The reader downloads each index directory into a local cache once and opens it from disk. `catalog.db` stays on the local disk of the bench host.
+| Field | Options | Filled from |
+|---|---|---|
+| `_id` | `STRING \| STORED` | `id` |
+| `title` | `TEXT`, analyzer `default` (simple, lower case, ≤ 40-byte tokens), positions on | `title` |
+| `body` | `TEXT`, same analyzer | `body` |
+| `attrs` | JSON, tokenizer `raw`, `Basic` | `url` and every `fields` key |
+| `_source` | `STORED` | The document as JSON |
 
-## Bench and loader
+**`query/opensearch.rs`:** OpenSearch request → Tantivy `Query`. Used by the server, the CLI (`query --dsl`) and the library.
 
-- Input: the converted gzip JSONL files: `{id, title, body, url, fields: {date, journal?}, op}`. W1M dates look like `30-APR-2012 03:25:17.000`; PMC dates look like `2015 Sep 27`. Only `op = upsert` lines are loaded, as appends.
-- The loader streams lines, so its memory does not depend on the file size. Its offset is the input line number.
-- Query sets: JSONL `{category, q, top_k}` in Tantivy syntax with `body:` and `title:` prefixes; spock's field names match.
-- `spock bench` writes `<out>/<run-id>/<phase>.json` with options, host, commit and the measurements. On a restart it skips phases whose file exists and resumes a load from the writer offset, so a spot interruption costs at most one commit.
-- Peak RSS is sampled from `/proc/self/status` (Linux) or `getrusage` (macOS).
+| Clause | Tantivy query |
+|---|---|
+| `match` on `title`/`body` | Analyzed terms, `Should`; with `operator: and`, `Must` |
+| `match_phrase` | `PhraseQuery` |
+| `match_all` | `AllQuery` |
+| `term` on an attribute | `TermQuery` on `attrs.<key>`; inside `filter` wrapped in `ConstScoreQuery` |
+| `term` on `_id` | `TermQuery` on `_id` |
+| `bool` | `BooleanQuery`: `must` → `Must`, `should` → `Should`, `must_not` → `MustNot`, `filter` → `Must(ConstScore(…, 0))` |
+
+- Unknown clauses or keys → 400 `parsing_exception`.
+- `hits.total` is exact (a `Count` pass when the top `from + size` is full).
+- **`server/`** (feature `server`):
+  - `spock serve --root <url> --namespace <ns>` binds the server to one namespace, and `/{index}` resolves inside it. Indexes open lazily on first use.
+  - Routes: `GET /`, `_search`, `_count`, `_doc/{id}`, and 400 errors in the OpenSearch shape.
+  - It never writes.
+- **`ingest/batch.rs`:** a `_bulk` file maps `index`/`create` + source to `upsert` (the `title`, `body` and `url` keys; other keys go to `fields`) and `delete` to `delete`. The JSONL validation rules then apply.
+
+## CLI and library
+
+| CLI (`spock`) | Library |
+|---|---|
+| `ls [--namespace <ns>]` | `Root::namespaces()`, `Namespace::indexes()` |
+| `create` | `Namespace::create_index(name)` |
+| `load --batch <file> --batch-id <n> [--force]` | `Writer::new(&IndexRef, WriterConfig).load(batch)` |
+| `query <q> [--filter k=v]… [--k n] [--dsl <file>] [--snapshot <id>]` | `Reader::open(&IndexRef, ReaderConfig)?.search(req)` |
+| `get <id>` | `Reader::get(id)` |
+| `merge`, `expire`, `gc` | `Maintainer::new(&IndexRef).merge() / expire() / gc()` |
+| `info` | `IndexRef::info()`: snapshots, segments, deleted ratio, bytes by kind |
+| `serve` (feature `server`) | `server::router(Namespace)` |
+
+Every command takes `--root`, `--namespace` and `--index`, or `--index-url`.
+
+## IO and bench
+
+- **`Store`:**
+  - wraps one opendal `Operator` (`fs` or `s3`) for the root URL, with a counting layer: requests, bytes and rounds per operation kind;
+  - offers range reads, suffix reads, conditional PUT, multipart write, delimited list and delete.
+- **iceberg I/O:** iceberg's `FileIO` uses a spock `StorageFactory` over the same `Store`, so metadata reads are counted too.
+- **`spock-bench`** (feature `bench`):
+  - Phases: `load`, `change-1`, `change-10`, `merge`, `cold`, `warm`, `get`, `segments`, `parity`, `race`, `storage`.
+  - Each phase writes `<out>/<run>/<phase>.json`: options, host, git commit, percentiles, request counts and peak RSS.
+  - A rerun skips the phases that have a file.
+  - Query files are JSONL `{category, q, top_k}`.

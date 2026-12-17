@@ -1,76 +1,176 @@
 # PRD: spock
 
-## Goal
+Full-text search indexes that live only on object storage, loaded in batches and queried by ephemeral compute. Apache Iceberg is the storage and metadata layer, and Tantivy is the search library.
 
-Full-text search over an Apache Iceberg table. Parquet data files hold the documents, and each data file has a Tantivy index. A reader pinned to an Iceberg snapshot always sees the indexes for exactly the data files in that snapshot.
+## Problem
 
-The POC must be complete enough to write a POC doc and to answer the benchmark questions below on W1M and PMC.
+- Two reasons to serve search from object storage to processes that start, answer and exit:
+  - **Cheap hosting:** search embedded in an app or service, paying only for storage and GETs.
+  - **Scale:** a corpus that lives on S3 and does not fit one disk.
+- Many corpora change in batches, hourly to weekly. They need durable, atomic, incremental loads, not real-time indexing.
+- A search index on S3 needs what a table format already gives data: atomic publishes, versions a reader can pin, safe concurrent writers, and standard maintenance (compaction, snapshot expiry, garbage collection).
+- spock answers two questions with measurements:
+  1. Is Iceberg a good publish, version and maintenance layer for Tantivy indexes on S3?
+  2. Do cold, ephemeral readers get low enough latency and cost from it?
 
-## Roles
+## Prior art
 
-| Role | Does | Never does |
+| System | What spock takes |
+|---|---|
+| Quickwit splits: Tantivy on object storage with a hotcache and async warm-up | Read all open-time bytes in one range; warm each query's terms, postings and docs in parallel rounds |
+| sql.js-httpvfs: SQLite FTS over HTTP range reads | Headline metric: bytes and round trips per query |
+| turbopuffer: namespaces on object storage | Reference cold query: 3–4 object-storage round trips, often ~400 ms; warm BM25 at 1M docs, p50 13 ms |
+| Iceberg v3 deletion vectors | Deletes as bitmaps over row positions, which map one-to-one onto Tantivy doc ids |
+
+## Roles and workers
+
+| Role | Does |
+|---|---|
+| Writer | Applies one batch of upserts and deletes and publishes it as one Iceberg snapshot, then exits |
+| Reader | Opens a snapshot from S3 through a cache and answers queries and gets; never writes |
+| Maintainer | Merges segments, expires snapshots and deletes unreachable and orphan files |
+
+- A worker is a process that runs one or more roles.
+- The same library serves three worker shapes:
+  - a CLI that runs once and exits;
+  - a library embedded in another process;
+  - a long-running server.
+- Compute keeps no state except caches. Everything durable is on object storage.
+
+## Users
+
+| User | Need |
+|---|---|
+| Engineering team (primary) | Measured answers to the two questions: latency, requests, cost, freshness and footprint |
+| App developer (later) | Point a library or a small server at an index URL; no search cluster |
+| Corpus owner (later) | One scheduled job that applies a batch |
+
+## Datasets
+
+| Id | Corpus | Use |
 |---|---|---|
-| Writer | Appends documents. Each commit is one Iceberg snapshot that adds data files and their indexes together. | Rewrite or delete files. |
-| Reader | Pins one snapshot, runs BM25 top-k with an optional filter, returns stored fields or full rows. | Write anything. |
-| Maintainer | Compacts small data files together with their indexes, expires snapshots and deletes unreachable and orphan files. | Add new documents. |
+| W1M | Wikipedia "wikimedium" (luceneutil `enwiki-20120502-lines-1k`): first 1M docs loaded, the next 110,000 held back as the tail | Main comparison point |
+| PMC | PubMed Central articles (Elastic Rally track `pmc`): 564,199 loaded, the last 10,000 held back | Long documents (~40 KB); writer memory |
+| W10M | Same Wikipedia file, first 10M docs | Scale point, if time allows |
 
-Each role is a library type and a CLI subcommand, so the roles can run as separate processes against the same table.
+| Query set | Source | Runs on |
+|---|---|---|
+| LQ | luceneutil `wikimedium.1M.nostopwords.tasks`: High/Med/Low term, `AndHigh*`, `OrHigh*`, exact phrases | W1M |
+| SBG | quickwit search-benchmark-game `queries.txt`: term, intersection, union, phrase | W1M |
+| PQ | Term-band queries from PMC's own document frequencies, seeded | PMC |
+
+- **Change batches:** 1% and 10% of a corpus's ids, seeded: 80% updates, 10% deletes, 10% inserts from the tail. The last line is the freshness probe.
+- The converted batches and query files live outside the repository, in `$SPOCK_DATA`.
+
+## Goals and success metrics
+
+- **Fresh process:** a new process with empty caches that opens the index and runs one query.
+- **Costs:** S3 Standard list prices, $0.0004 per 1,000 GETs and $0.005 per 1,000 PUTs.
+- **Setup:** W1M with LQ on S3, from an EC2 box in the same region, unless stated. SBG and PMC are reported alongside.
+
+### Queries
+
+| # | Metric | Target |
+|---|---|---|
+| G1 | Fresh process: open + first query | p50 < 500 ms |
+| G2 | Reads, fresh process: open, then per query (rounds, GETs, bytes) | Open ≤ 5 rounds; per query p50 ≤ 3 rounds, ≤ 20 GETs, ≤ 2 MiB |
+| G3 | Warm long-lived reader | p50 < 10 ms, p99 < 50 ms |
+| G4 | GET cost per 1,000 cold queries | ≤ $0.01 |
+| G5 | Floor: local disk, fresh process; warm | < 100 ms; p50 < 5 ms |
+| G6 | Get by id, fresh process | p50 < 500 ms |
+
+### Loads (ephemeral writer on S3)
+
+| # | Metric | Target |
+|---|---|---|
+| G7 | Initial load, W1M: wall time | < 5 min |
+| G8 | 1% batch: start to exit | < 2 min |
+| G9 | 10% batch: start to exit | < 5 min |
+| G10 | Requests and bytes per batch (GET, PUT, LIST, DELETE) | measured |
+| G11 | Freshness: batch start until a fresh reader sees the batch's last op | ≤ G8 + 1 s |
+| G12 | Writer peak memory, full PMC load | ≤ configured budget + 25% |
+| G13 | Storage on S3 after the 10% batch, before and after maintenance | measured |
+
+### Maintenance and correctness
+
+| # | Metric | Target |
+|---|---|---|
+| G14 | Merge to one segment after the 10% batch: wall time, bytes read and written | measured |
+| G15 | Cold and warm query latency vs segment count (1, 2, 5, 10) | measured |
+| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9; after a merge, 100% |
+| G17 | Readers during 20 loads and merges: errors, mixed-version results | 0, 0 |
+
+Targets are what we expect to reach. The bench report records the real values. A missed target is a finding, not a failure of the POC.
 
 ## Functional requirements
 
-- FR1. One table schema: `id` (string), `title` (string), `body` (string), `date` (date, nullable).
-- FR2. A writer commit adds one or more data files. Each data file has its own Tantivy index. The commit is one Iceberg snapshot.
-- FR3. No snapshot references a data file whose index is missing or incomplete.
-- FR4. Several writers can commit to the same table at once. A conflicting commit retries, and no acknowledged commit is lost.
-- FR5. Writer memory is bounded by configuration (index heap and row buffer). It does not grow with the input size or the commit size.
-- FR6. A writer records its input offset in the same commit as its data. A restarted writer resumes from that offset, without duplicating or skipping documents.
-- FR7. A reader pins a snapshot: the latest one, or one given by id. Its results do not change while other roles commit.
-- FR8. Queries use Tantivy query syntax over `title` and `body`. Phrase queries work.
-- FR9. Scores use BM25 statistics summed over all searched indexes. An unfiltered query over many indexes gives the same scores as one index over the same documents.
-- FR10. An optional `date` range filter. It prunes data files by Iceberg column bounds before any index is opened, then filters inside Tantivy.
-- FR11. Each hit returns score, `id`, `title`, data file and row position. On request, the reader fetches the full row from Parquet by position.
-- FR12. The maintainer compacts small data files into larger ones and builds one index per new file. The data and the index change in the same snapshot.
-- FR13. Compaction never loses a concurrent writer's commit. If its commit conflicts, it rebases on the new head, or aborts when its input files are gone.
-- FR14. The maintainer expires snapshots with an age and a keep-last count. It then deletes the data files, indexes and metadata files that no kept snapshot references.
-- FR15. The maintainer deletes orphan files (left by failed writers or lost commits) that are older than a grace period.
-- FR16. CLI: `init`, `write`, `search`, `compact`, `expire`, `orphans`, `info`.
-- FR17. A loader streams the W1M and PMC JSONL files (gzip) into a writer, resumably.
-- FR18. A bench command runs the benchmark phases, writes one JSON result per phase and, after a restart, skips the phases that already have a result.
-- FR19. Storage is local filesystem first, then S3.
+### Index and documents
 
-## Success criteria
+- FR1. An index lives at `<root-url>/<namespace>/<index>/` (`file://` or `s3://`), and its only durable state is under that prefix.
+  - A namespace groups indexes, for example by tenant or app. It has no metadata of its own: it is only a prefix, which gives per-namespace IAM, listing, cost reports and bulk delete.
+  - Namespaces and indexes can be listed.
+  - Names match `[a-z0-9_-]{1,64}`.
+- FR2. A document has a string `id`, the full-text fields `title` and `body`, an optional `url`, and optional flat `fields` (string, number or bool) used as exact-match attributes.
+- FR3. One analyzer: simple tokenizer, lower case, tokens over 40 bytes dropped. Positions are recorded, so phrase queries work.
 
-| Id | Criterion | How it is checked |
+### Writer
+
+- FR4. A batch is one JSONL file (`.jsonl`, `.jsonl.gz` or stdin) of `upsert` and `delete` lines, with an increasing batch id. A file whose first line is an OpenSearch bulk action is read as `_bulk` NDJSON (`index`, `create`, `delete`).
+- FR5. The writer validates the whole batch before writing anything, and reports the first bad line by number.
+- FR6. For one `id`, the last line in the batch wins. An upsert replaces the whole document; deleting a missing `id` is not an error.
+- FR7. A batch is published as one Iceberg snapshot, atomically: a reader sees all of it or none of it.
+- FR8. A batch id not greater than the index's last batch id is refused, unless forced. Re-running a failed batch is safe.
+- FR9. Two writers racing on the same index both finish correctly: the second rebases on the first, or exits with "lost race" when its batch id is no longer greater.
+- FR10. Writer memory is bounded by configuration. It does not grow with the batch or index size.
+
+### Reader
+
+- FR11. A reader opens an index at its latest snapshot or at a given snapshot id (time travel). Its results do not change while other roles commit.
+- FR12. A query is Tantivy query syntax over `title` and `body`, ranked by BM25 with statistics over the whole snapshot. Optional filters are an AND of exact matches on attributes.
+- FR13. A query returns the top `k` hits (1–1,000) with `id`, score and the stored document.
+- FR14. Get a document by `id`.
+- FR15. Remote reads are range reads through a memory cache and an optional disk cache.
+- FR16. A long-lived reader follows the index's latest snapshot and switches without a restart; requests in flight finish on their snapshot.
+
+### Maintainer
+
+- FR17. Merge an index's segments into fewer segments, dropping deleted documents, as one snapshot. A load that commits meanwhile is never lost.
+- FR18. Expire snapshots older than an age, keeping the newest `n`. Then delete the files that no kept snapshot references.
+- FR19. Delete orphan files (from failed or losing writers) older than a grace period.
+
+### Interfaces
+
+- FR20. CLI: `ls`, `create`, `load`, `query`, `get`, `serve`, `merge`, `expire`, `gc`, `info`, `bench`. Each takes a root URL, namespace and index name, or one index URL.
+- FR21. Library API with the same operations, usable from another process.
+- FR22. `serve` answers a basic subset of the OpenSearch REST API, so that familiar examples work. A server is bound to one namespace, and one spock index in it is one OpenSearch index. It is not full compatibility.
+  - `GET /`: cluster-info response with a version block.
+  - `GET|POST /{index}/_search`: `query` with `match`, `match_phrase`, `match_all`, `term` and `bool` (`must`, `should`, `must_not`, `filter`); `size` and `from`. The response has `took`, `timed_out`, `hits.total` (`value`, `relation`), `hits.max_score` and `hits.hits[]` with `_index`, `_id`, `_score` and `_source`.
+  - `GET /{index}/_doc/{id}`: `_index`, `_id`, `found`, `_source`.
+  - `GET|POST /{index}/_count`.
+  - Anything else returns 400 with the OpenSearch error shape, `{"error": {"type", "reason"}, "status"}`.
+- FR23. The query DSL translation is in the library, so CLI and embedded users can send the same queries.
+- FR24. `bench` runs the benchmark phases on `file://` and `s3://`, writes one JSON result per phase, and skips finished phases after a restart (spot boxes).
+
+## Acceptance criteria
+
+| # | Criterion | How it is checked |
 |---|---|---|
-| AC1 | A data file is never visible without its index | Test: kill a writer between index build and commit; no snapshot names the file; `orphans` removes it |
-| AC2 | Concurrent writers lose nothing | Test: 4 writers in parallel; every document is searchable at head |
-| AC3 | Pinned readers are isolated | Test: pin, then append, compact and expire (within retention); the results do not change |
-| AC4 | Multi-index scores equal single-index scores | Test: same corpus in N files vs 1 file; same scores, same top-k up to ties |
-| AC5 | Compaction keeps results | Test: same top-k and scores before and after `compact` |
-| AC6 | Expire and orphan cleanup delete only unreachable files | Test: after `expire`, every file that a kept snapshot references still exists |
-| AC7 | A load resumes | Test: stop a load mid-way, restart it; the row count equals the input and no `id` repeats |
-| AC8 | Writer memory is bounded | Bench: peak RSS during the full PMC load stays under the configured budget + 25% |
-
-## Benchmark questions
-
-| Id | Question | Measure |
-|---|---|---|
-| B1 | How fast does one writer load W1M and PMC? | docs/s, MB/s, peak RSS; split Parquet vs index time |
-| B2 | How does commit throughput scale with 1, 2, 4 and 8 writers? | commits/s, docs/s, commit p50/p99 ms, retries per commit |
-| B3 | What is warm query latency at 1M docs, by query category? | p50/p95/p99 ms on the W1M query set and the search-benchmark-game query set |
-| B4 | How does latency grow with the number of indexes, and what does compaction recover? | p50 ms vs file count (before and after `compact`) |
-| B5 | What does a cold reader cost? | Open table, plan files, open indexes, first query: ms each |
-| B6 | How much do Iceberg file pruning and the Tantivy filter save? | Files planned and p50 ms at 1%, 10% and 50% `date` selectivity |
-| B7 | What do stored fields cost compared with fetching rows from Parquet? | p50 ms for top-10 stored fields vs top-10 full rows |
-| B8 | What is the storage cost? | Data bytes, index bytes, metadata bytes; index/data ratio |
-| B9 | What does maintenance cost? | Compaction time and bytes rewritten; bytes reclaimed by `expire` and `orphans` |
-| B10 | What does S3 add? | B1, B3 and B5 repeated on S3 in the same region |
+| AC1 | Batch rules | Fixture files: each invalid file is rejected with its line number; valid files apply; last line wins per id |
+| AC2 | Atomic publish | Kill a writer at each step before the commit; no reader ever sees part of the batch; `gc` removes the leftovers |
+| AC3 | Writer race | Two writers from the same snapshot: both batches end up applied in batch-id order, or one exits "lost race"; no doc is lost or duplicated |
+| AC4 | Upsert and delete | After a change batch, an updated id returns only its new version and a deleted id returns nothing, before and after a merge |
+| AC5 | Parity | G16 on a fixture corpus |
+| AC6 | Pinned readers | G17 |
+| AC7 | Merge race | A load committing during a merge: both survive |
+| AC8 | Expire and gc | After expire and gc, every file a kept snapshot references exists; nothing unreferenced and older than the grace period remains |
+| AC9 | Remote reads | The same index from local disk and `s3://` gives the same results |
+| AC10 | OpenSearch subset | HTTP tests send fixture requests and check response shapes and status codes; a `_bulk` file gives the same docs as its JSONL twin |
+| AC11 | Bench report | `docs/BENCH.md` has G1–G17 on W1M and PMC, with the skipped query categories listed |
 
 ## Left for later
 
-- Deletes and upserts (Iceberg delete files, or copy-on-write delete by `id`).
-- Schema evolution, partitioning, more than one table.
-- Catalogs other than SQL (REST, Glue).
-- Tables written by engines other than spock (files without an index).
-- Storing each index as one object (for example a Puffin file) for object storage.
-- A query server, highlighting, vector search.
+- Streaming or real-time writes.
+- Vector search, snippets and highlighting, a search UI.
+- Reading spock's documents with SQL engines (segments are Puffin files, not Parquet).
+- Catalog services (REST, Glue); spock indexes need none.
+- Browser (wasm) readers and offline bundles.
