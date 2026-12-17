@@ -150,6 +150,7 @@ Every task is done when, besides its own checks:
 - **Done (P2.4a), deferred from P2.1:** a multipart upload counts as one PUT, but it is at least 3 S3 requests (initiate, parts, complete); count the parts.
 - **Done (P2.4a), deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
 - **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.
+- **Done (P2.4b):** `spock-bench` with every TRD phase, per-phase JSON, resume by phase file (an interrupted `change-*` or `merge` rebuilds `main` unmeasured), cold/get probes on per-request counters. Still to check on real data: G2 GETs at realistic segment counts (a round can make more than one GET per segment when its runs are more than 64 KiB apart) and the 16 KiB `BLOCK` choice.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.

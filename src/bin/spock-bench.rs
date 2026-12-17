@@ -1,0 +1,168 @@
+//! spock-bench: the measurement harness for goals G1 to G17.
+//!
+//! ```text
+//! spock-bench --root file:///tmp/r --namespace bench --data $SPOCK_DATA --dataset <name> \
+//!             --phases all --out results --run 2026-01-01
+//! ```
+//!
+//! Each phase writes `<out>/<run>/<phase>.json`; a phase whose file exists is skipped.
+//! Exit codes: 0 success, 1 error, 2 bad arguments.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use spock::bench::{self, Options, probe};
+
+#[derive(Parser)]
+#[command(name = "spock-bench", version, subcommand_negates_reqs = true)]
+struct Cli {
+    #[command(flatten)]
+    run: RunArgs,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// Root URL (`file:///path` or `s3://bucket/prefix`).
+    #[arg(long, env = "SPOCK_ROOT", required = true)]
+    root: Option<String>,
+    /// Namespace that holds the bench indexes (main, storage, parity, race, seg-N).
+    #[arg(long, default_value = "bench")]
+    namespace: String,
+    /// Data directory: `batches/<dataset>/{load,change-1,change-10,tail}.jsonl.gz` and `queries/*.jsonl`.
+    #[arg(long, env = "SPOCK_DATA", required = true)]
+    data: Option<PathBuf>,
+    /// Dataset name: the directory under `batches/`.
+    #[arg(long, required = true)]
+    dataset: Option<String>,
+    /// Query file (JSONL of `{category, q, top_k}`); default `queries/<dataset>.jsonl`, or the only file there.
+    #[arg(long)]
+    queries: Option<PathBuf>,
+    /// Comma list of phases or `all`: load, change-1, change-10, merge, cold, warm, get,
+    /// segments, parity, race, storage.
+    #[arg(long, default_value = "all")]
+    phases: String,
+    /// Output directory; phase files go to `<out>/<run>/`.
+    #[arg(long, required = true)]
+    out: Option<PathBuf>,
+    /// Run id.
+    #[arg(long = "run", required = true)]
+    run_id: Option<String>,
+    /// Fresh child processes in the cold phase.
+    #[arg(long, default_value_t = 100)]
+    cold_samples: usize,
+    /// Measured passes over the queries in the warm phase.
+    #[arg(long, default_value_t = 5)]
+    warm_iterations: usize,
+    /// Most queries per warm pass.
+    #[arg(long, default_value_t = 2000)]
+    warm_queries: usize,
+    /// Fresh child processes in the get phase.
+    #[arg(long, default_value_t = 50)]
+    get_samples: usize,
+    /// Segment counts of the segments phase.
+    #[arg(long, value_delimiter = ',', default_value = "1,2,5,10")]
+    segment_counts: Vec<usize>,
+    /// Fresh child processes per segment count.
+    #[arg(long, default_value_t = 30)]
+    segment_samples: usize,
+    /// Queries of the parity phase.
+    #[arg(long, default_value_t = 200)]
+    parity_queries: usize,
+    /// Loads of the race phase.
+    #[arg(long, default_value_t = 20)]
+    race_loads: usize,
+    /// Merge after every this many race loads (0: never).
+    #[arg(long, default_value_t = 2)]
+    race_merge_every: usize,
+    /// Reader tasks of the race phase.
+    #[arg(long, default_value_t = 4)]
+    race_readers: usize,
+    /// Docs of the race index besides the probe docs.
+    #[arg(long, default_value_t = 1000)]
+    race_seed_docs: usize,
+    /// Tantivy heap of loads and merges in MiB.
+    #[arg(long, default_value_t = 256)]
+    heap_mib: usize,
+    /// Runs one phase in this process (the runner uses it for its child processes).
+    #[arg(long, hide = true)]
+    only: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fresh-process probe: open an index, run one query or get, print one JSON line.
+    #[command(hide = true)]
+    Probe {
+        #[arg(long)]
+        root: String,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        index: String,
+        #[arg(long = "q")]
+        query: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        top_k: usize,
+        #[arg(long)]
+        get: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Some(Command::Probe {
+        root,
+        namespace,
+        index,
+        query,
+        top_k,
+        get,
+    }) = cli.command
+    {
+        let report = probe::run(&probe::Args {
+            root,
+            namespace,
+            index,
+            query,
+            top_k,
+            get,
+        })
+        .await;
+        println!("{report}");
+        return ExitCode::SUCCESS;
+    }
+    let a = cli.run;
+    let opts = Options {
+        root: a.root.expect("required"),
+        namespace: a.namespace,
+        data: a.data.expect("required"),
+        dataset: a.dataset.expect("required"),
+        queries: a.queries,
+        out: a.out.expect("required"),
+        run: a.run_id.expect("required"),
+        cold_samples: a.cold_samples,
+        warm_iterations: a.warm_iterations,
+        warm_queries: a.warm_queries,
+        get_samples: a.get_samples,
+        segment_counts: a.segment_counts,
+        segment_samples: a.segment_samples,
+        parity_queries: a.parity_queries,
+        race_loads: a.race_loads,
+        race_merge_every: a.race_merge_every,
+        race_readers: a.race_readers,
+        race_seed_docs: a.race_seed_docs,
+        heap_mib: a.heap_mib,
+        exe: std::env::current_exe().unwrap_or_else(|_| "spock-bench".into()),
+    };
+    match bench::run(&opts, &a.phases, a.only.as_deref()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("spock-bench: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

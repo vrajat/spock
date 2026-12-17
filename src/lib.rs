@@ -1,5 +1,7 @@
 //! spock: Tantivy search indexes on object storage, with Apache Iceberg v3 as the metadata layer.
 
+#[cfg(feature = "bench")]
+pub mod bench;
 pub mod catalog;
 pub mod format;
 pub mod index;

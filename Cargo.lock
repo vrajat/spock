@@ -3455,6 +3455,7 @@ dependencies = [
  "flate2",
  "futures",
  "iceberg",
+ "libc",
  "lru",
  "opendal",
  "opendal-http-transport-reqwest",
