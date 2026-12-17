@@ -134,6 +134,7 @@ docs/
   - Library: `Root::open(url)?.namespace(ns)?.index(name)?` → `IndexRef`, which the roles take.
 - **Table:** format v3, unpartitioned. Schema `id`, `title`, `body`, `url` (strings) describes the documents; nothing reads segments through it.
 - **Table properties:** `spock.format=1`, `spock.analyzer=default-v1`, `spock.last-batch-id`.
+- A reader refuses a `spock.format` other than `1` (`Unsupported`); a missing one means 1.
 - **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`.
 
 ### Segment file (`*.seg.puffin`)
@@ -251,7 +252,7 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 ## Maintainer (`maintainer/`)
 
 **Merge (`merge.rs`):**
-1. Pick segments: default all, when there is more than one segment or more than 10% of docs are deleted.
+1. Pick segments: default all, when there is more than one segment or more than 10% of docs are deleted. If every picked doc is deleted, the Replace adds no segment (reclaim); its checks and retries are the same.
 2. Download them into a temp dir, then write their `.del` files and a `meta.json`.
 3. `IndexWriter::merge(ids)` gives one segment without deleted docs. Write it as a Puffin file and upload it.
 4. Commit a Replace snapshot.
@@ -271,7 +272,7 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 
 **Implementation notes:**
 - Merge: rounds of at most 10 within `heap_mib`; the merged doc count must equal the sum of `max_doc` minus deleted docs; with deletes, Tantivy estimates token totals from fieldnorms (see Reader). `Stale` deletes the uploaded merged segment first; at most 5 attempts and 32 commits per attempt; any other error leaves the upload to gc.
-- Expire: the crate commits a new metadata file even when nothing expires. The crate caps the metadata log at `write.metadata.previous-versions-max` (default 100); files that drop off the log leave `reach` and are deleted.
+- Expire: when nothing expires the commit has no updates; `SpockCatalog::update` checks the requirements and returns the base table without writing a metadata file or moving the root. The crate caps the metadata log at `write.metadata.previous-versions-max` (default 100); files that drop off the log leave `reach` and are deleted.
 - Gc: last-modified comes from a HEAD on each unreachable key; a key without one is kept. `grace` must exceed the longest time from any writer's or merge's upload to its commit.
 
 ## Concurrency
@@ -329,15 +330,15 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | CLI (`spock`) | Library |
 |---|---|
 | `ls [--namespace <ns>]` | `Root::namespaces()`, `Namespace::indexes()` |
-| `create` | `Namespace::create_index(name)` |
+| `create` | `Writer::create_index(&IndexRef)` |
 | `load --batch <file> --batch-id <n> [--force]` | `Writer::new(&IndexRef, WriterConfig).load(batch)` |
 | `query <q> [--filter k=v]… [--k n] [--dsl <file>] [--snapshot <id>]` | `Reader::open(&IndexRef, ReaderConfig)?.search(req)` |
 | `get <id>` | `Reader::get(id)` |
-| `merge`, `expire`, `gc` | `Maintainer::new(&IndexRef).merge() / expire() / gc()` |
-| `info` | `IndexRef::info()`: snapshots, segments, deleted ratio, bytes by kind |
+| `merge`, `expire`, `gc` | `Merger::new(&IndexRef, MergeConfig).merge()`, `maintainer::expire(&IndexRef, &ExpireConfig)`, `maintainer::gc(&IndexRef, &GcConfig)` |
+| `info` | `maintainer::info(&IndexRef)`: snapshots, segments, deleted ratio, bytes by kind over `reach` |
 | `serve` (feature `server`) | `server::router(Namespace)` |
 
-Every command takes `--root`, `--namespace` and `--index`, or `--index-url`.
+Every command takes `--root`, `--namespace` and `--index`, or `--index-url`. `--index` and `--index-url` exclude each other. `ls` lists the namespaces when no namespace is given, else the namespace's indexes. Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race. `query --dsl` arrives with P2.2.
 
 ## IO and bench
 

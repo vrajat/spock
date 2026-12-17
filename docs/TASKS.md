@@ -105,11 +105,8 @@ Every task is done when, besides its own checks:
 - **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.
 - **Files:** `src/bin/spock.rs`, `tests/cli.rs`.
 - **Done when** an end-to-end test runs the binary through create → load → change batch → query → merge → expire → gc → query with the expected results, and `ls` and `info` match.
-- **Deferred from P1.6:** the reader refuses a `spock.format` other than `1` (`Unsupported`); a missing property means 1.
 
 ## Phase 2: utilities
-- **Deferred from P1.9:** expire skips the commit when nothing expires (`SpockCatalog::update` returns the base table on empty updates).
-- **Deferred from P1.8:** reclaim fully deleted live segments with a Replace that adds no segment.
 
 ### P2.1 S3
 - **Does:** `s3://` roots: opendal `s3` config, multipart upload, root CAS with `If-Match` and creation with `If-None-Match: *`, region and credentials from the environment.
@@ -147,6 +144,7 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
 - **Deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
 - **Deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
+- **Deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.

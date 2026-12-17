@@ -77,6 +77,10 @@ struct Picked {
     heads: Vec<SegmentHead>,
     /// The `merged → DV` map that `replace` checks.
     map: BTreeMap<String, Option<DvRef>>,
+    /// Every doc is deleted: the segments are dropped and nothing replaces them.
+    reclaim: bool,
+    /// Deleted docs in the picked segments.
+    deleted: u64,
 }
 
 /// Merges the segments of one index.
@@ -109,6 +113,21 @@ impl Merger {
                     ..MergeReport::default()
                 });
             };
+            if picked.reclaim {
+                match self.commit(builder, &picked.map, None).await {
+                    Ok(snapshot_id) => {
+                        return Ok(MergeReport {
+                            merged: picked.map.into_keys().collect(),
+                            snapshot_id: Some(snapshot_id),
+                            dropped_docs: picked.deleted,
+                            attempts: attempt,
+                            ..MergeReport::default()
+                        });
+                    }
+                    Err(Error::Stale(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             let (built, dropped) = self.build(&picked).await?;
             let store = self.index.store();
             let key = format!(
@@ -126,7 +145,7 @@ impl Merger {
             if let Some(fp) = &self.config.failpoint {
                 fp.hit(Step::MergeBeforeCommit).await?;
             }
-            match self.commit(builder, &picked.map, &data_file).await {
+            match self.commit(builder, &picked.map, Some(&data_file)).await {
                 Ok(snapshot_id) => {
                     return Ok(MergeReport {
                         merged: picked.map.into_keys().collect(),
@@ -153,11 +172,15 @@ impl Merger {
         &self,
         mut builder: SnapshotBuilder<'_>,
         map: &BTreeMap<String, Option<DvRef>>,
-        file: &DataFile,
+        file: Option<&DataFile>,
     ) -> Result<i64> {
         for _ in 0..self.config.max_commit_attempts {
             let id = builder.snapshot_id();
-            match builder.replace(map, file.clone()).await {
+            let result = match file {
+                Some(f) => builder.replace(map, f.clone()).await,
+                None => builder.reclaim(map).await,
+            };
+            match result {
                 Ok(_) => return Ok(id),
                 Err(Error::Conflict) => {
                     builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
@@ -168,8 +191,9 @@ impl Merger {
         Err(Error::Conflict)
     }
 
-    /// Picks the segments to merge, or `None` when there is nothing to do: no live docs, one
-    /// segment with few deleted docs, or no segment.
+    /// Picks the segments to merge, or `None` when there is nothing to do: one
+    /// segment with few deleted docs, or no segment. When every doc is deleted the pick is a
+    /// reclaim: the segments go and no segment is added.
     async fn pick(&self, builder: &SnapshotBuilder<'_>) -> Result<Option<Picked>> {
         let segments = builder.live_segments().await?;
         let map = builder.live().await?;
@@ -190,13 +214,15 @@ impl Merger {
             1 => deleted as f64 > self.config.deleted_ratio * total as f64 && deleted > 0,
             _ => true,
         };
-        if !wanted || deleted >= total {
+        if !wanted {
             return Ok(None);
         }
         Ok(Some(Picked {
             segments,
             heads,
             map,
+            reclaim: deleted >= total,
+            deleted,
         }))
     }
 

@@ -199,16 +199,39 @@ async fn merge_picks_only_when_there_is_something_to_do() {
     assert!(m.merge().await.unwrap().merged.is_empty(), "merged already");
 }
 
-/// An index whose docs are all deleted has nothing to merge.
+/// Fully deleted live segments are reclaimed by a Replace that adds no segment: one segment,
+/// or several, and a second merge has nothing left to do.
 #[tokio::test(flavor = "multi_thread")]
-async fn merge_skips_an_index_with_no_live_docs() {
+async fn fully_deleted_segments_are_reclaimed_without_a_new_segment() {
     let (dir, index) = new_index().await;
     load(&index, dir.path(), 1, &upserts("a", 10, "v1")).await;
     let all: Vec<_> = (0..10).map(|i| delete(&format!("a-{i}"))).collect();
     load(&index, dir.path(), 2, &all).await;
     let report = Merger::new(&index, merge_config()).merge().await.unwrap();
-    assert!(report.merged.is_empty());
+    assert_eq!(report.merged.len(), 1);
+    assert_eq!(report.segment, None);
+    assert!(report.snapshot_id.is_some());
+    assert_eq!((report.live_docs, report.dropped_docs), (0, 10));
+    assert!(live(&index).await.is_empty());
     assert!(state(&index).await.is_empty());
+    let again = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert!(again.merged.is_empty());
+
+    load(&index, dir.path(), 3, &upserts("b", 6, "v1")).await;
+    load(&index, dir.path(), 4, &upserts("c", 4, "v1")).await;
+    let all: Vec<_> = (0..6)
+        .map(|i| delete(&format!("b-{i}")))
+        .chain((0..4).map(|i| delete(&format!("c-{i}"))))
+        .collect();
+    load(&index, dir.path(), 5, &all).await;
+    let report = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert_eq!((report.merged.len(), report.segment), (2, None));
+    assert_eq!(report.dropped_docs, 10);
+    assert!(live(&index).await.is_empty());
+
+    // The index still takes loads.
+    load(&index, dir.path(), 6, &upserts("d", 3, "v1")).await;
+    assert_eq!(state(&index).await.len(), 3);
 }
 
 /// More segments than one merge round takes (`MERGE_FANIN` is 10) are merged in rounds.

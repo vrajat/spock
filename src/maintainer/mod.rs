@@ -1,9 +1,10 @@
-//! The maintainer: merge segments, expire snapshots, and gc unreachable files.
+//! The maintainer: merge segments, expire snapshots, gc unreachable files, and report `info`.
 //!
 //! `reach` is the set of files a table's snapshots reference; expire and gc both use it.
 
 pub mod expire;
 pub mod gc;
+pub mod info;
 pub mod merge;
 
 use std::collections::BTreeSet;
@@ -16,6 +17,7 @@ use crate::{Error, Result};
 
 pub use expire::{ExpireConfig, ExpireReport, expire};
 pub use gc::{GcConfig, GcReport, gc};
+pub use info::{BytesByKind, IndexInfo, SegmentInfo, SnapshotInfo, info};
 pub use merge::{MergeConfig, MergeReport, Merger};
 
 /// The keys of every file that `table` keeps: its metadata file and the log of earlier ones,

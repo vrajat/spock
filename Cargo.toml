@@ -21,6 +21,7 @@ bench = []
 arc-swap = "1"
 async-trait = "0.1"
 bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 flate2 = "1"
 futures = "0.3"

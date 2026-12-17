@@ -302,6 +302,26 @@ async fn the_analyzer_property_is_checked() {
     }
 }
 
+/// A reader refuses a `spock.format` other than 1; a missing property means 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_format_property_is_checked() {
+    let analyzer = ("spock.analyzer".to_string(), "default-v1".to_string());
+    for (format, ok) in [(None, true), (Some("1"), true), (Some("2"), false)] {
+        let mut props: std::collections::HashMap<_, _> = [analyzer.clone()].into();
+        if let Some(f) = format {
+            props.insert("spock.format".to_string(), f.to_string());
+        }
+        let dir = TempDir::new().unwrap();
+        let (_catalog, index) = new_index_with(&dir, props).await;
+        let result = Reader::open(&index, ReaderConfig::default()).await;
+        match (ok, result) {
+            (true, Ok(_)) => {}
+            (false, Err(Error::Unsupported(m))) => assert!(m.contains("spock.format")),
+            (_, other) => panic!("format {format:?}: {:?}", other.err()),
+        }
+    }
+}
+
 fn is_unexpected(e: &Error) -> bool {
     matches!(e, Error::Iceberg(e) if e.kind() == ErrorKind::Unexpected)
 }

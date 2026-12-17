@@ -42,6 +42,8 @@ pub struct DvRef {
 pub struct LiveSegment {
     pub path: String,
     pub size: u64,
+    /// Docs in the segment, deleted ones included.
+    pub records: u64,
     /// `split_offsets[0]` of the data file: where the segment's suffix starts.
     pub suffix_start: Option<u64>,
     pub dv: Option<DvRef>,
@@ -176,9 +178,23 @@ impl<'a> SnapshotBuilder<'a> {
     /// Replaces the `merged` segments with `segment` and drops their DVs. `merged` maps each
     /// segment to the DV it was merged with; `Stale` if one is gone or its DV changed.
     pub async fn replace(
-        mut self,
+        self,
         merged: &BTreeMap<String, Option<DvRef>>,
         segment: DataFile,
+    ) -> Result<Table> {
+        self.replace_with(merged, Some(segment)).await
+    }
+
+    /// Drops the fully deleted `merged` segments and their DVs with a Replace that adds no
+    /// segment; the checks are those of [`SnapshotBuilder::replace`].
+    pub async fn reclaim(self, merged: &BTreeMap<String, Option<DvRef>>) -> Result<Table> {
+        self.replace_with(merged, None).await
+    }
+
+    async fn replace_with(
+        mut self,
+        merged: &BTreeMap<String, Option<DvRef>>,
+        segment: Option<DataFile>,
     ) -> Result<Table> {
         let base = self.base().await?;
         let live = live_map(&base);
@@ -215,8 +231,14 @@ impl<'a> SnapshotBuilder<'a> {
             kept.push(file);
         }
         let deletes = self.rewrite_deletes(old_deletes, &merged, vec![]).await?;
-        self.finish(Operation::Replace, kept, vec![segment], deletes, None)
-            .await
+        self.finish(
+            Operation::Replace,
+            kept,
+            segment.into_iter().collect(),
+            deletes,
+            None,
+        )
+        .await
     }
 
     /// The current snapshot's manifests with their live entries; empty for a new index.
@@ -418,6 +440,7 @@ pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<V
             Ok(LiveSegment {
                 path,
                 size: f.file_size_in_bytes(),
+                records: f.record_count(),
                 suffix_start,
                 dv,
             })

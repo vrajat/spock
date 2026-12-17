@@ -150,9 +150,15 @@ impl SpockCatalog {
         for requirement in commit.take_requirements() {
             requirement.check(Some(&base))?;
         }
+        let updates = commit.take_updates();
+        if updates.is_empty() {
+            // Nothing to change: no new metadata file, no root CAS.
+            let location = head.pointer.metadata_location.clone();
+            return self.table(&index, base, location);
+        }
         let base_location = head.pointer.metadata_location.clone();
         let mut builder = base.into_builder(Some(base_location));
-        for update in commit.take_updates() {
+        for update in updates {
             builder = update.apply(builder)?;
         }
         let metadata = builder.build()?.metadata;

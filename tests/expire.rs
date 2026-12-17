@@ -251,15 +251,8 @@ async fn expire_keeps_recent_snapshots() {
     let (dir, index) = new_index().await;
     load(&index, dir.path(), 1, &upserts("a", 10, "v1")).await;
     load(&index, dir.path(), 2, &upserts("b", 10, "v1")).await;
-    let before = files(dir.path());
     let report = expire(&index, &ExpireConfig::default()).await.unwrap();
     assert!(report.expired.is_empty() && report.deleted.is_empty());
-    // The crate commits a metadata file even when nothing expires; it is the only new file.
-    let new: Vec<_> = files(dir.path()).difference(&before).cloned().collect();
-    assert!(
-        new.len() == 1 && new[0].ends_with(".metadata.json"),
-        "{new:?}"
-    );
     let bad = ExpireConfig {
         retain_last: 0,
         ..ExpireConfig::default()
@@ -331,4 +324,22 @@ async fn gc_removes_root_tmp_leftovers_and_never_root_or_its_lock() {
     assert!(meta.join("root.json.lock").exists());
     let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
     assert_eq!(count(&reader).await, 10);
+}
+
+/// An expire that finds nothing to expire commits nothing: the root and the metadata files
+/// are unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn expire_with_nothing_to_expire_commits_nothing() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 10, "v1")).await;
+    load(&index, dir.path(), 2, &upserts("b", 10, "v1")).await;
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (head, _) = catalog.head(&index).await.unwrap();
+    let before = files(dir.path());
+
+    let report = expire(&index, &ExpireConfig::default()).await.unwrap();
+    assert!(report.expired.is_empty() && report.deleted.is_empty());
+    let (after, _) = catalog.head(&index).await.unwrap();
+    assert_eq!(after.pointer, head.pointer);
+    assert_eq!(files(dir.path()), before);
 }

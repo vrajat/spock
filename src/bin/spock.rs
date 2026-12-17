@@ -1,6 +1,412 @@
-//! spock CLI. The commands arrive in P1.10.
+//! spock CLI: one library call per command; output is human-readable, or JSON with `--json`.
+//!
+//! Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race.
 
-fn main() {
-    eprintln!("spock {}: no commands yet", env!("CARGO_PKG_VERSION"));
-    std::process::exit(2);
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+use spock::catalog::{IndexRef, Root};
+use spock::format::schema::Attr;
+use spock::maintainer::{
+    ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
+};
+use spock::query::search::{Filter, Hit, SearchRequest};
+use spock::reader::{Reader, ReaderConfig};
+use spock::writer::{Writer, WriterConfig};
+use spock::{Error, Result};
+
+/// Search indexes on object storage.
+#[derive(Parser)]
+#[command(name = "spock", version)]
+struct Cli {
+    #[command(flatten)]
+    address: Address,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// Where the index is: a root, a namespace and an index name, or one index URL.
+#[derive(Args)]
+struct Address {
+    /// Root URL (`file:///path`).
+    #[arg(long, global = true, env = "SPOCK_ROOT")]
+    root: Option<String>,
+    /// Namespace under the root.
+    #[arg(long, global = true, env = "SPOCK_NAMESPACE")]
+    namespace: Option<String>,
+    /// Index name in the namespace.
+    #[arg(long, global = true)]
+    index: Option<String>,
+    /// URL of one index, `<root>/<namespace>/<index>`; it replaces the three above.
+    #[arg(long, global = true, conflicts_with = "index")]
+    index_url: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the namespaces of the root, or the indexes of the namespace.
+    Ls,
+    /// Create an empty index.
+    Create,
+    /// Load a batch file (`.jsonl`, `_bulk` NDJSON, `.gz`, or `-` for stdin).
+    Load {
+        #[arg(long)]
+        batch: String,
+        /// The batch id; it must be greater than the index's last one.
+        #[arg(long)]
+        batch_id: u64,
+        /// Accept a batch id that is not greater than the last one.
+        #[arg(long)]
+        force: bool,
+        /// Tantivy heap of the segment build in MiB.
+        #[arg(long)]
+        heap_mib: Option<usize>,
+    },
+    /// Search the index.
+    Query {
+        /// Query in Tantivy syntax over title and body.
+        q: String,
+        /// Exact match on an attribute: `key=value`; a number, `true`/`false` or a quoted
+        /// string is typed, anything else is text.
+        #[arg(long = "filter", value_name = "K=V")]
+        filters: Vec<String>,
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+        /// Query this snapshot instead of the latest one.
+        #[arg(long)]
+        snapshot: Option<i64>,
+    },
+    /// Print the live doc with an id.
+    Get { id: String },
+    /// Merge the live segments, dropping deleted docs.
+    Merge {
+        /// A single segment is merged when more than this share of its docs is deleted.
+        #[arg(long)]
+        deleted_ratio: Option<f64>,
+        /// Tantivy heap of the merge in MiB.
+        #[arg(long)]
+        heap_mib: Option<usize>,
+    },
+    /// Expire old snapshots and delete the files only they reached.
+    Expire {
+        /// Snapshots older than this many seconds may expire.
+        #[arg(long)]
+        older_than: Option<u64>,
+        /// The newest snapshots that are always kept.
+        #[arg(long)]
+        retain_last: Option<usize>,
+    },
+    /// Delete the files that no snapshot reaches.
+    Gc {
+        /// Only files last modified more than this many seconds ago are deleted.
+        #[arg(long)]
+        grace: Option<u64>,
+    },
+    /// Report snapshots, segments, the deleted ratio and bytes by kind.
+    Info,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("spock: {e}");
+            ExitCode::from(exit_code(&e))
+        }
+    }
+}
+
+/// 3 for a lost race, 1 for everything else.
+fn exit_code(e: &Error) -> u8 {
+    match e {
+        Error::LostRace { .. } => 3,
+        _ => 1,
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let json = cli.json;
+    let a = &cli.address;
+    match cli.command {
+        Command::Ls => {
+            let names = ls(a).await?;
+            print_value(json, &json!(names), |_| names.join("\n"));
+        }
+        Command::Create => {
+            let index = a.index()?;
+            Writer::create_index(&index).await?;
+            print_value(json, &json!({"created": index.url()}), |_| {
+                format!("created {}", index.url())
+            });
+        }
+        Command::Load {
+            batch,
+            batch_id,
+            force,
+            heap_mib,
+        } => {
+            let mut config = WriterConfig {
+                force,
+                ..WriterConfig::default()
+            };
+            if let Some(h) = heap_mib {
+                config.heap_mib = h;
+            }
+            let writer = Writer::new(&a.index()?, config);
+            let report = if batch == "-" {
+                writer.load_reader(std::io::stdin(), batch_id).await?
+            } else {
+                writer.load(&PathBuf::from(batch), batch_id).await?
+            };
+            let value = json!({
+                "batch_id": report.batch_id, "snapshot_id": report.snapshot_id,
+                "ops": report.ops, "upserts": report.upserts, "deletes": report.deletes,
+                "replaced": report.replaced, "segment": report.segment,
+                "attempts": report.attempts,
+            });
+            print_value(json, &value, |_| {
+                format!(
+                    "loaded batch {} as snapshot {}: {} ops, {} upserts, {} deletes, {} replaced",
+                    report.batch_id,
+                    report.snapshot_id,
+                    report.ops,
+                    report.upserts,
+                    report.deletes,
+                    report.replaced
+                )
+            });
+        }
+        Command::Query {
+            q,
+            filters,
+            k,
+            snapshot,
+        } => {
+            let mut req = SearchRequest::new(&q, k);
+            req.filters = filters
+                .iter()
+                .map(|f| parse_filter(f))
+                .collect::<Result<_>>()?;
+            let reader = Reader::open(&a.index()?, ReaderConfig::default()).await?;
+            let view = match snapshot {
+                Some(id) => reader.view_at(id).await?,
+                None => reader.view(),
+            };
+            let result = view.search(&req).await?;
+            let value = json!({
+                "total": result.total,
+                "hits": result.hits.iter().map(hit_json).collect::<Vec<_>>(),
+            });
+            print_value(json, &value, |_| {
+                let mut out = format!("{} matches", result.total);
+                for h in &result.hits {
+                    let title = h.source["title"].as_str().unwrap_or("");
+                    out += &format!("\n{:8.4}  {}  {title}", h.score, h.id);
+                }
+                out
+            });
+        }
+        Command::Get { id } => {
+            let reader = Reader::open(&a.index()?, ReaderConfig::default()).await?;
+            let hit = reader
+                .get(&id)
+                .await?
+                .ok_or_else(|| Error::NotFound(format!("doc {id}")))?;
+            println!("{}", serde_json::to_string(&hit_json(&hit))?);
+        }
+        Command::Merge {
+            deleted_ratio,
+            heap_mib,
+        } => {
+            let mut config = MergeConfig::default();
+            if let Some(r) = deleted_ratio {
+                config.deleted_ratio = r;
+            }
+            if let Some(h) = heap_mib {
+                config.heap_mib = h;
+            }
+            let r = Merger::new(&a.index()?, config).merge().await?;
+            let value = json!({
+                "merged": r.merged, "segment": r.segment, "snapshot_id": r.snapshot_id,
+                "live_docs": r.live_docs, "dropped_docs": r.dropped_docs,
+            });
+            print_value(json, &value, |_| {
+                if r.merged.is_empty() {
+                    "nothing to merge".to_string()
+                } else {
+                    format!(
+                        "merged {} segments: {} live docs, {} deleted docs dropped",
+                        r.merged.len(),
+                        r.live_docs,
+                        r.dropped_docs
+                    )
+                }
+            });
+        }
+        Command::Expire {
+            older_than,
+            retain_last,
+        } => {
+            let mut config = ExpireConfig::default();
+            if let Some(s) = older_than {
+                config.older_than = Duration::from_secs(s);
+            }
+            if let Some(n) = retain_last {
+                config.retain_last = n;
+            }
+            let r = expire(&a.index()?, &config).await?;
+            let value = json!({"expired": r.expired, "deleted": r.deleted});
+            print_value(json, &value, |_| {
+                format!(
+                    "expired {} snapshots, deleted {} files",
+                    r.expired.len(),
+                    r.deleted.len()
+                )
+            });
+        }
+        Command::Gc { grace } => {
+            let mut config = GcConfig::default();
+            if let Some(s) = grace {
+                config.grace = Duration::from_secs(s);
+            }
+            let r = gc(&a.index()?, &config).await?;
+            let value = json!({"deleted": r.deleted, "young": r.young});
+            print_value(json, &value, |_| {
+                format!(
+                    "deleted {} files, kept {} unreachable files within the grace period",
+                    r.deleted.len(),
+                    r.young
+                )
+            });
+        }
+        Command::Info => {
+            let info = index_info(&a.index()?).await?;
+            print_value(json, &serde_json::to_value(&info)?, |_| info_text(&info));
+        }
+    }
+    Ok(())
+}
+
+impl Address {
+    /// The root, and the namespace and index names when given (`--index-url` gives all three).
+    fn parts(&self) -> Result<(Root, Option<String>, Option<String>)> {
+        if let Some(url) = &self.index_url {
+            let mut parts = url.trim_end_matches('/').rsplitn(3, '/');
+            let (Some(index), Some(ns), Some(root)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(Error::Invalid(format!(
+                    "--index-url {url:?} is not <root>/<namespace>/<index>"
+                )));
+            };
+            return Ok((
+                Root::open(root)?,
+                Some(ns.to_string()),
+                Some(index.to_string()),
+            ));
+        }
+        let root = self.root.as_deref().ok_or_else(|| {
+            Error::Invalid("give --root (or SPOCK_ROOT), or --index-url".to_string())
+        })?;
+        Ok((
+            Root::open(root)?,
+            self.namespace.clone(),
+            self.index.clone(),
+        ))
+    }
+
+    fn index(&self) -> Result<IndexRef> {
+        let (root, ns, index) = self.parts()?;
+        let ns = ns.ok_or_else(|| {
+            Error::Invalid("give --namespace (or SPOCK_NAMESPACE), or --index-url".to_string())
+        })?;
+        let index =
+            index.ok_or_else(|| Error::Invalid("give --index, or --index-url".to_string()))?;
+        root.namespace(&ns)?.index(&index)
+    }
+}
+
+/// The namespaces of the root, or the indexes of the namespace if one is given.
+async fn ls(a: &Address) -> Result<Vec<String>> {
+    let (root, ns, _) = a.parts()?;
+    match ns {
+        Some(ns) => root.namespace(&ns)?.indexes().await,
+        None => root.namespaces().await,
+    }
+}
+
+/// `k=v`, with `v` read as a JSON number, bool or string if it is one, else as text.
+fn parse_filter(s: &str) -> Result<Filter> {
+    let (key, raw) = s
+        .split_once('=')
+        .ok_or_else(|| Error::Invalid(format!("filter {s:?} is not key=value")))?;
+    let value = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Bool(b)) => Attr::Bool(b),
+        Ok(Value::Number(n)) => Attr::Num(n),
+        Ok(Value::String(t)) => Attr::Str(t),
+        _ => Attr::Str(raw.to_string()),
+    };
+    Ok(Filter {
+        key: key.to_string(),
+        value,
+    })
+}
+
+fn hit_json(h: &Hit) -> Value {
+    json!({"id": h.id, "score": h.score, "source": h.source})
+}
+
+/// Prints `value` as JSON, or `text(value)` as text.
+fn print_value(json: bool, value: &Value, text: impl FnOnce(&Value) -> String) {
+    if json {
+        println!("{value}");
+    } else {
+        let out = text(value);
+        if !out.is_empty() {
+            println!("{out}");
+        }
+    }
+}
+
+fn info_text(i: &IndexInfo) -> String {
+    let mut out = format!("index      {}\n", i.url);
+    out += &format!(
+        "snapshot   {} ({} total), last batch {}\n",
+        i.current_snapshot
+            .map_or("none".to_string(), |s| s.to_string()),
+        i.snapshots.len(),
+        i.last_batch_id
+            .map_or("none".to_string(), |b| b.to_string()),
+    );
+    out += &format!(
+        "docs       {} in {} segments, {} deleted ({:.1}%)\n",
+        i.docs,
+        i.segments.len(),
+        i.deleted,
+        i.deleted_ratio * 100.0
+    );
+    out += &format!(
+        "bytes      segments {}, deletes {}, manifests {}, metadata {}\n",
+        i.bytes.segments, i.bytes.deletes, i.bytes.manifests, i.bytes.metadata
+    );
+    out += "snapshots:";
+    for s in &i.snapshots {
+        let batch = s.batch_id.map_or(String::new(), |b| format!(" batch {b}"));
+        out += &format!("\n  {} {}{batch}", s.id, s.operation);
+    }
+    out += "\nsegments:";
+    for s in &i.segments {
+        out += &format!(
+            "\n  {} {} bytes, {} docs, {} deleted",
+            s.url, s.bytes, s.docs, s.deleted
+        );
+    }
+    out
 }

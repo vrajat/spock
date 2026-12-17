@@ -19,7 +19,9 @@ use tokio::task::JoinHandle;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::dv;
-use crate::format::schema::{self, ANALYZER_PROPERTY, ANALYZER_VERSION, SpockSchema};
+use crate::format::schema::{
+    self, ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
+};
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
@@ -277,6 +279,16 @@ impl Shared {
             other => {
                 return Err(Error::Invalid(format!(
                     "{}: {ANALYZER_PROPERTY} is {other:?}, this reader needs {ANALYZER_VERSION:?}",
+                    self.index.url()
+                )));
+            }
+        }
+        match md.properties().get(FORMAT_PROPERTY) {
+            None => {}
+            Some(v) if v == FORMAT_VERSION => {}
+            Some(v) => {
+                return Err(Error::Unsupported(format!(
+                    "{}: {FORMAT_PROPERTY} is {v:?}, this reader supports {FORMAT_VERSION:?}",
                     self.index.url()
                 )));
             }
