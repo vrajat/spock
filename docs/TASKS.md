@@ -145,10 +145,10 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
 - **Deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
 - **Deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
+- **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.
 - **Files:** `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
 - **Done when** `shellcheck` passes, and a run killed mid-phase and restarted finishes with the same phase files.
 
-- **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.
