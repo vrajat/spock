@@ -18,6 +18,7 @@ use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
 use crate::index::directory::{DELETE_OPSTAMP, alive_file};
+use crate::maintainer::tokens;
 use crate::table::settle::settle;
 use crate::table::snapshot::{DvRef, LiveSegment, SnapshotBuilder};
 use crate::writer::{Failpoint, Step};
@@ -333,6 +334,12 @@ fn merge_dir(
     writer.set_merge_policy(Box::new(NoMergePolicy));
     let mut ids = index.searchable_segment_ids()?;
     let flushed = ids.len();
+    // Exact live token totals of the inputs, for the merges that drop deleted docs (see `tokens`).
+    let exact = if with_deletes.is_empty() {
+        None
+    } else {
+        Some(tokens::live_totals(&index)?)
+    };
     let mut first = true;
     while ids.len() > 1 || (first && !with_deletes.is_empty()) {
         for chunk in ids.chunks(MERGE_FANIN) {
@@ -341,7 +348,21 @@ fn merge_dir(
                     .iter()
                     .any(|id| with_deletes.contains(&id.uuid_string()));
             if chunk.len() > 1 || deletes {
-                writer.merge(chunk).wait()?;
+                let merged = writer.merge(chunk).wait()?;
+                if let (true, Some(exact), Some(merged)) = (deletes, &exact, merged) {
+                    let parts = chunk
+                        .iter()
+                        .map(|id| {
+                            exact.get(id).copied().ok_or_else(|| {
+                                Error::Invalid(format!("no token totals for {}", id.uuid_string()))
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    // `None`: an input merged before totals were exact; Tantivy's estimate stands.
+                    if let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() {
+                        tokens::patch(&index, dir.path(), &merged, tokens::sum(parts))?;
+                    }
+                }
             }
         }
         first = false;

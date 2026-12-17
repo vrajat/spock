@@ -4,7 +4,8 @@
 //! Reads split into blocks of [`BLOCK`] bytes keyed by (object URL, block). Missing blocks of one
 //! object that are wanted together are fetched with one range GET per run: the reads of a
 //! round register their blocks and yield once, and the first to wake takes everything pending
-//! for the object and merges runs whose gap is at most [`COALESCE_GAP`]. A block that is
+//! for the object and plans its GETs with [`plan_runs`]: as few as possible, joining runs
+//! across gaps while the gap bytes fetched in vain stay within a budget. A block that is
 //! already being fetched is waited for, not fetched again.
 
 use std::collections::{BTreeMap, HashMap};
@@ -26,9 +27,11 @@ use crate::{Error, Result};
 /// Block size in bytes. 16 KiB: see "Block size" in the TRD for the measurements behind it.
 pub const BLOCK: u64 = 16 << 10;
 
-/// Two missing runs of one object whose gap is at most this many bytes share one range GET;
-/// the gap is fetched too and cached.
-pub const COALESCE_GAP: u64 = 64 << 10;
+/// Floor of the per-round gap budget of one object: a round may fetch this many gap bytes (cached,
+/// but not asked for) to save GETs, or as many as the bytes it asked for if that is more. At
+/// object-store speeds a GET costs about as much as 1 MiB of transfer, so 256 KiB of waste is a
+/// good price for a GET; the second term keeps the waste within 2x of what was needed.
+pub const COALESCE_EXTRA: u64 = 256 << 10;
 
 type BlockKey = (Arc<str>, u64);
 
@@ -283,15 +286,12 @@ impl BlockCache {
             scope,
             blocks,
         } = pending;
+        let ids: Vec<u64> = blocks.keys().copied().collect();
         let mut runs: Vec<Run> = vec![];
-        for (id, tx) in blocks {
-            match runs.last_mut() {
-                Some((r, wanted)) if (id - r.end) * BLOCK <= COALESCE_GAP => {
-                    r.end = id + 1;
-                    wanted.push((id, tx));
-                }
-                _ => runs.push((id..id + 1, vec![(id, tx)])),
-            }
+        let mut txs = blocks.into_iter();
+        for r in plan_runs(&ids) {
+            let wanted: Vec<_> = txs.by_ref().take(r.len()).collect();
+            runs.push((ids[r.start]..ids[r.end - 1] + 1, wanted));
         }
         for (run, wanted) in runs {
             let cache = self.clone();
@@ -389,6 +389,43 @@ fn fnv1a(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Groups the sorted block ids into runs, one GET each, as slices of `ids`. Runs are joined
+/// across the smallest gaps first while the gap bytes of all joins stay within
+/// `max(COALESCE_EXTRA, bytes wanted)`, which is the same as splitting at the largest gaps.
+/// Adjacent blocks always share a run.
+pub fn plan_runs(ids: &[u64]) -> Vec<Range<usize>> {
+    if ids.is_empty() {
+        return vec![];
+    }
+    // Gap i lies between ids[i] and ids[i + 1], in blocks.
+    let mut gaps: Vec<(u64, usize)> = ids
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| (w[1] - w[0] - 1, i))
+        .collect();
+    gaps.sort_unstable();
+    let mut budget = COALESCE_EXTRA.max(ids.len() as u64 * BLOCK);
+    let mut split = vec![false; ids.len() - 1];
+    for (blocks, i) in gaps {
+        let bytes = blocks * BLOCK;
+        if bytes <= budget {
+            budget -= bytes;
+        } else {
+            split[i] = true;
+        }
+    }
+    let mut runs = vec![];
+    let mut start = 0;
+    for (i, s) in split.iter().enumerate() {
+        if *s {
+            runs.push(start..i + 1);
+            start = i + 1;
+        }
+    }
+    runs.push(start..ids.len());
+    runs
 }
 
 fn blocks_of(range: &Range<u64>) -> impl Iterator<Item = u64> + use<> {

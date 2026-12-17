@@ -57,6 +57,6 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     Ok(json!({
         "ok": true, "open_ms": open_ms, "query_ms": query_ms,
         "open": io_json(&open_io), "query": io_json(&query_io),
-        "found": found, "total": total, "peak_rss_bytes": peak_rss_bytes(),
+        "found": found, "total": total, "peak_rss_bytes": peak_rss_bytes(), "peak_held_bytes": super::report::peak_held_bytes(),
     }))
 }

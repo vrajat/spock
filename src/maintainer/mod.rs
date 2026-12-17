@@ -6,6 +6,7 @@ pub mod expire;
 pub mod gc;
 pub mod info;
 pub mod merge;
+pub mod tokens;
 
 use std::collections::BTreeSet;
 

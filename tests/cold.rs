@@ -335,7 +335,7 @@ fn bytes_of(c: &Counts) -> u64 {
     Kind::ALL.iter().map(|k| c.bytes(*k)).sum()
 }
 
-/// Done when: a round makes at most one GET per segment file touched on a fresh view's first
+/// Done when: a round makes at most one GET per segment touched on a fresh view's first
 /// query, and G2 holds (at most 20 GETs, 2 MiB, 3 rounds).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_query_makes_one_get_per_segment_file_per_round() {
@@ -349,12 +349,11 @@ async fn a_cold_query_makes_one_get_per_segment_file_per_round() {
     println!("cold query: {}", describe(&c));
     assert!(!result.hits.is_empty());
     assert_eq!(c.rounds(), 3);
-    // Round 1 makes one GET per segment (the term dictionary). Round 2 makes two (postings
-    // from two places in the index file) and round 3 two (the stored docs and their offset
-    // index at the end of the store file): runs more than `COALESCE_GAP` apart stay apart.
-    // Without coalescing a round makes a GET per term and segment.
+    // Each round reads a segment's runs with one GET when the gaps between them fit the
+    // per-round budget (`COALESCE_EXTRA` or the bytes asked for). Without coalescing a round
+    // makes a GET per term and segment.
     assert!(
-        c.requests(Kind::RangeGet) <= segments * 5,
+        c.requests(Kind::RangeGet) <= segments * 3,
         "{} GETs for {segments} segments in {} rounds",
         c.requests(Kind::RangeGet),
         c.rounds()
@@ -399,9 +398,14 @@ async fn concurrent_identical_cold_queries_do_not_double_fetch() {
         describe(&one),
         describe(&delta)
     );
-    // The four ran at once, so rounds may split a run differently, but no block is read twice:
-    // the bytes are those of one query.
-    assert_eq!(bytes_of(&delta), bytes_of(&one));
+    // The four ran at once, so rounds may group runs and gap blocks differently, but wanted blocks
+    // are fetched once: without dedupe the four would read about 4x one query's bytes.
+    assert!(
+        bytes_of(&delta) < 3 * bytes_of(&one),
+        "{} vs {}",
+        bytes_of(&delta),
+        bytes_of(&one)
+    );
     assert!(delta.requests(Kind::RangeGet) <= 2 * one.requests(Kind::RangeGet));
     assert_eq!(sum, delta);
 }

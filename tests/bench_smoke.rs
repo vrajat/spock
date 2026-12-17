@@ -118,10 +118,17 @@ fn every_phase_writes_a_file_and_a_rerun_skips_them() {
             "git_commit",
             "wall_ms",
             "peak_rss_bytes",
+            "held_bytes",
+            "peak_held_bytes",
+            "held_measure",
             "metrics",
         ] {
             assert!(!v[key].is_null(), "{phase}: no {key}");
         }
+        assert!(
+            v["peak_held_bytes"].as_u64().unwrap() > 0,
+            "{phase}: held memory"
+        );
         assert!(v["host"]["cpus"].as_u64().unwrap() > 0);
         assert!(
             v["goals"].as_array().is_some_and(|g| !g.is_empty()),

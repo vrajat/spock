@@ -224,19 +224,14 @@ pub async fn run(opts: &Options) -> Result<Value> {
         ),
         goal_ge("G16.changes_overlap", changed.mean_overlap, 0.9),
     ];
-    if had_dvs {
-        goals.push(goal_ge(
-            "G16.merge_overlap_with_dvs",
-            merged.mean_overlap,
-            0.99,
-        ));
-    } else {
-        goals.push(goal_ge(
-            "G16.merge_overlap_up_to_ties",
-            merged.mean_up_to_ties,
-            1.0,
-        ));
-    }
+    // Merged token totals are exact even when segments had DVs, so a merge matches an index of
+    // the live docs up to ties either way.
+    goals.push(goal_ge(
+        "G16.merge_overlap_up_to_ties",
+        merged.mean_up_to_ties,
+        1.0,
+    ));
+    goals.push(goal_measured("G16.merge_overlap", merged.mean_overlap));
     goals.push(goal_le(
         "G16.merge_count_mismatches",
         merged.count_mismatches as f64,

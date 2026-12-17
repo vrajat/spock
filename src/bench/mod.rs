@@ -194,6 +194,7 @@ fn parse_phases(phases: &str) -> Result<Vec<String>> {
 
 /// Runs one phase here and writes its file.
 async fn run_one(opts: &Options, phase: &str) -> Result<()> {
+    report::start_sampler();
     let started = unix_secs();
     let t = Instant::now();
     let mut body = match phase {
@@ -221,7 +222,9 @@ async fn run_one(opts: &Options, phase: &str) -> Result<()> {
     obj.insert("git_commit".into(), json!(report::git_commit()));
     obj.insert("started_at_unix".into(), json!(started));
     obj.insert("wall_ms".into(), json!(ms(t)));
-    obj.insert("peak_rss_bytes".into(), json!(report::peak_rss_bytes()));
+    for (k, v) in report::memory_json().as_object().into_iter().flatten() {
+        obj.insert(k.clone(), v.clone());
+    }
     report::write_atomic(&opts.phase_file(phase), &body)?;
     Ok(())
 }

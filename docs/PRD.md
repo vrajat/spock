@@ -79,6 +79,8 @@ Full-text search indexes that live only on object storage, loaded in batches and
 | G5 | Floor: local disk, fresh process; warm | < 100 ms; p50 < 5 ms |
 | G6 | Get by id, fresh process | p50 < 500 ms |
 
+Note on G2: a query reads every segment in each of its 3 rounds, so GETs grow with the segment count: about 3 to 4 more per segment (term dictionary, then postings from one or two places), on top of at most 10 for the top-10 stored docs, which lie far apart. Measured on W1M (1M docs, one 2 GB segment merged, or split into N): p50 GETs 12, 17, 28 and 47 at 1, 2, 5 and 10 segments. So the 20-GET target holds up to about 3 segments of that size, and maintenance (merge) keeps segment counts there; smaller segments read fewer scattered places and hold it longer.
+
 ### Loads (ephemeral writer on S3)
 
 | # | Metric | Target |
@@ -88,7 +90,7 @@ Full-text search indexes that live only on object storage, loaded in batches and
 | G9 | 10% batch: start to exit | < 5 min |
 | G10 | Requests and bytes per batch (GET, PUT, LIST, DELETE) | measured |
 | G11 | Freshness: batch start until a fresh reader sees the batch's last op | ≤ G8 + 1 s |
-| G12 | Writer peak memory, full PMC load | ≤ configured budget + 25% |
+| G12 | Writer peak memory, full PMC load (memory the process holds: macOS `phys_footprint`, Linux anonymous RSS; file-backed pages the OS can drop are not counted) | ≤ configured budget + 25% |
 | G13 | Storage on S3 after the 10% batch, before and after maintenance | measured |
 
 ### Maintenance and correctness
@@ -97,7 +99,7 @@ Full-text search indexes that live only on object storage, loaded in batches and
 |---|---|---|
 | G14 | Merge to one segment after the 10% batch: wall time, bytes read and written | measured |
 | G15 | Cold and warm query latency vs segment count (1, 2, 5, 10) | measured |
-| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs; 100% up to ties when no merged segment had a DV; when merged segments had DVs, mean overlap ≥ 0.99 (Tantivy estimates their token totals from quantized fieldnorms) |
+| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs and 100% up to ties, also when merged segments had DVs (the merge makes their token totals exact; Tantivy would estimate them from quantized fieldnorms) |
 | G17 | Readers during 20 loads and merges: errors, mixed-version results | 0, 0 |
 
 Targets are what we expect to reach. The bench report records the real values. A missed target is a finding, not a failure of the POC.

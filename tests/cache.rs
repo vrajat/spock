@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use spock::index::cache::{BLOCK, BlockCache, COALESCE_GAP};
+use spock::index::cache::{BLOCK, BlockCache, COALESCE_EXTRA, plan_runs};
 use spock::storage::{Kind, Store};
 use tempfile::TempDir;
 
@@ -137,12 +137,12 @@ async fn the_disk_tier_survives_a_new_cache() {
     assert_eq!(third.stats().fetched, 3);
 }
 
-/// Reads issued together merge when their gap is at most `COALESCE_GAP`, so a round makes one
+/// Reads issued together merge while their gaps fit the extra-bytes budget, so a round makes one
 /// GET per run; a block that two reads want is fetched once.
 #[tokio::test]
 async fn concurrent_reads_merge_across_small_gaps_and_share_blocks() {
     let dir = TempDir::new().unwrap();
-    let gap = COALESCE_GAP / BLOCK;
+    let gap = COALESCE_EXTRA / BLOCK;
     let (a, b, c) = (1, 1 + 1 + gap, 1 + 1 + gap + 1 + gap + 1);
     let size = (c + 3) * BLOCK;
     let store = store_with_object(&dir, size);
@@ -174,4 +174,24 @@ async fn concurrent_reads_merge_across_small_gaps_and_share_blocks() {
         .await
         .unwrap();
     assert_eq!(range_gets(&store), before + 2);
+}
+
+/// Runs join across the smallest gaps first within `max(COALESCE_EXTRA, wanted bytes)`;
+/// adjacent blocks always join; a gap over the budget splits.
+#[test]
+fn plan_runs_joins_within_the_gap_budget_and_splits_at_the_largest_gaps() {
+    let extra = COALESCE_EXTRA / BLOCK;
+    assert!(plan_runs(&[]).is_empty());
+    assert_eq!(plan_runs(&[7]), vec![0..1]);
+    assert_eq!(plan_runs(&[3, 4, 5]), vec![0..3]);
+    // Gaps of 100 blocks (1.6 MiB) are far over the budget.
+    assert_eq!(plan_runs(&[0, 101, 202]), vec![0..1, 1..2, 2..3]);
+    // Scattered blocks whose gaps total the budget share one GET ...
+    assert_eq!(plan_runs(&[0, 1 + extra / 2, 2 + extra]), vec![0..3]);
+    // ... one block over splits at the largest gap.
+    assert_eq!(plan_runs(&[0, 1 + extra / 2, 3 + extra]), vec![0..2, 2..3]);
+    // The budget grows with the bytes asked for: 40 adjacent-pair blocks buy a larger gap.
+    let mut ids: Vec<u64> = (0..40).collect();
+    ids.push(40 + extra + 8);
+    assert_eq!(plan_runs(&ids), vec![0..41]);
 }

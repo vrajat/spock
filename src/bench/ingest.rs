@@ -50,6 +50,8 @@ pub async fn load(opts: &Options) -> Result<Value> {
     let index = opts.index(MAIN)?;
     fresh_index(&index).await?;
     let (r, wall, io) = load_file(opts, &index, &opts.batch("load")?, 1).await?;
+    // G12 counts the memory the process holds (see `report::held_bytes`), not file-backed pages.
+    let held_mib = report::peak_held_bytes() as f64 / (1 << 20) as f64;
     let rss_mib = report::peak_rss_bytes() as f64 / (1 << 20) as f64;
     let cfg = opts.writer_config();
     let budget_mib = (cfg.heap_mib + cfg.resolve_cache_mib) as f64;
@@ -59,7 +61,8 @@ pub async fn load(opts: &Options) -> Result<Value> {
         "goals": [
             goal_lt("G7", wall / 1000.0, 300.0),
             goal_measured("G10", io.total_requests() as f64),
-            goal_le("G12", rss_mib, budget_mib * 1.25),
+            goal_le("G12", held_mib, budget_mib * 1.25),
+            goal_measured("G12.peak_rss_mib", rss_mib),
         ],
     }))
 }

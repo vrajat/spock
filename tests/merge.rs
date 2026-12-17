@@ -118,10 +118,9 @@ async fn merged_segment_equals_an_index_of_the_live_docs() {
     }
 }
 
-/// Segments with DVs merge into one segment with no DV and without the deleted docs. Tantivy
-/// estimates a field's token total from quantized fieldnorms when it merges segments with
-/// deletes, so scores differ from a fresh index of the live docs by under 1%; the matching
-/// docs are exactly the live ones.
+/// Segments with DVs merge into one segment with no DV and without the deleted docs. The merged
+/// token totals are exact (Tantivy would estimate them), so top 10 and every score equal one
+/// in-memory index over the live docs, and the matching docs are exactly the live ones.
 #[tokio::test(flavor = "multi_thread")]
 async fn merge_drops_deleted_docs_and_leaves_no_dv() {
     let f = Fixture::build(&[400, 300, 250], Some(7)).await;
@@ -159,11 +158,17 @@ async fn merge_drops_deleted_docs_and_leaves_no_dv() {
         );
         let want_ids: HashSet<_> = want.iter().map(|(id, _)| id.clone()).collect();
         assert_eq!(ids, want_ids, "{q}: matching docs");
+        let want_all = want.clone();
         let want: std::collections::HashMap<_, _> = want.into_iter().collect();
         for (id, g) in scored(&all) {
             let w = want[&id];
-            assert!((g - w).abs() <= 0.01 * w.abs(), "{q}: {id}: {g} vs {w}");
+            assert!(
+                (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                "{q}: {id}: {g} vs {w}"
+            );
         }
+        let top = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        assert_same_ranking(&scored(&top), &want_all, 10, q);
     }
     // A view pinned before the merge still shows the old segments.
     assert_eq!(pinned.segment_count(), 3);
