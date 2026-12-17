@@ -111,8 +111,8 @@ async fn creating_an_existing_index_fails() {
     cleanup(&url).await;
 }
 
-/// A segment larger than one part goes up through the multipart writer, counts as one PUT and
-/// reads back intact; the LIST entry carries its last-modified time, and URLs round-trip.
+/// A segment larger than one part goes up through the multipart writer, counts as initiate,
+/// each part and complete (five PUTs for 20 MiB in 8 MiB parts) and reads back intact; the LIST entry carries its last-modified time, and URLs round-trip.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_upload_is_multipart_and_lists_with_a_modification_time() {
     let Some(url) = s3_root() else { return };
@@ -129,7 +129,13 @@ async fn a_large_upload_is_multipart_and_lists_with_a_modification_time() {
     }
     let size = writer.close().await.unwrap();
     assert_eq!(size, (parts << 20) as u64);
-    assert_eq!(store.counters().snapshot().requests(Kind::Put), 1);
+    let counts = store.counters().snapshot();
+    assert_eq!(
+        counts.requests(Kind::Put),
+        1 + 3 + 1,
+        "initiate, 3 parts, complete"
+    );
+    assert_eq!(counts.bytes(Kind::Put), size);
 
     assert_eq!(store.stat(key).await.unwrap().unwrap().size, size);
     let tail = store.read_suffix(key, size, 16).await.unwrap();

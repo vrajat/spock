@@ -4,4 +4,4 @@ pub mod iceberg_io;
 pub mod local_cas;
 pub mod store;
 
-pub use store::{Counters, Counts, Kind, ListEntry, ObjectMeta, Store};
+pub use store::{Counters, Counts, Kind, ListEntry, ObjectMeta, Store, spawn_blocking};

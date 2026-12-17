@@ -277,7 +277,7 @@ impl Warmed {
     /// reads only what the warm-up loaded.
     pub async fn collect(&self) -> Result<Collected> {
         let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
-        let (total, top) = tokio::task::spawn_blocking(move || {
+        let (total, top) = crate::storage::spawn_blocking(move || {
             searcher.search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))
         })
         .await

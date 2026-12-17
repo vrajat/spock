@@ -1,9 +1,13 @@
 //! Block cache for segment and DV objects: a memory LRU with a byte budget, and optionally a
 //! disk directory. Objects are immutable, so entries never go stale.
 //!
-//! Reads split into 64 KiB blocks keyed by (object URL, block). Missing blocks that touch are
-//! fetched with one range GET.
+//! Reads split into blocks of [`BLOCK`] bytes keyed by (object URL, block). Missing blocks of one
+//! object that are wanted together are fetched with one range GET per run: the reads of a
+//! round register their blocks and yield once, and the first to wake takes everything pending
+//! for the object and merges runs whose gap is at most [`COALESCE_GAP`]. A block that is
+//! already being fetched is waited for, not fetched again.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -12,14 +16,74 @@ use std::sync::{Arc, Mutex};
 
 use lru::LruCache;
 use tantivy::directory::OwnedBytes;
+use tokio::runtime::Handle;
+use tokio::sync::watch;
 
-use crate::storage::Store;
+use crate::storage::store::{capture_scope, in_scope};
+use crate::storage::{Counters, Store};
 use crate::{Error, Result};
 
-/// Block size in bytes.
-pub const BLOCK: u64 = 64 << 10;
+/// Block size in bytes. 16 KiB: see "Block size" in the TRD for the measurements behind it.
+pub const BLOCK: u64 = 16 << 10;
+
+/// Two missing runs of one object whose gap is at most this many bytes share one range GET;
+/// the gap is fetched too and cached.
+pub const COALESCE_GAP: u64 = 64 << 10;
 
 type BlockKey = (Arc<str>, u64);
+
+/// What a fetch publishes for one block: bytes, or the error text.
+type Fetched = Option<std::result::Result<OwnedBytes, String>>;
+
+/// Blocks registered for the next flush of one object, for one counter scope.
+struct Pending {
+    store: Store,
+    key: String,
+    size: u64,
+    scope: Option<Arc<Counters>>,
+    blocks: BTreeMap<u64, watch::Sender<Fetched>>,
+}
+
+type Slot = (Arc<str>, usize);
+
+/// A run of blocks to fetch with one GET, and the blocks of it that someone waits for.
+type Run = (Range<u64>, Vec<(u64, watch::Sender<Fetched>)>);
+
+#[derive(Default)]
+struct Fetches {
+    /// Blocks that are registered or being fetched; waiters clone the receiver.
+    inflight: HashMap<BlockKey, watch::Receiver<Fetched>>,
+    /// Registered blocks, by object and scope, until a flush takes them.
+    pending: HashMap<Slot, Pending>,
+}
+
+/// Removes a fetch's blocks from `inflight` when it ends, however it ends.
+struct Landed {
+    cache: Arc<BlockCache>,
+    keys: Vec<BlockKey>,
+}
+
+impl Drop for Landed {
+    fn drop(&mut self) {
+        let mut f = self.cache.fetches.lock().unwrap();
+        for k in &self.keys {
+            f.inflight.remove(k);
+        }
+    }
+}
+
+/// Flushes a slot when dropped, so a read that is cancelled after it registered does not
+/// leave blocks that nobody fetches.
+struct FlushOnDrop {
+    cache: Arc<BlockCache>,
+    slot: Slot,
+}
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        self.cache.flush(&self.slot);
+    }
+}
 
 /// Counts of block lookups since the cache was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,6 +104,7 @@ pub struct BlockCache {
     memory: Mutex<Memory>,
     budget: usize,
     disk: Option<PathBuf>,
+    fetches: Mutex<Fetches>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
     fetched: AtomicU64,
@@ -68,6 +133,7 @@ impl BlockCache {
             }),
             budget,
             disk,
+            fetches: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
@@ -101,10 +167,10 @@ impl BlockCache {
         blocks.map(|b| assemble(&b, &range))
     }
 
-    /// The bytes of `range` of the object `key` (of `size` bytes): cached blocks, plus one
-    /// range GET for each run of missing blocks.
+    /// The bytes of `range` of the object `key` (of `size` bytes): cached blocks, plus the
+    /// missing ones fetched together with the other reads of the same round.
     pub async fn read(
-        &self,
+        self: &Arc<Self>,
         store: &Store,
         url: &Arc<str>,
         key: &str,
@@ -120,25 +186,151 @@ impl BlockCache {
                 format!("{key}: read {range:?} past its size {size}"),
             )));
         }
+        let first = range.start / BLOCK;
         let mut blocks: Vec<Option<OwnedBytes>> = blocks_of(&range)
             .map(|b| self.block(url, size, b))
             .collect();
-        let first = range.start / BLOCK;
-        for run in missing_runs(&blocks) {
-            let from = (first + run.start as u64) * BLOCK;
-            let to = ((first + run.end as u64) * BLOCK).min(size);
-            let bytes = store.read_range(key, from..to).await?;
-            for (i, slot) in blocks[run.clone()].iter_mut().enumerate() {
-                let start = i * BLOCK as usize;
-                let end = (start + BLOCK as usize).min(bytes.len());
-                let block = OwnedBytes::new(bytes[start..end].to_vec());
-                self.put(url, first + (run.start + i) as u64, &block);
-                *slot = Some(block);
+        if blocks.iter().any(Option::is_none) {
+            let (waits, slot) = self.register(store, url, key, size, first, &blocks);
+            let flush = FlushOnDrop {
+                cache: self.clone(),
+                slot,
+            };
+            tokio::task::yield_now().await;
+            drop(flush);
+            for (i, mut rx) in waits {
+                let got = rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| io::Error::other(format!("{key}: block fetch was lost")))?
+                    .clone();
+                match got.expect("waited for a value") {
+                    Ok(b) => blocks[i] = Some(b),
+                    Err(e) => return Err(Error::Io(io::Error::other(e))),
+                }
             }
-            self.fetched.fetch_add(run.len() as u64, Ordering::Relaxed);
         }
         let blocks: Vec<_> = blocks.into_iter().flatten().collect();
         Ok(assemble(&blocks, &range))
+    }
+
+    /// Registers the missing blocks: waits on those in flight, queues the rest. Returns what to
+    /// wait for (index into the read's blocks, receiver) and the pending slot used.
+    fn register(
+        &self,
+        store: &Store,
+        url: &Arc<str>,
+        key: &str,
+        size: u64,
+        first: u64,
+        blocks: &[Option<OwnedBytes>],
+    ) -> (Vec<(usize, watch::Receiver<Fetched>)>, Slot) {
+        let scope = capture_scope();
+        let slot = (
+            url.clone(),
+            scope.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize),
+        );
+        let mut waits = vec![];
+        let mut f = self.fetches.lock().unwrap();
+        for (i, _) in blocks.iter().enumerate().filter(|(_, b)| b.is_none()) {
+            let id = first + i as u64;
+            let bk = (url.clone(), id);
+            if let Some(rx) = f.inflight.get(&bk) {
+                waits.push((i, rx.clone()));
+                continue;
+            }
+            // A fetch may have landed since the lookup: it caches before it leaves `inflight`.
+            if let Some(b) = self.memory.lock().unwrap().lru.get(&bk) {
+                self.memory_hits.fetch_add(1, Ordering::Relaxed);
+                waits.push((i, watch::channel(Some(Ok(b.clone()))).1));
+                continue;
+            }
+            let (tx, rx) = watch::channel(None);
+            f.inflight.insert(bk, rx.clone());
+            f.pending
+                .entry(slot.clone())
+                .or_insert_with(|| Pending {
+                    store: store.clone(),
+                    key: key.to_string(),
+                    size,
+                    scope: scope.clone(),
+                    blocks: BTreeMap::new(),
+                })
+                .blocks
+                .insert(id, tx);
+            waits.push((i, rx));
+        }
+        (waits, slot)
+    }
+
+    /// Takes the blocks pending in `slot` and starts one fetch per merged run.
+    fn flush(self: &Arc<Self>, slot: &Slot) {
+        let Some(pending) = self.fetches.lock().unwrap().pending.remove(slot) else {
+            return;
+        };
+        let Ok(rt) = Handle::try_current() else {
+            let mut f = self.fetches.lock().unwrap();
+            for id in pending.blocks.keys() {
+                f.inflight.remove(&(slot.0.clone(), *id));
+            }
+            return;
+        };
+        let url = &slot.0;
+        let Pending {
+            store,
+            key,
+            size,
+            scope,
+            blocks,
+        } = pending;
+        let mut runs: Vec<Run> = vec![];
+        for (id, tx) in blocks {
+            match runs.last_mut() {
+                Some((r, wanted)) if (id - r.end) * BLOCK <= COALESCE_GAP => {
+                    r.end = id + 1;
+                    wanted.push((id, tx));
+                }
+                _ => runs.push((id..id + 1, vec![(id, tx)])),
+            }
+        }
+        for (run, wanted) in runs {
+            let cache = self.clone();
+            let (store, key, url) = (store.clone(), key.clone(), url.clone());
+            let guard = Landed {
+                cache: self.clone(),
+                keys: wanted.iter().map(|(id, _)| (url.clone(), *id)).collect(),
+            };
+            let fetch = async move {
+                let _guard = guard;
+                let from = run.start * BLOCK;
+                let to = (run.end * BLOCK).min(size);
+                let bytes = match store.read_range(&key, from..to).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        for (_, tx) in &wanted {
+                            tx.send_replace(Some(Err(e.to_string())));
+                        }
+                        return;
+                    }
+                };
+                let slice = |id: u64| {
+                    let start = ((id - run.start) * BLOCK) as usize;
+                    let end = (start + BLOCK as usize).min(bytes.len());
+                    OwnedBytes::new(bytes[start..end].to_vec())
+                };
+                // Gap blocks are cached too: they were paid for.
+                for id in run.clone() {
+                    cache.put(&url, id, &slice(id));
+                }
+                cache
+                    .fetched
+                    .fetch_add(run.end - run.start, Ordering::Relaxed);
+                for (id, tx) in &wanted {
+                    tx.send_replace(Some(Ok(slice(*id))));
+                }
+            };
+            rt.spawn(in_scope(scope.clone(), fetch));
+        }
     }
 
     /// A block from memory, else from disk (then promoted to memory).
@@ -188,7 +380,7 @@ impl BlockCache {
 
     fn disk_path(&self, url: &str, block: u64) -> Option<PathBuf> {
         let dir = self.disk.as_ref()?;
-        Some(dir.join(format!("{:016x}-{block}.blk", fnv1a(url))))
+        Some(dir.join(format!("{:016x}-{BLOCK}-{block}.blk", fnv1a(url))))
     }
 }
 
@@ -201,20 +393,6 @@ fn fnv1a(s: &str) -> u64 {
 
 fn blocks_of(range: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
     range.start / BLOCK..=(range.end - 1) / BLOCK
-}
-
-/// Index ranges of the consecutive `None` entries.
-fn missing_runs(blocks: &[Option<OwnedBytes>]) -> Vec<Range<usize>> {
-    let mut runs: Vec<Range<usize>> = vec![];
-    for (i, b) in blocks.iter().enumerate() {
-        if b.is_none() {
-            match runs.last_mut() {
-                Some(r) if r.end == i => r.end += 1,
-                _ => runs.push(i..i + 1),
-            }
-        }
-    }
-    runs
 }
 
 /// The bytes of `range` from the consecutive blocks that cover it.

@@ -217,6 +217,13 @@ impl<'a> SnapshotBuilder<'a> {
                 kept.push(m.file);
                 continue;
             }
+            // Nothing left to keep: the manifest would be all Deleted, which no list carries.
+            if m.entries
+                .iter()
+                .all(|e| merged.contains(e.data_file().file_path()))
+            {
+                continue;
+            }
             let mut w = self.writer(true)?;
             for e in &m.entries {
                 if merged.contains(e.data_file().file_path()) {
@@ -264,6 +271,9 @@ impl<'a> SnapshotBuilder<'a> {
         };
         if add.is_empty() && !base.iter().flat_map(|m| &m.entries).any(dropped) {
             return Ok(base.into_iter().map(|m| m.file).collect());
+        }
+        if add.is_empty() && base.iter().flat_map(|m| &m.entries).all(dropped) {
+            return Ok(vec![]);
         }
         let mut w = self.writer(false)?;
         for e in base.iter().flat_map(|m| &m.entries) {
@@ -320,6 +330,7 @@ impl<'a> SnapshotBuilder<'a> {
         let md = self.table.metadata().clone();
         let first_row_id = md.next_row_id();
         let added_rows: u64 = segments.iter().map(|s| s.record_count()).sum();
+        let added_files = segments.len();
         if !segments.is_empty() {
             let mut w = self.writer(true)?;
             for s in segments {
@@ -327,6 +338,12 @@ impl<'a> SnapshotBuilder<'a> {
             }
             data.push(w.write_manifest_file().await?);
         }
+
+        // A manifest with no live entry (only Deleted ones) adds nothing to this snapshot or any
+        // later one: leave it out of the list. A count that is unknown keeps the manifest.
+        let dead = |m: &ManifestFile| live_files(m) == Some(0);
+        data.retain(|m| !dead(m));
+        let deletes: Vec<ManifestFile> = deletes.into_iter().filter(|m| !dead(m)).collect();
 
         let file_io = self.catalog.file_io();
         let list = format!(
@@ -339,6 +356,8 @@ impl<'a> SnapshotBuilder<'a> {
         let output = file_io.new_output(&list)?.writer().await?;
         let mut lw = ManifestListWriter::v3(output, self.id, parent, seq, Some(first_row_id));
         let segment_count = count_files(&data);
+        let total_records: u64 = data.iter().map(live_rows).sum();
+        let total_delete_files = count_files(&deletes);
         lw.add_manifests(data.into_iter().chain(deletes))?;
         if lw.next_row_id() != Some(first_row_id + added_rows) {
             return Err(Error::Invalid(format!(
@@ -349,7 +368,12 @@ impl<'a> SnapshotBuilder<'a> {
         }
         lw.close().await?;
 
-        let mut summary = HashMap::from([("spock.segments".into(), segment_count.to_string())]);
+        let mut summary = HashMap::from([
+            ("spock.segments".into(), segment_count.to_string()),
+            ("added-data-files".into(), added_files.to_string()),
+            ("total-records".into(), total_records.to_string()),
+            ("total-delete-files".into(), total_delete_files.to_string()),
+        ]);
         let mut properties = HashMap::new();
         if let Some(b) = batch {
             summary.insert("spock.batch-id".into(), b.id.to_string());
@@ -500,6 +524,16 @@ fn dvs_by_segment(deletes: &[BaseManifest]) -> BTreeMap<String, ManifestEntryRef
         .flat_map(|m| &m.entries)
         .filter_map(|e| Some((e.data_file().referenced_data_file()?, e.clone())))
         .collect()
+}
+
+/// Live (Added or Existing) files in a manifest; `None` if its counts are not known.
+fn live_files(m: &ManifestFile) -> Option<u64> {
+    Some(u64::from(m.added_files_count? + m.existing_files_count?))
+}
+
+/// Rows in the live files of a manifest.
+fn live_rows(m: &ManifestFile) -> u64 {
+    m.added_rows_count.unwrap_or(0) + m.existing_rows_count.unwrap_or(0)
 }
 
 /// Live data files in `manifests`, from their counts.

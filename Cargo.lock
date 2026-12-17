@@ -3457,6 +3457,8 @@ dependencies = [
  "iceberg",
  "lru",
  "opendal",
+ "opendal-http-transport-reqwest",
+ "reqwest 0.13.5",
  "roaring",
  "serde",
  "serde_json",

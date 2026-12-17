@@ -62,8 +62,8 @@ Consequences:
   - The `s3` service supports `write_with_if_match` (it sends `If-Match` on PUT) and `write_with_if_not_exists`.
   - The PUT's `Metadata` carries the new ETag, and a GET through `op.reader` carries the object's ETag in `Reader::metadata()`: root reads and swaps need no HEAD.
   - A failed condition is `ConditionNotMatch` for 412 and 409 (S3 answers 409 while another write to the key is in flight); spock maps both to `Conflict` on a CAS and `AlreadyExists` on a create.
-  - `Store::writer` sets a chunk size of 8 MiB (`MULTIPART_CHUNK_BYTES`) on S3, so a segment goes up as a multipart upload; a smaller object is one PUT.
-  - With `default-features = false` opendal installs no HTTP client: `Store::open` calls `opendal::install_default()` for `s3://` roots. Region and credentials come from the standard AWS chain; `SPOCK_S3_ENDPOINT` overrides the endpoint (MinIO), and buckets are addressed path-style.
+  - `Store::writer` sets a chunk size of 8 MiB (`MULTIPART_CHUNK_BYTES`) on S3, so a segment goes up as a multipart upload; an object of one part or less is one PUT. The counters count a multipart upload as it is on the wire: initiate, each part and complete are one PUT each (20 MiB is 5 PUTs, the bytes on the parts); a chunked write to the local file system stays one PUT.
+  - With `default-features = false` opendal installs no HTTP client: `Store::open` calls `opendal::install_default()` for `s3://` roots. Region and credentials come from the standard AWS chain; `SPOCK_S3_ENDPOINT` overrides the endpoint (MinIO), and buckets are addressed path-style. Each S3 `Store` has its own reqwest client, so its connection pool is not shared across runtimes; a single `Store` used across runtimes would still be exposed, so use a `Store` on one runtime.
   - The `fs` service supports only `if_not_exists`, so spock adds its own local CAS (below).
 
 ## Repo layout (root of vrajat/spock)
@@ -139,7 +139,8 @@ docs/
 - **Table:** format v3, unpartitioned. Schema `id`, `title`, `body`, `url` (strings) describes the documents; nothing reads segments through it.
 - **Table properties:** `spock.format=1`, `spock.analyzer=default-v1`, `spock.last-batch-id`.
 - A reader refuses a `spock.format` other than `1` (`Unsupported`); a missing one means 1.
-- **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`.
+- **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`, and the standard totals `added-data-files` (segments this snapshot adds), `total-records` (docs in the live data files, deleted ones included) and `total-delete-files` (live DV entries).
+- **Manifest lists carry no dead manifests:** a snapshot's list leaves out a manifest with no live (Added or Existing) entry. A Replace or reclaim that would rewrite a manifest into all-Deleted entries writes none, and a delete manifest that loses its last DV is dropped the same way. Old snapshots keep their own lists, so expire and gc reachability are unchanged.
 
 ### Segment file (`*.seg.puffin`)
 
@@ -245,7 +246,20 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 **Caches (`index/cache.rs`):**
 - Segment and DV objects are immutable, so cache entries never go stale.
 - Hotcache entries stay in memory while their segment is open.
-- Other reads go through a block cache keyed by (path, 64 KiB block): a memory LRU with a byte budget, and optionally a disk directory.
+- Other reads go through a block cache keyed by (path, 16 KiB block): a memory LRU with a byte budget, and optionally a disk directory.
+- **Coalescing:** a read that misses registers its blocks with the cache and yields once, so the other reads of the same round (the `try_join_all` of a round) register too; then the first to wake takes everything pending for that object and counter scope and merges runs whose gap is at most `COALESCE_GAP` (64 KiB) into one range GET. Gap blocks are fetched and cached. A round therefore makes one GET per run of blocks in an object, which in practice is one per Tantivy file read of a segment (term dictionary, postings, stored docs); files are further apart than the gap. A cancelled read still flushes what it registered.
+- **In-flight dedupe:** a block that another read is fetching (same object, same block) is waited for, not fetched again, so concurrent identical cold queries make the requests of one. Fetches run as spawned tasks, so a cancelled reader does not strand the waiters.
+- **Block size.** G2 asks for at most 2 MiB, 20 GETs and 3 rounds per cold query. Measured on a fresh reader per query, 19 queries over the test fixtures (a 3 x 4,000 wide-vocabulary index with DVs, and 3 x 3,000 docs with deletes), gap 64 KiB:
+
+  | BLOCK | mean GETs | worst GETs | mean bytes | worst bytes | worst rounds |
+  |-------|-----------|------------|------------|-------------|--------------|
+  | 64 KiB | 6.9 | 12 | 966 KB | 1.79 MB | 3 |
+  | 16 KiB | 8.3 | 15 | 551 KB | 885 KB | 3 |
+  | 4 KiB | 9.2 | 15 | 380 KB | 643 KB | 3 |
+
+  All three meet G2 on these fixtures. 64 KiB is within 11% of the byte limit, so a larger index would break it. 4 KiB saves little over 16 KiB (the gap merge already joins nearby blocks) and makes four times as many disk-cache files. The choice is 16 KiB: about half the bytes of 64 KiB and 15 GETs at worst. `spock-bench` re-checks it on real data (P2.4b); the disk cache names include the block size, so changing `BLOCK` leaves old entries unread.
+
+**Per-request counters (`Counters::scope`):** store-wide counters stay (`Store::counters().snapshot()`). For one call's own rounds, requests and bytes (by `Kind`), `Counters::scope(fut)` runs `fut` with its own `Counts` and returns `(output, Counts)`. The scope is a tokio task-local that `Store::record` and `count_rounds` also write to, carried into `spawn_blocking` (`storage::spawn_blocking`) and into the block fetches a request starts. The reader wraps it: `Reader::open_with_counts`, `Reader::search_with_counts`, `Reader::get_with_counts`, and the same two on `View`. Concurrent calls on one reader each see only their own requests, and their counts sum to the store-wide change. Two calls that want the same cold block share one fetch, and it counts for the call that started it. A round counts for a scope when the scope itself made a request in the step. Scopes nest (the inner counts its own requests only).
 
 **Follow root (server, long-lived library use):**
 - Every `reload_secs` (default 10), GET `root.json`. If the metadata location changed, open a new view.

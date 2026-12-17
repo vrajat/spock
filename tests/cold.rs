@@ -330,3 +330,139 @@ async fn the_disk_cache_serves_a_new_reader() {
     assert_eq!(second.cache_stats().fetched, 0);
     assert!(second.cache_stats().disk_hits > 0);
 }
+
+fn bytes_of(c: &Counts) -> u64 {
+    Kind::ALL.iter().map(|k| c.bytes(*k)).sum()
+}
+
+/// Done when: a round makes at most one GET per segment file touched on a fresh view's first
+/// query, and G2 holds (at most 20 GETs, 2 MiB, 3 rounds).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_query_makes_one_get_per_segment_file_per_round() {
+    let f = wide_fixture().await;
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let segments = reader.view().segment_count() as u64;
+    let req = SearchRequest::new("u59990 u59995 u100 title:u30000", 10);
+    let (result, c) = reader.search_with_counts(&req).await.unwrap();
+    println!("cold query: {}", describe(&c));
+    assert!(!result.hits.is_empty());
+    assert_eq!(c.rounds(), 3);
+    // Round 1 makes one GET per segment (the term dictionary). Round 2 makes two (postings
+    // from two places in the index file) and round 3 two (the stored docs and their offset
+    // index at the end of the store file): runs more than `COALESCE_GAP` apart stay apart.
+    // Without coalescing a round makes a GET per term and segment.
+    assert!(
+        c.requests(Kind::RangeGet) <= segments * 5,
+        "{} GETs for {segments} segments in {} rounds",
+        c.requests(Kind::RangeGet),
+        c.rounds()
+    );
+    assert!(c.total_requests() <= 20, "{}", describe(&c));
+    assert!(bytes_of(&c) <= 2 << 20, "{}", describe(&c));
+}
+
+/// Done when: concurrent identical cold queries do not fetch a block twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_identical_cold_queries_do_not_double_fetch() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let req = SearchRequest::new("u59990 u59995 u100 title:u30000", 10);
+
+    let single = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let (want, one) = single.search_with_counts(&req).await.unwrap();
+
+    let reader = Arc::new(
+        Reader::open(&f.index, ReaderConfig::default())
+            .await
+            .unwrap(),
+    );
+    let before = counts(store);
+    let tasks: Vec<_> = (0..4)
+        .map(|_| {
+            let (reader, req) = (reader.clone(), req.clone());
+            tokio::spawn(async move { reader.search_with_counts(&req).await.unwrap() })
+        })
+        .collect();
+    let mut sum = Counts::default();
+    for t in tasks {
+        let (got, c) = t.await.unwrap();
+        assert_eq!(scored(&got), scored(&want));
+        sum = add(&sum, &c);
+    }
+    let delta = counts(store).since(&before);
+    println!(
+        "one: {}; four at once: {}",
+        describe(&one),
+        describe(&delta)
+    );
+    // The four ran at once, so rounds may split a run differently, but no block is read twice:
+    // the bytes are those of one query.
+    assert_eq!(bytes_of(&delta), bytes_of(&one));
+    assert!(delta.requests(Kind::RangeGet) <= 2 * one.requests(Kind::RangeGet));
+    assert_eq!(sum, delta);
+}
+
+fn add(a: &Counts, b: &Counts) -> Counts {
+    Counts::sum([*a, *b])
+}
+
+/// Each open, query and get reports its own counts, also when they run at once; the counts of
+/// the requests add up to the store-wide change.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_request_counts_are_each_requests_own() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let before_open = counts(store);
+    let (reader, open) = Reader::open_with_counts(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(open, counts(store).since(&before_open));
+    assert_eq!(open.rounds(), 5);
+    let reader = Arc::new(reader);
+
+    // Warm one query, then run it again beside a cold one.
+    let warm = SearchRequest::new("u59990 u100", 10);
+    let cold = SearchRequest::new("u40000 u50001 u20007", 10);
+    let (_, first) = reader.search_with_counts(&warm).await.unwrap();
+    assert!(first.total_requests() > 0);
+
+    let before_get = counts(store);
+    let (hit, got) = reader.get_with_counts("x0-2000").await.unwrap();
+    assert_eq!(hit.unwrap().id, "x0-2000");
+    assert_eq!(got, counts(store).since(&before_get));
+    assert!(
+        got.total_requests() > 0 && got.rounds() <= 3,
+        "{}",
+        describe(&got)
+    );
+
+    let before = counts(store);
+    let (a, b, g) = {
+        let (r1, r2, r3) = (reader.clone(), reader.clone(), reader.clone());
+        let a = tokio::spawn(async move { r1.search_with_counts(&warm).await.unwrap() });
+        let b = tokio::spawn(async move { r2.search_with_counts(&cold).await.unwrap() });
+        let g = tokio::spawn(async move { r3.get_with_counts("x2-3999").await.unwrap() });
+        (a.await.unwrap(), b.await.unwrap(), g.await.unwrap())
+    };
+    let delta = counts(store).since(&before);
+    let (warm_counts, cold_counts, get_counts) = (a.1, b.1, g.1);
+    println!(
+        "warm: {}; cold: {}; get: {}; store: {}",
+        describe(&warm_counts),
+        describe(&cold_counts),
+        describe(&get_counts),
+        describe(&delta)
+    );
+    assert_eq!(
+        warm_counts,
+        Counts::default(),
+        "a cached query reads nothing"
+    );
+    assert!(cold_counts.total_requests() > 0 && cold_counts.rounds() > 0);
+    assert_eq!(g.0.unwrap().id, "x2-3999");
+    assert_eq!(Counts::sum([warm_counts, cold_counts, get_counts]), delta);
+}

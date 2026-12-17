@@ -33,6 +33,11 @@ impl Kind {
     ];
 }
 
+tokio::task_local! {
+    /// The per-request counters of the innermost [`Counters::scope`] on this task.
+    static SCOPE: Arc<Counters>;
+}
+
 /// Live request and byte counters, shared by every clone of a `Store`.
 /// Failed requests count too: a 404 or 412 is still a request.
 #[derive(Debug, Default)]
@@ -52,13 +57,33 @@ impl Counters {
     /// Runs `fut` and counts `n` rounds if it made any request. A round is a group of
     /// requests issued together, each group depending on the one before: the store cannot
     /// see dependencies, so readers mark their rounds. A step served from cache is no round.
+    /// Inside a [`Counters::scope`] the step counts if the scope made a request, and the round
+    /// is added to the scope as well.
     pub async fn count_rounds<T>(&self, n: u64, fut: impl Future<Output = T>) -> T {
-        let before = self.total();
+        let scope = current_scope();
+        let seen = || scope.as_ref().map_or_else(|| self.total(), |s| s.total());
+        let before = seen();
         let out = fut.await;
-        if self.total() > before {
+        if seen() > before {
             self.rounds.fetch_add(n, Ordering::Relaxed);
+            if let Some(s) = &scope {
+                s.rounds.fetch_add(n, Ordering::Relaxed);
+            }
         }
         out
+    }
+
+    /// Runs `fut` with its own counters and returns them with its output: every request that
+    /// `fut` makes, on any store, and the rounds it marks. Requests of other tasks are not
+    /// counted, so concurrent scopes on one store each see only their own. A scope covers
+    /// the future's own task, blocking work started with [`spawn_blocking`] and block fetches
+    /// it starts; a block that another scope is already fetching is waited for, and counts
+    /// for the scope that fetches it. Scopes nest: the inner one counts its requests, the
+    /// outer one does not see them.
+    pub async fn scope<T>(fut: impl Future<Output = T>) -> (T, Counts) {
+        let counters = Arc::new(Counters::default());
+        let out = SCOPE.scope(counters.clone(), fut).await;
+        (out, counters.snapshot())
     }
 
     fn total(&self) -> u64 {
@@ -76,6 +101,33 @@ impl Counters {
             bytes: load(&self.bytes),
             rounds: self.rounds.load(Ordering::Relaxed),
         }
+    }
+}
+
+fn current_scope() -> Option<Arc<Counters>> {
+    SCOPE.try_with(Arc::clone).ok()
+}
+
+/// Runs `fut` inside `scope` (the value of [`current_scope`] where it was captured).
+pub(crate) async fn in_scope<T>(scope: Option<Arc<Counters>>, fut: impl Future<Output = T>) -> T {
+    match scope {
+        Some(s) => SCOPE.scope(s, fut).await,
+        None => fut.await,
+    }
+}
+
+/// The current scope, to carry into a task that this one spawns.
+pub(crate) fn capture_scope() -> Option<Arc<Counters>> {
+    current_scope()
+}
+
+/// `tokio::task::spawn_blocking` that keeps the caller's counter scope.
+pub fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    match current_scope() {
+        Some(s) => tokio::task::spawn_blocking(move || SCOPE.sync_scope(s, f)),
+        None => tokio::task::spawn_blocking(f),
     }
 }
 
@@ -104,6 +156,15 @@ impl Counts {
     /// Requests of all kinds.
     pub fn total_requests(&self) -> u64 {
         self.requests.iter().sum()
+    }
+
+    /// The sum of `counts`.
+    pub fn sum(counts: impl IntoIterator<Item = Counts>) -> Counts {
+        counts.into_iter().fold(Counts::default(), |a, c| Counts {
+            requests: std::array::from_fn(|i| a.requests[i] + c.requests[i]),
+            bytes: std::array::from_fn(|i| a.bytes[i] + c.bytes[i]),
+            rounds: a.rounds + c.rounds,
+        })
     }
 
     /// The counts made after `earlier`.
@@ -159,7 +220,8 @@ impl Store {
     /// Opens the store for a root URL: `file:///abs/path` or `s3://bucket/prefix`.
     /// S3 takes its region and credentials from the environment (the standard AWS chain,
     /// so an instance role works without configuration) and an optional endpoint from
-    /// [`S3_ENDPOINT_ENV`].
+    /// [`S3_ENDPOINT_ENV`]. Each S3 store has its own HTTP client, whose pooled connections
+    /// belong to the runtime that opened them: use a `Store` on one runtime.
     pub fn open(url: &str) -> Result<Store> {
         let url = url.trim_end_matches('/');
         if let Some(path) = url.strip_prefix("file://") {
@@ -211,7 +273,15 @@ impl Store {
         }
         Ok(Store {
             inner: Arc::new(Inner {
-                op: Operator::new(builder)?,
+                op: Operator::new(builder)?.with_context(
+                    opendal::OperationContext::new().with_http_transport(
+                        opendal::HttpTransporter::new(
+                            opendal_http_transport_reqwest::ReqwestTransport::new(
+                                reqwest::Client::new(),
+                            ),
+                        ),
+                    ),
+                ),
                 url: url.to_string(),
                 local_root: None,
                 counters: Counters::default(),
@@ -248,6 +318,9 @@ impl Store {
 
     fn record(&self, kind: Kind, bytes: u64) {
         self.inner.counters.record(kind, bytes);
+        if let Some(scope) = current_scope() {
+            scope.record(kind, bytes);
+        }
     }
 
     /// Reads a whole object (GET).
@@ -348,8 +421,10 @@ impl Store {
         }
     }
 
-    /// A streaming writer; the whole upload counts as one PUT when it closes. On S3 the
-    /// upload is multipart in parts of [`MULTIPART_CHUNK_BYTES`] (a small object is one PUT).
+    /// A streaming writer. On S3 the upload is multipart in parts of [`MULTIPART_CHUNK_BYTES`]
+    /// and counts as its initiate, each part and its complete, each a PUT; an object of one
+    /// part or less is a single PUT, and so is any write to a local file system. The
+    /// requests are counted when the upload closes.
     pub async fn writer(&self, key: &str) -> Result<StoreWriter> {
         let mut writer = self.inner.op.writer_with(key);
         if self.local_root().is_none() {
@@ -359,6 +434,7 @@ impl Store {
             store: self.clone(),
             writer: writer.await?,
             written: 0,
+            multipart: self.local_root().is_none(),
         })
     }
 
@@ -405,6 +481,7 @@ pub struct StoreWriter {
     store: Store,
     writer: Writer,
     written: u64,
+    multipart: bool,
 }
 
 impl StoreWriter {
@@ -417,7 +494,20 @@ impl StoreWriter {
     /// Finishes the upload and returns its size.
     pub async fn close(&mut self) -> Result<u64> {
         self.writer.close().await?;
-        self.store.record(Kind::Put, self.written);
+        let chunk = MULTIPART_CHUNK_BYTES as u64;
+        if !self.multipart || self.written <= chunk {
+            self.store.record(Kind::Put, self.written);
+        } else {
+            // Initiate, the parts, complete.
+            self.store.record(Kind::Put, 0);
+            let mut left = self.written;
+            while left > 0 {
+                let part = left.min(chunk);
+                self.store.record(Kind::Put, part);
+                left -= part;
+            }
+            self.store.record(Kind::Put, 0);
+        }
         Ok(self.written)
     }
 }

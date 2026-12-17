@@ -27,6 +27,7 @@ use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::query::get;
 use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
+use crate::storage::{Counters, Counts};
 use crate::table::snapshot::{LiveSegment, live_segments_at};
 use crate::{Error, Result};
 
@@ -113,6 +114,11 @@ impl View {
         }
     }
 
+    /// [`View::search`] with the rounds, requests and bytes of this call alone.
+    pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
+        scoped(self.search(req)).await
+    }
+
     /// The live docs with each of `ids`: segment URL → doc ids. A segment with none is absent.
     pub async fn resolve(&self, ids: &[&str]) -> Result<BTreeMap<String, RoaringTreemap>> {
         let Some(searcher) = &self.searcher else {
@@ -140,6 +146,17 @@ impl View {
             None => Ok(None),
         }
     }
+
+    /// [`View::get`] with the rounds, requests and bytes of this call alone.
+    pub async fn get_with_counts(&self, id: &str) -> Result<(Option<Hit>, Counts)> {
+        scoped(self.get(id)).await
+    }
+}
+
+/// Runs `fut` with its own counters; the counts come back only if it succeeds.
+async fn scoped<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<(T, Counts)> {
+    let (out, counts) = Counters::scope(fut).await;
+    Ok((out?, counts))
 }
 
 /// Opens views of one index and follows its root. Views share one block cache and reuse open
@@ -173,6 +190,14 @@ impl Reader {
         })
     }
 
+    /// [`Reader::open`] with the rounds, requests and bytes of this open alone.
+    pub async fn open_with_counts(
+        index: &IndexRef,
+        config: ReaderConfig,
+    ) -> Result<(Reader, Counts)> {
+        scoped(Reader::open(index, config)).await
+    }
+
     /// Block cache lookups so far.
     pub fn cache_stats(&self) -> CacheStats {
         self.shared.cache.stats()
@@ -194,9 +219,20 @@ impl Reader {
         self.view().search(req).await
     }
 
+    /// [`Reader::search`] with the rounds, requests and bytes of this call alone, whatever else
+    /// runs on the reader at the same time.
+    pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
+        self.view().search_with_counts(req).await
+    }
+
     /// Gets a live doc from the current view.
     pub async fn get(&self, id: &str) -> Result<Option<Hit>> {
         self.view().get(id).await
+    }
+
+    /// [`Reader::get`] with the rounds, requests and bytes of this call alone.
+    pub async fn get_with_counts(&self, id: &str) -> Result<(Option<Hit>, Counts)> {
+        self.view().get_with_counts(id).await
     }
 
     /// Reads the root (one GET); if it names a new metadata file, opens a view of it and
@@ -439,7 +475,7 @@ impl Shared {
             Handle::current(),
         );
         let inputs = inputs.to_vec();
-        let searcher = tokio::task::spawn_blocking(move || -> Result<SnapshotSearcher> {
+        let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
             let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
             let index = Index::open(dir)?;
             schema::register_analyzer(&index);

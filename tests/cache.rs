@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use spock::index::cache::{BLOCK, BlockCache};
+use spock::index::cache::{BLOCK, BlockCache, COALESCE_GAP};
 use spock::storage::{Kind, Store};
 use tempfile::TempDir;
 
@@ -135,4 +135,43 @@ async fn the_disk_tier_survives_a_new_cache() {
     let got = third.read(&store, &url, KEY, size, 0..size).await.unwrap();
     assert_eq!(got.as_slice(), expected(0..size));
     assert_eq!(third.stats().fetched, 3);
+}
+
+/// Reads issued together merge when their gap is at most `COALESCE_GAP`, so a round makes one
+/// GET per run; a block that two reads want is fetched once.
+#[tokio::test]
+async fn concurrent_reads_merge_across_small_gaps_and_share_blocks() {
+    let dir = TempDir::new().unwrap();
+    let gap = COALESCE_GAP / BLOCK;
+    let (a, b, c) = (1, 1 + 1 + gap, 1 + 1 + gap + 1 + gap + 1);
+    let size = (c + 3) * BLOCK;
+    let store = store_with_object(&dir, size);
+    let cache = BlockCache::new(1 << 30, None).unwrap();
+    let url: Arc<str> = Arc::from(store.url_of(KEY));
+    let block = |i: u64| i * BLOCK + 3..i * BLOCK + 9;
+
+    // `a` and `b` are `gap` blocks apart: one GET. `c` is one block further: its own GET,
+    // wanted twice.
+    let reads = [a, b, c, c].map(|i| {
+        let (cache, store, url) = (cache.clone(), store.clone(), url.clone());
+        async move { cache.read(&store, &url, KEY, size, block(i)).await.unwrap() }
+    });
+    let got = futures::future::join_all(reads).await;
+    for (g, i) in got.iter().zip([a, b, c, c]) {
+        assert_eq!(g.as_slice(), expected(block(i)));
+    }
+    assert_eq!(range_gets(&store), 2);
+    let bytes = store.counters().snapshot().bytes(Kind::RangeGet);
+    assert_eq!(bytes, (b - a + 1 + 1) * BLOCK);
+    // The gap blocks were paid for, so they are cached.
+    assert!(cache.get(&url, size, block(a + 1)).is_some());
+
+    // Sequential reads do not wait for each other: each is its own GET.
+    let before = range_gets(&store);
+    cache.read(&store, &url, KEY, size, block(0)).await.unwrap();
+    cache
+        .read(&store, &url, KEY, size, block(c + 2))
+        .await
+        .unwrap();
+    assert_eq!(range_gets(&store), before + 2);
 }

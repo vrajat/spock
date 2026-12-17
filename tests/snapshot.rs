@@ -503,3 +503,142 @@ async fn replace_refuses_stale_dvs() {
         .unwrap();
     assert_eq!(live, BTreeMap::from([(m.file_path().to_string(), None)]));
 }
+
+fn stat(table: &Table, key: &str) -> u64 {
+    summary(table)[key].parse().unwrap()
+}
+
+/// The summary carries the standard totals across Append, Overwrite and Replace.
+#[tokio::test(flavor = "multi_thread")]
+async fn summaries_carry_standard_totals() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index(&dir).await;
+    let batch = |id| Batch {
+        id,
+        upserts: 1,
+        deletes: 1,
+    };
+    let (a, b, m) = (
+        segment(&index, "a", 20).await,
+        segment(&index, "b", 10).await,
+        segment(&index, "m", 26).await,
+    );
+
+    let t1 = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![a.clone()], &batch(1))
+        .await
+        .unwrap();
+    assert_eq!(stat(&t1, "added-data-files"), 1);
+    assert_eq!(stat(&t1, "total-records"), 20);
+    assert_eq!(stat(&t1, "total-delete-files"), 0);
+
+    // Overwrite adds `b` and a first DV on `a`; the DV file holds one entry per segment.
+    let t2 = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .overwrite(
+            vec![b.clone()],
+            BTreeMap::from([(a.file_path().to_string(), bitmap(&[1, 3]))]),
+            &batch(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stat(&t2, "added-data-files"), 1);
+    assert_eq!(stat(&t2, "total-records"), 30);
+    assert_eq!(stat(&t2, "total-delete-files"), 1);
+
+    // An overwrite that adds nothing: no added files, the totals stay.
+    let t3 = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .overwrite(
+            vec![],
+            BTreeMap::from([(b.file_path().to_string(), bitmap(&[0]))]),
+            &batch(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stat(&t3, "added-data-files"), 0);
+    assert_eq!(stat(&t3, "total-records"), 30);
+    assert_eq!(stat(&t3, "total-delete-files"), 2);
+
+    // Replace `a` and `b` with `m`: their records and DVs leave the totals.
+    let builder = SnapshotBuilder::new(&catalog, &index).await.unwrap();
+    let merged = merged_map(&builder.live().await.unwrap(), &[&a, &b]);
+    let t4 = builder.replace(&merged, m).await.unwrap();
+    assert_eq!(stat(&t4, "added-data-files"), 1);
+    assert_eq!(stat(&t4, "total-records"), 26);
+    assert_eq!(stat(&t4, "total-delete-files"), 0);
+    assert_eq!(stat(&t4, "spock.segments"), 1);
+}
+
+/// A manifest whose entries are all Deleted is left out of the next manifest list.
+#[tokio::test(flavor = "multi_thread")]
+async fn manifests_without_live_entries_leave_the_list() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index(&dir).await;
+    let batch = |id| Batch {
+        id,
+        upserts: 1,
+        deletes: 1,
+    };
+    let (a, b, c) = (
+        segment(&index, "a", 6).await,
+        segment(&index, "b", 5).await,
+        segment(&index, "c", 4).await,
+    );
+    for (s, id) in [(&a, 1), (&b, 2)] {
+        SnapshotBuilder::new(&catalog, &index)
+            .await
+            .unwrap()
+            .append(vec![s.clone()], &batch(id))
+            .await
+            .unwrap();
+    }
+    // Delete every doc of `a`, then reclaim it: its manifest and the DV manifest go dead.
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .overwrite(
+            vec![],
+            BTreeMap::from([(a.file_path().to_string(), bitmap(&[0, 1, 2, 3, 4, 5]))]),
+            &batch(3),
+        )
+        .await
+        .unwrap();
+    let builder = SnapshotBuilder::new(&catalog, &index).await.unwrap();
+    let merged = merged_map(&builder.live().await.unwrap(), &[&a]);
+    let reclaimed = builder.reclaim(&merged).await.unwrap();
+    let t = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![c.clone()], &batch(4))
+        .await
+        .unwrap();
+
+    for table in [&reclaimed, &t] {
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        for m in list.entries() {
+            let live = m.added_files_count.unwrap() + m.existing_files_count.unwrap();
+            assert!(live > 0, "{} has no live entry", m.manifest_path);
+        }
+    }
+    let snapshot = t.metadata().current_snapshot().unwrap();
+    let list = t.manifest_list_reader(snapshot).load().await.unwrap();
+    assert_eq!(list.entries().len(), 2, "b's and c's manifests");
+
+    let live = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .live()
+        .await
+        .unwrap();
+    let mut want = vec![b.file_path().to_string(), c.file_path().to_string()];
+    want.sort();
+    assert_eq!(live.keys().cloned().collect::<Vec<_>>(), want);
+    assert_eq!(stat(&t, "total-records"), 9);
+    assert_eq!(stat(&t, "spock.segments"), 2);
+}

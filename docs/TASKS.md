@@ -133,6 +133,8 @@ Every task is done when, besides its own checks:
   - `cargo build` without the feature pulls in no axum.
 - **Deferred from P1.2:** `_doc` and `_search` responses flatten `_source` back to `{title, body, url, ...fields}` so `_bulk` input round-trips.
 - **Deferred from P1.7:** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
+- **Deferred from P2.4a:** a read whose future is polled once and then parked (neither polled nor dropped) stalls other requests waiting on its coalesced blocks; make sure request handling never parks futures, or flush on a timer.
+- **Deferred from P2.4a:** old-format disk-cache files (`hash-N.blk`, from before `BLOCK` was in the name) are never cleaned; add cache-dir housekeeping with the server's cache config.
 
 ### P2.4 Bench harness
 - **Does:**
@@ -142,15 +144,16 @@ Every task is done when, besides its own checks:
   - a `parity` phase against an in-memory Tantivy index.
 - **Files:** `src/bench/*.rs`, `src/bin/spock-bench.rs`, `tests/bench_smoke.rs`.
 - **Done when** a smoke run on a 2,000-doc fixture writes every phase, and a rerun with the same run id skips them all.
-- **Deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
-- **Deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
-- **Deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
-- **Deferred from P2.1:** a multipart upload counts as one PUT, but it is at least 3 S3 requests (initiate, parts, complete); count the parts.
-- **Deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
+- **Done (P2.4a), deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
+- **Done (P2.4a), deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
+- **Done (P2.4a), deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
+- **Done (P2.4a), deferred from P2.1:** a multipart upload counts as one PUT, but it is at least 3 S3 requests (initiate, parts, complete); count the parts.
+- **Done (P2.4a), deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
 - **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.
 - **Files:** `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
 - **Done when** `shellcheck` passes, and a run killed mid-phase and restarted finishes with the same phase files.
+- **Deferred from P2.4b:** phase files are not fsynced; the per-phase S3 sync is what makes results survive a lost box.
 
