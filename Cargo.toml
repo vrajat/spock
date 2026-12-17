@@ -1,0 +1,38 @@
+[package]
+name = "spock"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Tantivy search indexes on object storage, with Apache Iceberg v3 as the metadata layer"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spock"
+path = "src/bin/spock.rs"
+
+[features]
+server = []
+bench = []
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+iceberg = "0.11.0"
+opendal = { version = "0.58", default-features = false, features = ["services-fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+typetag = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+# typetag's registry (inventory 0.3.27) tests target_os = "qnx", which rustc 1.96 no longer lists.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }

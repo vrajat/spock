@@ -126,7 +126,7 @@ docs/
 
 - **Namespace:** only a prefix.
   - It gives per-tenant IAM policies, listing, cost reports and bulk delete.
-  - List namespaces = delimited LIST of `<root-url>/`. List indexes = delimited LIST of `<root-url>/<ns>/`, keeping entries that have `metadata/root.json`.
+  - List namespaces = delimited LIST of `<root-url>/`. List indexes = delimited LIST of `<root-url>/<ns>/`, keeping entries whose `metadata/root.json` exists (one HEAD each).
 - **Addressing:**
   - CLI: `--root <url> --namespace <ns> --index <name>` (env `SPOCK_ROOT`, `SPOCK_NAMESPACE`), or `--index-url <url>` for one index.
   - Library: `Root::open(url)?.namespace(ns)?.index(name)?` → `IndexRef`, which the roles take.
@@ -158,7 +158,7 @@ docs/
 
 **Root file:** `metadata/root.json` = `{"version": N, "metadata_location": "…/metadata/<uuid>.metadata.json"}`. It is the root of the current snapshot.
 
-**Read root:** GET `root.json` → `(Root, Tag)`. The tag is the S3 ETag, or `version` on fs.
+**Read root:** GET `root.json` → `Head { pointer, tag }`. The tag is the S3 ETag, or `version` on fs. A new root has `version` 0.
 
 **Commit(base tag, new metadata):**
 1. Write the metadata to `metadata/<uuid>.metadata.json`. The name is unique, so no write can collide.
@@ -167,7 +167,7 @@ docs/
    - fs: the local CAS below.
 3. Winning the CAS is the commit. A loser's metadata file is never referenced, and `gc` removes it.
 
-**Create an index:** write the first metadata, then PUT `root.json` with `If-None-Match: *` (fs: `if_not_exists`). If it exists, the index already exists.
+**Create an index:** write the first metadata, then PUT `root.json` with `If-None-Match: *` (fs: the local CAS with no base, which fails if `root.json` exists). If it exists, the index already exists.
 
 **Local CAS (`storage/local_cas.rs`), for fs roots:**
 1. Open `root.json.lock` (create if missing) and take an exclusive `std::fs::File::lock()`. This is `flock(2)` on macOS and Linux; it blocks, and the OS releases it if the process dies.
@@ -179,7 +179,7 @@ docs/
 - This is correct across processes on one host. It is not for network file systems.
 
 **`SpockCatalog`** implements iceberg's `Catalog` (`load_table`, `create_table`, `update_table`, `table_exists`, `list_tables` via the namespace listing; the rest return `FeatureUnsupported`).
-- `update_table` applies the `TableCommit`, then runs Commit.
+- `update_table` reloads the root and the metadata, checks the commit's requirements against them, applies its updates to a builder from that metadata (not `TableCommit::apply`, which needs `<version>-<uuid>` names), then runs Commit against the root it read.
 - So the crate's `Transaction` actions (expire snapshots, set properties) commit through the same CAS, and their built-in retry handles `Conflict` (returned as a retryable `CatalogCommitConflicts`).
 
 **spock snapshots (`table/snapshot.rs`)** are built by hand (spike #2) and committed with Commit:
@@ -253,7 +253,7 @@ A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rou
 **gc (`gc.rs`):**
 - LIST the index prefix.
 - Delete objects not in `reach(kept snapshots)` whose last-modified time is older than `grace` (default 1 h). This covers losers' metadata files and failed writers' segments.
-- Never delete `root.json`, its lock, or the metadata file the root names.
+- Never delete `root.json`, `root.json.lock`, or the metadata file the root names. `root.json.tmp-*` files are leftovers and follow the grace rule.
 
 **Reader safety:** a view older than `older_than` may lose files. A server's views live at most `reload_secs` plus its longest request.
 
@@ -316,7 +316,7 @@ Every command takes `--root`, `--namespace` and `--index`, or `--index-url`.
 ## IO and bench
 
 - **`Store`:**
-  - wraps one opendal `Operator` (`fs` or `s3`) for the root URL, with a counting layer: requests, bytes and rounds per operation kind;
+  - wraps one opendal `Operator` (`fs` or `s3`) for the root URL, counting requests and bytes per operation kind inside its own methods; iceberg's `FileIO` goes through `Store` (`storage/iceberg_io.rs`), so its requests are counted too;
   - offers range reads, suffix reads, conditional PUT, multipart write, delimited list and delete.
 - **iceberg I/O:** iceberg's `FileIO` uses a spock `StorageFactory` over the same `Store`, so metadata reads are counted too.
 - **`spock-bench`** (feature `bench`):

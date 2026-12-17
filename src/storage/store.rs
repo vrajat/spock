@@ -1,0 +1,333 @@
+//! `Store`: one opendal operator per root URL, with request and byte counters by kind.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use opendal::{ErrorKind, Operator, Writer};
+
+use crate::{Error, Result};
+
+/// Kinds of storage requests that the counters track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Get,
+    RangeGet,
+    Put,
+    List,
+    Delete,
+    Head,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 6] = [
+        Kind::Get,
+        Kind::RangeGet,
+        Kind::Put,
+        Kind::List,
+        Kind::Delete,
+        Kind::Head,
+    ];
+}
+
+/// Live request and byte counters, shared by every clone of a `Store`.
+/// Failed requests count too: a 404 or 412 is still a request.
+#[derive(Debug, Default)]
+pub struct Counters {
+    requests: [AtomicU64; 6],
+    bytes: [AtomicU64; 6],
+}
+
+impl Counters {
+    /// Records one request of `kind` that moved `bytes` bytes.
+    pub fn record(&self, kind: Kind, bytes: u64) {
+        self.requests[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.bytes[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// A point-in-time copy of the counters.
+    pub fn snapshot(&self) -> Counts {
+        let load = |a: &[AtomicU64; 6]| std::array::from_fn(|i| a[i].load(Ordering::Relaxed));
+        Counts {
+            requests: load(&self.requests),
+            bytes: load(&self.bytes),
+        }
+    }
+}
+
+/// A copy of the counters; `since` gives the delta between two copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    requests: [u64; 6],
+    bytes: [u64; 6],
+}
+
+impl Counts {
+    pub fn requests(&self, kind: Kind) -> u64 {
+        self.requests[kind as usize]
+    }
+
+    pub fn bytes(&self, kind: Kind) -> u64 {
+        self.bytes[kind as usize]
+    }
+
+    /// Requests of all kinds.
+    pub fn total_requests(&self) -> u64 {
+        self.requests.iter().sum()
+    }
+
+    /// The counts made after `earlier`.
+    pub fn since(&self, earlier: &Counts) -> Counts {
+        Counts {
+            requests: std::array::from_fn(|i| self.requests[i] - earlier.requests[i]),
+            bytes: std::array::from_fn(|i| self.bytes[i] - earlier.bytes[i]),
+        }
+    }
+}
+
+/// Size, ETag and last-modified time of an object.
+#[derive(Clone, Debug)]
+pub struct ObjectMeta {
+    pub size: u64,
+    pub etag: Option<String>,
+    pub last_modified_ms: Option<i64>,
+}
+
+/// One entry of a delimited LIST: a key, and whether it is a common prefix ("directory").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListEntry {
+    pub key: String,
+    pub is_dir: bool,
+}
+
+/// A counted opendal store for one root URL. Keys are relative to the root; cloning is cheap.
+#[derive(Clone, Debug)]
+pub struct Store {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    op: Operator,
+    url: String,
+    local_root: Option<PathBuf>,
+    counters: Counters,
+}
+
+impl Store {
+    /// Opens the store for a root URL. Only `file://` roots exist so far; `s3://` comes in P2.1.
+    pub fn open(url: &str) -> Result<Store> {
+        let url = url.trim_end_matches('/');
+        if let Some(path) = url.strip_prefix("file://") {
+            return Self::open_fs(url, Path::new(path));
+        }
+        if url.starts_with("s3://") {
+            return Err(Error::Unsupported(format!("s3 roots: {url}")));
+        }
+        Err(Error::Invalid(format!(
+            "root URL must be file:// or s3://: {url}"
+        )))
+    }
+
+    fn open_fs(url: &str, path: &Path) -> Result<Store> {
+        if !path.is_absolute() {
+            return Err(Error::Invalid(format!(
+                "file:// root must be absolute: {url}"
+            )));
+        }
+        std::fs::create_dir_all(path)?;
+        let root = path
+            .to_str()
+            .ok_or_else(|| Error::Invalid(url.to_string()))?;
+        let op = Operator::new(opendal::services::Fs::default().root(root))?;
+        Ok(Store {
+            inner: Arc::new(Inner {
+                op,
+                url: url.to_string(),
+                local_root: Some(path.to_path_buf()),
+                counters: Counters::default(),
+            }),
+        })
+    }
+
+    /// The root URL, without a trailing slash.
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// The root directory when the store is a local file system.
+    pub fn local_root(&self) -> Option<&Path> {
+        self.inner.local_root.as_deref()
+    }
+
+    pub fn counters(&self) -> &Counters {
+        &self.inner.counters
+    }
+
+    /// The full URL of a key.
+    pub fn url_of(&self, key: &str) -> String {
+        format!("{}/{}", self.inner.url, key)
+    }
+
+    /// The key of a full URL under this root.
+    pub fn key_of<'a>(&self, url: &'a str) -> Result<&'a str> {
+        url.strip_prefix(self.inner.url.as_str())
+            .and_then(|k| k.strip_prefix('/'))
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| Error::Invalid(format!("{url} is not under {}", self.inner.url)))
+    }
+
+    fn record(&self, kind: Kind, bytes: u64) {
+        self.inner.counters.record(kind, bytes);
+    }
+
+    /// Reads a whole object (GET).
+    pub async fn read(&self, key: &str) -> Result<Bytes> {
+        let res = self.inner.op.read(key).await;
+        self.record(Kind::Get, res.as_ref().map_or(0, |b| b.len() as u64));
+        Ok(res.map_err(|e| not_found(e, key))?.to_bytes())
+    }
+
+    /// Reads a byte range of an object (range GET).
+    pub async fn read_range(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
+        let res = self.inner.op.read_with(key).range(range).await;
+        self.record(Kind::RangeGet, res.as_ref().map_or(0, |b| b.len() as u64));
+        Ok(res.map_err(|e| not_found(e, key))?.to_bytes())
+    }
+
+    /// Reads the last `n` bytes of an object of `size` bytes (one range GET).
+    /// Readers know sizes from the manifests, so no HEAD is needed.
+    pub async fn read_suffix(&self, key: &str, size: u64, n: u64) -> Result<Bytes> {
+        self.read_range(key, size.saturating_sub(n)..size).await
+    }
+
+    /// Size, ETag and last-modified time (HEAD), or `None` if the object does not exist.
+    pub async fn stat(&self, key: &str) -> Result<Option<ObjectMeta>> {
+        let res = self.inner.op.stat(key).await;
+        self.record(Kind::Head, 0);
+        match res {
+            Ok(m) => Ok(Some(ObjectMeta {
+                size: m.content_length(),
+                etag: m.etag().map(str::to_string),
+                last_modified_ms: m.last_modified().map(|t| t.into_inner().as_millisecond()),
+            })),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Writes a whole object (PUT).
+    pub async fn write(&self, key: &str, bytes: Bytes) -> Result<()> {
+        let n = bytes.len() as u64;
+        let res = self.inner.op.write(key, bytes).await;
+        self.record(Kind::Put, n);
+        res?;
+        Ok(())
+    }
+
+    /// PUT with `If-None-Match: *`; `AlreadyExists` if the key exists.
+    /// On fs roots this is an O_EXCL create written in place, so readers can see a partial file: create roots through `local_cas`.
+    pub async fn write_if_not_exists(&self, key: &str, bytes: Bytes) -> Result<()> {
+        let n = bytes.len() as u64;
+        let res = self
+            .inner
+            .op
+            .write_with(key, bytes)
+            .if_not_exists(true)
+            .await;
+        self.record(Kind::Put, n);
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::ConditionNotMatch => {
+                Err(Error::AlreadyExists(key.to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// PUT with `If-Match: <etag>`; `Conflict` if the object changed. Not supported on fs.
+    pub async fn write_if_match(&self, key: &str, bytes: Bytes, etag: &str) -> Result<()> {
+        let n = bytes.len() as u64;
+        let res = self.inner.op.write_with(key, bytes).if_match(etag).await;
+        self.record(Kind::Put, n);
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::ConditionNotMatch => Err(Error::Conflict),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A streaming writer; the whole upload counts as one PUT when it closes.
+    pub async fn writer(&self, key: &str) -> Result<StoreWriter> {
+        Ok(StoreWriter {
+            store: self.clone(),
+            writer: self.inner.op.writer(key).await?,
+            written: 0,
+        })
+    }
+
+    /// Delimited LIST of the children of `prefix` (which ends with `/`, or is empty for the root).
+    pub async fn list(&self, prefix: &str) -> Result<Vec<ListEntry>> {
+        let res = self.inner.op.list_with(prefix).recursive(false).await;
+        self.record(Kind::List, 0);
+        let entries = match res {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.path() != prefix && e.path() != "/")
+            .map(|e| ListEntry {
+                is_dir: e.metadata().is_dir(),
+                key: e.path().to_string(),
+            })
+            .collect())
+    }
+
+    /// Deletes an object; deleting a missing object succeeds.
+    pub async fn delete(&self, key: &str) -> Result<()> {
+        let res = self.inner.op.delete(key).await;
+        self.record(Kind::Delete, 0);
+        Ok(res?)
+    }
+
+    /// Deletes every object under `prefix` (which ends with `/`).
+    pub async fn delete_prefix(&self, prefix: &str) -> Result<()> {
+        let res = self.inner.op.delete_with(prefix).recursive(true).await;
+        self.record(Kind::Delete, 0);
+        Ok(res?)
+    }
+}
+
+/// A streaming upload to the store.
+pub struct StoreWriter {
+    store: Store,
+    writer: Writer,
+    written: u64,
+}
+
+impl StoreWriter {
+    pub async fn write(&mut self, bytes: Bytes) -> Result<()> {
+        self.written += bytes.len() as u64;
+        self.writer.write(bytes).await?;
+        Ok(())
+    }
+
+    /// Finishes the upload and returns its size.
+    pub async fn close(&mut self) -> Result<u64> {
+        self.writer.close().await?;
+        self.store.record(Kind::Put, self.written);
+        Ok(self.written)
+    }
+}
+
+fn not_found(e: opendal::Error, key: &str) -> Error {
+    if e.kind() == ErrorKind::NotFound {
+        Error::NotFound(key.to_string())
+    } else {
+        e.into()
+    }
+}

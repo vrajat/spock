@@ -58,6 +58,7 @@ Every task is done when, besides its own checks:
   - 3 segments with DVs give the same top 10 and scores as one in-memory Tantivy index over the live docs (G16 initial case);
   - deleted docs never appear;
   - a view pinned to an old snapshot is unchanged by later commits.
+- **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
 
 ### P1.6 Writer
 - **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, DVs, commit, conflict rebase, exit code 3), and the library `Writer`.
@@ -67,6 +68,7 @@ Every task is done when, besides its own checks:
   - two writers racing end in batch-id order or "lost race", with no lost or duplicate id (AC3);
   - after a change batch, updated ids return only the new version and deleted ids nothing (AC4);
   - re-running a failed batch gives the same docs.
+- **Deferred note:** on a commit error other than `Conflict`, re-read the root to learn whether this commit's metadata location won before reporting failure or retrying.
 
 ### P1.7 Cold-read path
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
@@ -90,6 +92,7 @@ Every task is done when, besides its own checks:
 - **Done when** tests show that:
   - after load → change → merge → expire → gc, every file a kept snapshot references exists, and leftovers of a failed writer and a losing committer's metadata file are removed after the grace period but not before (AC8);
   - a view on a kept snapshot still answers.
+- **Deferred note:** gc removes `root.json.tmp-*` leftovers older than the grace period, and never deletes `root.json` or `root.json.lock`.
 
 ### P1.10 CLI and end-to-end test
 - **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.

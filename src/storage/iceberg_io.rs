@@ -1,0 +1,168 @@
+//! iceberg `FileIO` over a spock `Store`, so iceberg's metadata reads and writes are counted.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use iceberg::io::{
+    FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
+    StorageConfig, StorageFactory,
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::store::{Store, StoreWriter};
+use crate::Error;
+
+/// A `FileIO` whose every request goes through `store` and its counters.
+pub fn file_io(store: &Store) -> FileIO {
+    FileIOBuilder::new(Arc::new(SpockStorageFactory {
+        store: store.clone(),
+    }))
+    .build()
+}
+
+/// Builds [`SpockStorage`] over one `Store`. It ignores the `StorageConfig`: the store is the config.
+#[derive(Clone, Debug)]
+pub struct SpockStorageFactory {
+    store: Store,
+}
+
+#[typetag::serde]
+impl StorageFactory for SpockStorageFactory {
+    fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        Ok(Arc::new(SpockStorage {
+            store: self.store.clone(),
+        }))
+    }
+}
+
+/// iceberg `Storage` over a spock `Store`. Paths are full URLs under the store's root.
+#[derive(Clone, Debug)]
+pub struct SpockStorage {
+    store: Store,
+}
+
+impl SpockStorage {
+    fn key<'a>(&self, path: &'a str) -> iceberg::Result<&'a str> {
+        Ok(self.store.key_of(path)?)
+    }
+}
+
+#[async_trait]
+#[typetag::serde]
+impl Storage for SpockStorage {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        Ok(self.store.stat(self.key(path)?).await?.is_some())
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
+        let key = self.key(path)?;
+        match self.store.stat(key).await? {
+            Some(m) => Ok(FileMetadata { size: m.size }),
+            None => Err(Error::NotFound(path.to_string()).into()),
+        }
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        Ok(self.store.read(self.key(path)?).await?)
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        Ok(Box::new(SpockFileRead {
+            store: self.store.clone(),
+            key: self.key(path)?.to_string(),
+        }))
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
+        Ok(self.store.write(self.key(path)?, bs).await?)
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
+        Ok(Box::new(SpockFileWrite(
+            self.store.writer(self.key(path)?).await?,
+        )))
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        Ok(self.store.delete(self.key(path)?).await?)
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        let key = self.key(path)?.trim_end_matches('/');
+        Ok(self.store.delete_prefix(&format!("{key}/")).await?)
+    }
+
+    async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> iceberg::Result<()> {
+        while let Some(path) = paths.next().await {
+            self.delete(&path).await?;
+        }
+        Ok(())
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
+        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
+        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+}
+
+/// Range reads of one object; each `read` is one counted range GET.
+struct SpockFileRead {
+    store: Store,
+    key: String,
+}
+
+#[async_trait]
+impl FileRead for SpockFileRead {
+    async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
+        Ok(self.store.read_range(&self.key, range).await?)
+    }
+}
+
+struct SpockFileWrite(StoreWriter);
+
+#[async_trait]
+impl FileWrite for SpockFileWrite {
+    async fn write(&mut self, bs: Bytes) -> iceberg::Result<()> {
+        Ok(self.0.write(bs).await?)
+    }
+
+    async fn close(&mut self) -> iceberg::Result<FileMetadata> {
+        Ok(FileMetadata {
+            size: self.0.close().await?,
+        })
+    }
+}
+
+// typetag requires serde, but a live store (operator and counters) cannot cross a process
+// boundary, and spock never serializes a `FileIO`. Both directions fail with an error.
+macro_rules! not_serializable {
+    ($t:ty) => {
+        impl Serialize for $t {
+            fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom(concat!(
+                    stringify!($t),
+                    " cannot be serialized"
+                )))
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+                Err(serde::de::Error::custom(concat!(
+                    stringify!($t),
+                    " cannot be deserialized"
+                )))
+            }
+        }
+    };
+}
+
+not_serializable!(SpockStorageFactory);
+not_serializable!(SpockStorage);

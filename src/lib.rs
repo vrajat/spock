@@ -1,0 +1,63 @@
+//! spock: Tantivy search indexes on object storage, with Apache Iceberg v3 as the metadata layer.
+
+pub mod catalog;
+pub mod storage;
+
+/// Errors returned by spock.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A conditional root write lost the race: the root changed since it was read.
+    #[error("commit conflict: the root changed since it was read")]
+    Conflict,
+    /// The object or index already exists.
+    #[error("already exists: {0}")]
+    AlreadyExists(String),
+    /// The object or index does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// A namespace or index name, URL or path that spock does not accept.
+    #[error("invalid: {0}")]
+    Invalid(String),
+    /// A feature that is not built yet.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("storage: {0}")]
+    Storage(#[from] opendal::Error),
+    #[error("iceberg: {0}")]
+    Iceberg(#[from] iceberg::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Result with the crate [`Error`].
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// The iceberg error kind this error maps to.
+    fn iceberg_kind(&self) -> iceberg::ErrorKind {
+        use iceberg::ErrorKind as K;
+        match self {
+            Error::Conflict => K::CatalogCommitConflicts,
+            Error::AlreadyExists(_) => K::TableAlreadyExists,
+            Error::NotFound(_) => K::TableNotFound,
+            Error::Invalid(_) => K::DataInvalid,
+            Error::Unsupported(_) => K::FeatureUnsupported,
+            Error::Iceberg(e) => e.kind(),
+            Error::Storage(_) | Error::Io(_) | Error::Json(_) => K::Unexpected,
+        }
+    }
+}
+
+impl From<Error> for iceberg::Error {
+    /// Maps spock errors to iceberg kinds. `Conflict` becomes a retryable
+    /// `CatalogCommitConflicts`, so `Transaction::commit` retries it.
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Iceberg(inner) => inner,
+            other => iceberg::Error::new(other.iceberg_kind(), other.to_string())
+                .with_retryable(matches!(other, Error::Conflict)),
+        }
+    }
+}
