@@ -190,7 +190,7 @@ docs/
 
 ## Writer (`writer.rs`)
 
-1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → last line number`. Memory: ids only.
+1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → (last line, op kind)`; for `_bulk` the line is the action line. Memory: ids only. A batch from stdin is first copied to a temp file, because pass 2 reads it again.
 2. **Head:** read root and metadata. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8).
 3. **Resolve:** open the head as a view. For each id in the plan, look up `_id` in every segment (`get_async` rounds, ids sorted) → per segment, the doc ids to delete. Skipped when the index is empty.
 4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, one thread). Commit, merge the flushed segments into one, and record the hotcache by opening the segment through a recording directory.
@@ -201,7 +201,7 @@ docs/
    - Otherwise repeat steps 3, 5 (DVs only) and 6; the new segment is reused.
 8. Files of a failed or lost run are orphans for `gc`.
 
-Memory (FR10, G12): the id map, the index heap, and merge buffers. It does not depend on document sizes or the batch length.
+Memory (FR10, G12): the id map, the index heap, and merge buffers. It grows with the batch's distinct ids, not with document sizes or the index size.
 
 ## Reader (`reader.rs`, `index/`, `query/`)
 
@@ -274,7 +274,7 @@ A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rou
 | Field | Options | Filled from |
 |---|---|---|
 | `_id` | `STRING \| STORED` | `id` |
-| `title` | `TEXT`, analyzer `default` (simple, lower case, ≤ 40-byte tokens), positions on | `title` |
+| `title` | `TEXT`, analyzer `spock_default` (simple, lower case, ≤ 40-byte tokens; not Tantivy's built-in `default`, which drops 40-byte tokens), positions on | `title` |
 | `body` | `TEXT`, same analyzer | `body` |
 | `attrs` | JSON, tokenizer `raw`, `Basic` | `url` and every `fields` key |
 | `_source` | `STORED` | The document as JSON |
@@ -296,7 +296,16 @@ A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rou
   - `spock serve --root <url> --namespace <ns>` binds the server to one namespace, and `/{index}` resolves inside it. Indexes open lazily on first use.
   - Routes: `GET /`, `_search`, `_count`, `_doc/{id}`, and 400 errors in the OpenSearch shape.
   - It never writes.
-- **`ingest/batch.rs`:** a `_bulk` file maps `index`/`create` + source to `upsert` (the `title`, `body` and `url` keys; other keys go to `fields`) and `delete` to `delete`. The JSONL validation rules then apply.
+- **`ingest/batch.rs`** (FR4–FR6): the first line chooses the format. It is `_bulk` if that line is a single `index`, `create`, `delete` or `update` action with an object.
+  - **JSONL:** each line is `{"op":"upsert","id","title","body","url"?,"fields"?}` or `{"op":"delete","id"}`.
+    - `id`, `title`, `body` and `url` are strings; `id` is not empty.
+    - `fields` is an object of flat values (string, number or bool). Its keys are non-empty, contain no `.`, and are not `url`.
+    - Unknown keys, blank lines and non-object lines are errors.
+  - **`_bulk`:** an action line holds `_id` (required, non-empty string) and an optional `_index` (must match the target index; see P1.6); any other key is an error.
+    - `index` and `create` take a source line and become `upsert`. In the source, `title`, `body` and `url` are document fields; every other key becomes an attribute under the same rules.
+    - `delete` becomes `delete`. `update` is rejected.
+  - **Errors:** the first bad line fails the batch with its 1-based number. An op's line is its action line; a missing source line reports action line + 1.
+  - An empty batch is valid. Both formats are read through gzip when the name ends in `.gz`.
 
 ## CLI and library
 

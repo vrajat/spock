@@ -1,0 +1,4 @@
+{"index":{"_id":"a"}}
+{"title":"t","body":"b"}
+{"update":{"_id":"a"}}
+{"doc":{"title":"u"}}

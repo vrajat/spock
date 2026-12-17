@@ -1,0 +1,14 @@
+{"index":{"_id":"d1"}}
+{"title":"Apache Iceberg v3","body":"Version 3 adds deletion vectors and row lineage.","url":"https://example.org/iceberg","lang":"en","year":2025}
+{"delete":{"_id":"d2"}}
+{"index":{"_id":"d6"}}
+{"title":"New page","body":"A first version that a later line replaces."}
+{"delete":{"_id":"d9"}}
+{"index":{"_id":"d3"}}
+{"title":"Puffin","body":"Updated, then deleted later in the batch."}
+{"index":{"_id":"d6"}}
+{"title":"New page","body":"The second version wins.","rev":2}
+{"delete":{"_id":"d3"}}
+{"delete":{"_id":"d4"}}
+{"create":{"_id":"d4"}}
+{"title":"Object storage","body":"Deleted, then upserted again: the upsert wins."}

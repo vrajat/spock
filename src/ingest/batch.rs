@@ -1,0 +1,298 @@
+//! Batch parsing: JSONL `upsert`/`delete` lines, or OpenSearch `_bulk` NDJSON, into one op type.
+//!
+//! Input is streamed one line at a time, so memory is bounded by the longest line.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use flate2::read::MultiGzDecoder;
+use serde_json::{Map, Value};
+
+use crate::format::schema::{Attr, Doc};
+use crate::{Error, Result};
+
+/// One batch operation (FR4, FR6).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Replaces the whole document.
+    Upsert(Doc),
+    /// Deletes the id; a missing id is not an error.
+    Delete { id: String },
+}
+
+impl Op {
+    pub fn id(&self) -> &str {
+        match self {
+            Op::Upsert(doc) => &doc.id,
+            Op::Delete { id } => id,
+        }
+    }
+}
+
+/// The batch file format, chosen by the first line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// `{"op": "upsert", "id", "title", "body", "url"?, "fields"?}` or `{"op": "delete", "id"}`.
+    Jsonl,
+    /// OpenSearch `_bulk`: `index`/`create` action + source line, or `delete` action.
+    Bulk,
+}
+
+/// An op and the line it starts on (1-based; the action line for `_bulk`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub line: u64,
+    pub op: Op,
+}
+
+/// Streams a batch as `Entry`s and stops at the first bad line, with its number.
+pub struct BatchReader<R> {
+    input: R,
+    format: Format,
+    line: u64,
+    first: Option<String>,
+    done: bool,
+}
+
+impl BatchReader<Box<dyn BufRead + Send>> {
+    /// Opens a batch file; a `.gz` name is read through gzip.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        let input: Box<dyn BufRead + Send> = if path.extension().is_some_and(|e| e == "gz") {
+            Box::new(BufReader::new(MultiGzDecoder::new(file)))
+        } else {
+            Box::new(BufReader::new(file))
+        };
+        BatchReader::new(input)
+    }
+}
+
+impl<R: BufRead> BatchReader<R> {
+    /// Reads the first line to choose the format (stdin works too).
+    pub fn new(mut input: R) -> Result<Self> {
+        let first = read_line(&mut input)?;
+        let format = match &first {
+            Some(line) if is_bulk_action(line) => Format::Bulk,
+            _ => Format::Jsonl,
+        };
+        Ok(BatchReader {
+            input,
+            format,
+            line: 0,
+            first,
+            done: false,
+        })
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    fn next_line(&mut self) -> Result<Option<String>> {
+        let line = match self.first.take() {
+            Some(l) => Some(l),
+            None => read_line(&mut self.input)?,
+        };
+        if line.is_some() {
+            self.line += 1;
+        }
+        Ok(line)
+    }
+
+    fn next_entry(&mut self) -> Result<Option<Entry>> {
+        let Some(text) = self.next_line()? else {
+            return Ok(None);
+        };
+        let line = self.line;
+        let fail = |reason: String| Error::Batch { line, reason };
+        let value = parse_object(&text).map_err(fail)?;
+        let op = match self.format {
+            Format::Jsonl => jsonl_op(value).map_err(fail)?,
+            Format::Bulk => match bulk_action(value).map_err(fail)? {
+                BulkAction::Delete(id) => Op::Delete { id },
+                BulkAction::Index(id) => {
+                    let Some(source) = self.next_line()? else {
+                        return Err(Error::Batch {
+                            line: line + 1,
+                            reason: "missing the source line of the action".into(),
+                        });
+                    };
+                    let source_line = self.line;
+                    let fail = |reason: String| Error::Batch {
+                        line: source_line,
+                        reason,
+                    };
+                    let source = parse_object(&source).map_err(fail)?;
+                    Op::Upsert(bulk_doc(id, source).map_err(fail)?)
+                }
+            },
+        };
+        Ok(Some(Entry { line, op }))
+    }
+}
+
+impl<R: BufRead> Iterator for BatchReader<R> {
+    type Item = Result<Entry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let res = self.next_entry().transpose();
+        if !matches!(res, Some(Ok(_))) {
+            self.done = true;
+        }
+        res
+    }
+}
+
+/// One line without its line ending, or `None` at the end of the input.
+fn read_line<R: BufRead>(input: &mut R) -> Result<Option<String>> {
+    let mut buf = String::new();
+    if input.read_line(&mut buf)? == 0 {
+        return Ok(None);
+    }
+    let end = buf.trim_end_matches(['\n', '\r']).len();
+    buf.truncate(end);
+    Ok(Some(buf))
+}
+
+fn is_bulk_action(line: &str) -> bool {
+    match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(m)) => {
+            m.len() == 1
+                && m.iter().all(|(k, v)| {
+                    matches!(k.as_str(), "index" | "create" | "delete" | "update") && v.is_object()
+                })
+        }
+        _ => false,
+    }
+}
+
+type Reason<T> = std::result::Result<T, String>;
+
+fn parse_object(line: &str) -> Reason<Map<String, Value>> {
+    if line.trim().is_empty() {
+        return Err("empty line".into());
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err("not a JSON object".into()),
+        Err(e) => Err(format!("invalid JSON: {e}")),
+    }
+}
+
+fn jsonl_op(mut m: Map<String, Value>) -> Reason<Op> {
+    let op = take_string(&mut m, "op")?.ok_or("missing \"op\"")?;
+    let id = take_id(&mut m, "id")?;
+    match op.as_str() {
+        "delete" => {
+            no_other_keys(&m)?;
+            Ok(Op::Delete { id })
+        }
+        "upsert" => {
+            let title = take_string(&mut m, "title")?.ok_or("missing \"title\"")?;
+            let body = take_string(&mut m, "body")?.ok_or("missing \"body\"")?;
+            let url = take_string(&mut m, "url")?;
+            let fields = match m.remove("fields") {
+                None => BTreeMap::new(),
+                Some(Value::Object(f)) => f
+                    .into_iter()
+                    .map(|(k, v)| Ok((k.clone(), attr(&k, v)?)))
+                    .collect::<Reason<_>>()?,
+                Some(_) => return Err("\"fields\" must be an object".into()),
+            };
+            no_other_keys(&m)?;
+            Ok(Op::Upsert(Doc {
+                id,
+                title,
+                body,
+                url,
+                fields,
+            }))
+        }
+        other => Err(format!(
+            "op must be \"upsert\" or \"delete\", not {other:?}"
+        )),
+    }
+}
+
+enum BulkAction {
+    Index(String),
+    Delete(String),
+}
+
+fn bulk_action(m: Map<String, Value>) -> Reason<BulkAction> {
+    let mut it = m.into_iter();
+    let (Some((action, Value::Object(mut meta))), None) = (it.next(), it.next()) else {
+        return Err("a _bulk action line must be one action with an object".into());
+    };
+    let id = take_id(&mut meta, "_id")?;
+    meta.remove("_index");
+    no_other_keys(&meta)?;
+    match action.as_str() {
+        "index" | "create" => Ok(BulkAction::Index(id)),
+        "delete" => Ok(BulkAction::Delete(id)),
+        other => Err(format!("unsupported _bulk action {other:?}")),
+    }
+}
+
+/// A `_bulk` source: `title`, `body` and `url` are document fields, other keys are attributes.
+fn bulk_doc(id: String, mut m: Map<String, Value>) -> Reason<Doc> {
+    let title = take_string(&mut m, "title")?.ok_or("missing \"title\"")?;
+    let body = take_string(&mut m, "body")?.ok_or("missing \"body\"")?;
+    let url = take_string(&mut m, "url")?;
+    let fields = m
+        .into_iter()
+        .map(|(k, v)| Ok((k.clone(), attr(&k, v)?)))
+        .collect::<Reason<_>>()?;
+    Ok(Doc {
+        id,
+        title,
+        body,
+        url,
+        fields,
+    })
+}
+
+fn take_string(m: &mut Map<String, Value>, key: &str) -> Reason<Option<String>> {
+    match m.remove(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(format!("{key:?} must be a string")),
+    }
+}
+
+fn take_id(m: &mut Map<String, Value>, key: &str) -> Reason<String> {
+    match take_string(m, key)? {
+        Some(id) if !id.is_empty() => Ok(id),
+        Some(_) => Err(format!("{key:?} is empty")),
+        None => Err(format!("missing {key:?}")),
+    }
+}
+
+fn no_other_keys(m: &Map<String, Value>) -> Reason<()> {
+    match m.keys().next() {
+        Some(k) => Err(format!("unknown key {k:?}")),
+        None => Ok(()),
+    }
+}
+
+/// An attribute: a non-empty key without `.` other than `url`, and a flat value.
+fn attr(key: &str, v: Value) -> Reason<Attr> {
+    if key.is_empty() || key.contains('.') || key == "url" {
+        return Err(format!(
+            "attribute key {key:?} must be non-empty, without '.', and not \"url\""
+        ));
+    }
+    match v {
+        Value::String(s) => Ok(Attr::Str(s)),
+        Value::Number(n) => Ok(Attr::Num(n)),
+        Value::Bool(b) => Ok(Attr::Bool(b)),
+        _ => Err(format!(
+            "attribute {key:?} must be a string, number or bool"
+        )),
+    }
+}

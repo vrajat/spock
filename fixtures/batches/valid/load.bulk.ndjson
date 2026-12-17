@@ -1,0 +1,10 @@
+{"index":{"_index":"docs","_id":"d1"}}
+{"title":"Apache Iceberg","body":"Iceberg is a table format for large analytic datasets.","url":"https://example.org/iceberg","lang":"en","year":2017,"stub":false}
+{"create":{"_id":"d2"}}
+{"title":"Tantivy","body":"Tantivy is a full-text search engine library written in Rust.","url":"https://example.org/tantivy","lang":"en","year":2016}
+{"index":{"_id":"d3"}}
+{"title":"Puffin files","body":"Puffin stores blobs such as statistics and deletion vectors.","lang":"en","score":0.75}
+{"index":{"_id":"d4"}}
+{"title":"Object storage","body":"Range reads keep remote search cheap.","url":"https://example.org/s3"}
+{"index":{"_id":"d5"}}
+{"title":"Recherche","body":"La recherche plein texte sur le stockage objet.","lang":"fr"}

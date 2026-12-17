@@ -59,6 +59,7 @@ Every task is done when, besides its own checks:
   - deleted docs never appear;
   - a view pinned to an old snapshot is unchanged by later commits.
 - **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
+- **Deferred from P1.2:** register `spock_default` on every index open and check `spock.analyzer`; attribute filter terms use the stored value's type (string, i64, u64, f64, bool).
 
 ### P1.6 Writer
 - **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, DVs, commit, conflict rebase, exit code 3), and the library `Writer`.
@@ -69,6 +70,7 @@ Every task is done when, besides its own checks:
   - after a change batch, updated ids return only the new version and deleted ids nothing (AC4);
   - re-running a failed batch gives the same docs.
 - **Deferred note:** on a commit error other than `Conflict`, re-read the root to learn whether this commit's metadata location won before reporting failure or retrying.
+- **Deferred from P1.2:** a stdin batch is copied to a temp file (pass 2 rereads it); a `_bulk` `_index` that differs from the target index is an error; a configurable max line length and a memory-bound test; set `spock.analyzer=default-v1` and `spock.format=1` at create.
 
 ### P1.7 Cold-read path
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
@@ -120,6 +122,7 @@ Every task is done when, besides its own checks:
   - the fixture requests return the expected shapes and status codes (AC10);
   - an index outside the namespace returns 404;
   - `cargo build` without the feature pulls in no axum.
+- **Deferred from P1.2:** `_doc` and `_search` responses flatten `_source` back to `{title, body, url, ...fields}` so `_bulk` input round-trips.
 
 ### P2.4 Bench harness
 - **Does:**

@@ -121,7 +121,7 @@ Targets are what we expect to reach. The bench report records the real values. A
 - FR7. A batch is published as one Iceberg snapshot, atomically: a reader sees all of it or none of it.
 - FR8. A batch id not greater than the index's last batch id is refused, unless forced. Re-running a failed batch is safe.
 - FR9. Two writers racing on the same index both finish correctly: the second rebases on the first, or exits with "lost race" when its batch id is no longer greater.
-- FR10. Writer memory is bounded by configuration. It does not grow with the batch or index size.
+- FR10. Writer memory is bounded by configuration plus the batch's distinct ids. It does not grow with document sizes or the index size.
 
 ### Reader
 

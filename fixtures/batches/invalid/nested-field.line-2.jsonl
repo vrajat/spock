@@ -1,0 +1,2 @@
+{"op":"upsert","id":"a","title":"t","body":"b"}
+{"op":"upsert","id":"b","title":"t","body":"b","fields":{"tags":["x","y"]}}

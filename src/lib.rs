@@ -1,6 +1,8 @@
 //! spock: Tantivy search indexes on object storage, with Apache Iceberg v3 as the metadata layer.
 
 pub mod catalog;
+pub mod format;
+pub mod ingest;
 pub mod storage;
 
 /// Errors returned by spock.
@@ -18,6 +20,9 @@ pub enum Error {
     /// A namespace or index name, URL or path that spock does not accept.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A bad batch line; `line` counts from 1.
+    #[error("batch line {line}: {reason}")]
+    Batch { line: u64, reason: String },
     /// A feature that is not built yet.
     #[error("unsupported: {0}")]
     Unsupported(String),
@@ -29,6 +34,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("tantivy: {0}")]
+    Tantivy(#[from] tantivy::TantivyError),
 }
 
 /// Result with the crate [`Error`].
@@ -42,10 +49,10 @@ impl Error {
             Error::Conflict => K::CatalogCommitConflicts,
             Error::AlreadyExists(_) => K::TableAlreadyExists,
             Error::NotFound(_) => K::TableNotFound,
-            Error::Invalid(_) => K::DataInvalid,
+            Error::Invalid(_) | Error::Batch { .. } => K::DataInvalid,
             Error::Unsupported(_) => K::FeatureUnsupported,
             Error::Iceberg(e) => e.kind(),
-            Error::Storage(_) | Error::Io(_) | Error::Json(_) => K::Unexpected,
+            Error::Storage(_) | Error::Io(_) | Error::Json(_) | Error::Tantivy(_) => K::Unexpected,
         }
     }
 }

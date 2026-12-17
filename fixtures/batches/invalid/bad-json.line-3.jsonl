@@ -1,0 +1,3 @@
+{"op":"upsert","id":"a","title":"t","body":"b"}
+{"op":"delete","id":"b"}
+{"op":"upsert","id":"c","title":"t",
