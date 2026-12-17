@@ -97,7 +97,7 @@ Full-text search indexes that live only on object storage, loaded in batches and
 |---|---|---|
 | G14 | Merge to one segment after the 10% batch: wall time, bytes read and written | measured |
 | G15 | Cold and warm query latency vs segment count (1, 2, 5, 10) | measured |
-| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge that leaves no DV, 100% |
+| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs; 100% up to ties when no merged segment had a DV; when merged segments had DVs, mean overlap ≥ 0.99 (Tantivy estimates their token totals from quantized fieldnorms) |
 | G17 | Readers during 20 loads and merges: errors, mixed-version results | 0, 0 |
 
 Targets are what we expect to reach. The bench report records the real values. A missed target is a finding, not a failure of the POC.

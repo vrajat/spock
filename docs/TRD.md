@@ -223,7 +223,7 @@ Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the reso
    - every other path is a blob range in its segment file.
    - Writes are errors; the lock is a no-op; `watch` is empty.
 5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher. `Index::open` runs on `spawn_blocking`.
-- BM25 statistics (doc count, doc freq, token totals) count docs a DV deletes until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes; they equal an index of the live docs only after a merge leaves no DV.
+- BM25 statistics (doc count, doc freq, token totals) count docs a DV deletes until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes; After a merge they equal an index of the live docs only, except that Tantivy estimates the token totals of merged segments that had deletes from quantized fieldnorms (biased low), so scores can differ slightly; the matching docs are the same.
 
 A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2).
 
@@ -267,6 +267,12 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 - Never delete `root.json`, `root.json.lock`, or the metadata file the root names. `root.json.tmp-*` files are leftovers and follow the grace rule.
 
 **Reader safety:** a view older than `older_than` may lose files. A server's views live at most `reload_secs` plus its longest request.
+
+
+**Implementation notes:**
+- Merge: rounds of at most 10 within `heap_mib`; the merged doc count must equal the sum of `max_doc` minus deleted docs; with deletes, Tantivy estimates token totals from fieldnorms (see Reader). `Stale` deletes the uploaded merged segment first; at most 5 attempts and 32 commits per attempt; any other error leaves the upload to gc.
+- Expire: the crate commits a new metadata file even when nothing expires. The crate caps the metadata log at `write.metadata.previous-versions-max` (default 100); files that drop off the log leave `reach` and are deleted.
+- Gc: last-modified comes from a HEAD on each unreachable key; a key without one is kept. `grace` must exceed the longest time from any writer's or merge's upload to its commit.
 
 ## Concurrency
 

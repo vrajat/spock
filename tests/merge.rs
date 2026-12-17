@@ -1,0 +1,350 @@
+//! P1.8: merge: G16 merged-case parity, no lost writes against a racing writer, deleted docs gone,
+//! and a writer whose resolved segment is merged away.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+
+use common::{Fixture, QUERIES, Reference, assert_same_ranking, scored};
+use serde_json::{Value, json};
+use spock::catalog::{IndexRef, Root, SpockCatalog};
+use spock::maintainer::{MergeConfig, Merger};
+use spock::query::search::SearchRequest;
+use spock::reader::{Reader, ReaderConfig};
+use spock::writer::{Failpoint, Pause, Step, Writer, WriterConfig};
+use tempfile::TempDir;
+
+fn merge_config() -> MergeConfig {
+    MergeConfig {
+        heap_mib: 46,
+        ..MergeConfig::default()
+    }
+}
+
+fn writer_config() -> WriterConfig {
+    WriterConfig {
+        heap_mib: 46,
+        ..WriterConfig::default()
+    }
+}
+
+async fn new_index() -> (TempDir, IndexRef) {
+    let dir = TempDir::new().unwrap();
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    Writer::create_index(&index).await.unwrap();
+    (dir, index)
+}
+
+fn upsert(id: &str, version: &str) -> String {
+    json!({
+        "op": "upsert", "id": id,
+        "title": format!("title {id} {version}"),
+        "body": format!("body {version}marker of {id}"),
+        "fields": {"version": version},
+    })
+    .to_string()
+}
+
+fn delete(id: &str) -> String {
+    json!({"op": "delete", "id": id}).to_string()
+}
+
+fn upserts(prefix: &str, n: usize, version: &str) -> Vec<String> {
+    (0..n)
+        .map(|i| upsert(&format!("{prefix}-{i}"), version))
+        .collect()
+}
+
+fn batch_file(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    path
+}
+
+/// Loads `lines` as batch `id`.
+async fn load(index: &IndexRef, dir: &Path, id: u64, lines: &[String]) {
+    let file = batch_file(dir, &format!("b{id}"), lines);
+    Writer::new(index, writer_config())
+        .load(&file, id)
+        .await
+        .unwrap();
+}
+
+/// Every live doc of the head: id → `_source`.
+async fn state(index: &IndexRef) -> BTreeMap<String, Value> {
+    let reader = Reader::open(index, ReaderConfig::default()).await.unwrap();
+    let req = SearchRequest {
+        k: 1_000,
+        ..SearchRequest::default()
+    };
+    let result = reader.search(&req).await.unwrap();
+    assert!(result.total < 1_000);
+    let docs: BTreeMap<_, _> = result.hits.into_iter().map(|h| (h.id, h.source)).collect();
+    assert_eq!(docs.len() as u64, result.total, "an id appears twice");
+    docs
+}
+
+async fn live(index: &IndexRef) -> BTreeMap<String, Option<spock::table::snapshot::DvRef>> {
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    spock::table::snapshot::SnapshotBuilder::new(&catalog, index)
+        .await
+        .unwrap()
+        .live()
+        .await
+        .unwrap()
+}
+
+/// Done when (G16 merged case): after a merge that leaves no DV, top 10 and scores equal one
+/// in-memory index over the live docs exactly. Segments without DVs merge exactly.
+#[tokio::test(flavor = "multi_thread")]
+async fn merged_segment_equals_an_index_of_the_live_docs() {
+    let f = Fixture::build(&[400, 300, 250], None).await;
+    let report = Merger::new(&f.index, merge_config()).merge().await.unwrap();
+    assert_eq!(report.merged.len(), 3);
+    assert_eq!((report.dropped_docs, report.live_docs), (0, 950));
+
+    let reference = Reference::new(&f.all_docs(), &HashSet::new());
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(reader.view().segment_count(), 1);
+    for q in QUERIES {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: total");
+    }
+}
+
+/// Segments with DVs merge into one segment with no DV and without the deleted docs. Tantivy
+/// estimates a field's token total from quantized fieldnorms when it merges segments with
+/// deletes, so scores differ from a fresh index of the live docs by under 1%; the matching
+/// docs are exactly the live ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_drops_deleted_docs_and_leaves_no_dv() {
+    let f = Fixture::build(&[400, 300, 250], Some(7)).await;
+    assert!(f.deleted.len() > 100);
+    let pinned = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap()
+        .view();
+
+    let report = Merger::new(&f.index, merge_config()).merge().await.unwrap();
+    assert_eq!(report.merged.len(), 3);
+    assert_eq!(report.dropped_docs as usize, f.deleted.len());
+    assert_eq!(report.live_docs as usize, f.live_docs().len());
+    assert_eq!(report.attempts, 1);
+
+    let after = live(&f.index).await;
+    assert_eq!(after.len(), 1, "one merged segment");
+    assert!(after.values().all(Option::is_none), "no DV remains");
+
+    let reference = Reference::new(&f.live_docs(), &HashSet::new());
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let view = reader.view();
+    assert_eq!(view.segment_count(), 1);
+    assert_eq!(view.num_docs() as usize, f.live_docs().len());
+    for q in QUERIES {
+        let all = reader.search(&SearchRequest::new(q, 1_000)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_eq!(all.total as usize, total, "{q}: total");
+        let ids: HashSet<_> = all.hits.iter().map(|h| h.id.clone()).collect();
+        assert!(
+            ids.is_disjoint(&f.deleted),
+            "{q}: a deleted doc was returned"
+        );
+        let want_ids: HashSet<_> = want.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, want_ids, "{q}: matching docs");
+        let want: std::collections::HashMap<_, _> = want.into_iter().collect();
+        for (id, g) in scored(&all) {
+            let w = want[&id];
+            assert!((g - w).abs() <= 0.01 * w.abs(), "{q}: {id}: {g} vs {w}");
+        }
+    }
+    // A view pinned before the merge still shows the old segments.
+    assert_eq!(pinned.segment_count(), 3);
+    assert_eq!(pinned.num_docs() as usize, f.live_docs().len());
+}
+
+/// A merge picks nothing for an empty index, one clean segment, or one with few deleted docs;
+/// it merges one segment with many deleted docs.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_picks_only_when_there_is_something_to_do() {
+    let (dir, index) = new_index().await;
+    let m = Merger::new(&index, merge_config());
+    assert!(m.merge().await.unwrap().merged.is_empty());
+
+    load(&index, dir.path(), 1, &upserts("a", 100, "v1")).await;
+    assert!(
+        m.merge().await.unwrap().merged.is_empty(),
+        "one clean segment"
+    );
+
+    let few: Vec<_> = (0..5).map(|i| delete(&format!("a-{i}"))).collect();
+    load(&index, dir.path(), 2, &few).await;
+    assert!(m.merge().await.unwrap().merged.is_empty(), "5% deleted");
+
+    let more: Vec<_> = (5..20).map(|i| delete(&format!("a-{i}"))).collect();
+    load(&index, dir.path(), 3, &more).await;
+    let report = m.merge().await.unwrap();
+    assert_eq!(report.merged.len(), 1);
+    assert_eq!((report.dropped_docs, report.live_docs), (20, 80));
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 80);
+    assert!(live(&index).await.values().all(Option::is_none));
+    assert!(m.merge().await.unwrap().merged.is_empty(), "merged already");
+}
+
+/// An index whose docs are all deleted has nothing to merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_skips_an_index_with_no_live_docs() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 10, "v1")).await;
+    let all: Vec<_> = (0..10).map(|i| delete(&format!("a-{i}"))).collect();
+    load(&index, dir.path(), 2, &all).await;
+    let report = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert!(report.merged.is_empty());
+    assert!(state(&index).await.is_empty());
+}
+
+/// More segments than one merge round takes (`MERGE_FANIN` is 10) are merged in rounds.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_segments_merge_in_rounds() {
+    let (dir, index) = new_index().await;
+    for i in 0..12u64 {
+        load(
+            &index,
+            dir.path(),
+            i + 1,
+            &upserts(&format!("s{i}"), 8, "v1"),
+        )
+        .await;
+    }
+    load(&index, dir.path(), 13, &[delete("s0-0"), delete("s11-3")]).await;
+    let report = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert_eq!((report.merged.len(), report.live_docs), (12, 94));
+    assert_eq!(live(&index).await.len(), 1);
+    assert_eq!(state(&index).await.len(), 94);
+}
+
+/// A merge paused before its commit while `during` commits, then resumed.
+async fn merge_paused_during(
+    index: &IndexRef,
+    during: impl std::future::Future<Output = ()>,
+) -> spock::maintainer::MergeReport {
+    let pause = Pause::new();
+    let merger = Merger::new(
+        index,
+        MergeConfig {
+            failpoint: Some(Failpoint::pause(Step::MergeBeforeCommit, pause.clone())),
+            ..merge_config()
+        },
+    );
+    let handle = tokio::spawn(async move { merger.merge().await });
+    pause.reached().await;
+    during.await;
+    pause.resume();
+    handle.await.unwrap().unwrap()
+}
+
+/// Done when (AC7): a writer that appends while a merge runs loses nothing; the merge rebuilds
+/// its Replace on the new head and the new segment stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_appending_during_a_merge_loses_nothing() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 30, "v1")).await;
+    load(&index, dir.path(), 2, &upserts("b", 30, "v1")).await;
+    load(&index, dir.path(), 3, &upserts("c", 30, "v1")).await;
+    let report = merge_paused_during(&index, async {
+        load(&index, dir.path(), 4, &upserts("late", 25, "v1")).await;
+    })
+    .await;
+    assert_eq!(report.merged.len(), 3);
+    assert_eq!(report.attempts, 1, "a rebase, not a restart");
+    assert_eq!(
+        live(&index).await.len(),
+        2,
+        "the merged and the late segment"
+    );
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 115);
+    for prefix in ["a", "b", "c"] {
+        assert!((0..30).all(|i| docs.contains_key(&format!("{prefix}-{i}"))));
+    }
+    assert!((0..25).all(|i| docs.contains_key(&format!("late-{i}"))));
+}
+
+/// A writer that updates and deletes docs of a merged segment while the merge runs makes the
+/// merge `Stale`: it starts over, and the writer's changes and every other doc survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_changing_merged_docs_during_a_merge_restarts_it() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 30, "v1")).await;
+    load(&index, dir.path(), 2, &upserts("b", 30, "v1")).await;
+    let mut change = upserts("a", 5, "v2");
+    change.push(delete("b-0"));
+    let report = merge_paused_during(&index, async {
+        load(&index, dir.path(), 3, &change).await;
+    })
+    .await;
+    assert_eq!(report.attempts, 2, "the first attempt was stale");
+    assert_eq!(live(&index).await.len(), 1);
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 30 + 30 - 1);
+    assert!(!docs.contains_key("b-0"));
+    for i in 0..30 {
+        let want = if i < 5 { "v2" } else { "v1" };
+        assert_eq!(docs[&format!("a-{i}")]["fields"]["version"], want);
+    }
+    // The stale attempt's segment is not left behind: the old two segments, the update
+    // segment, its DV file, and the merged segment.
+    let files: BTreeSet<_> = std::fs::read_dir(dir.path().join("ns/idx/data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(files.len(), 2 + 1 + 1 + 1, "{files:?}");
+}
+
+/// Deferred from P1.6: a writer whose resolved segment is merged away before its commit gets
+/// `Stale`, rebases on the merged segment and loses no doc.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_whose_segment_is_merged_away_rebases() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 30, "v1")).await;
+    load(&index, dir.path(), 2, &upserts("b", 30, "v1")).await;
+
+    let pause = Pause::new();
+    let slow = Writer::new(
+        &index,
+        WriterConfig {
+            failpoint: Some(Failpoint::pause(Step::BeforeCommit, pause.clone())),
+            ..writer_config()
+        },
+    );
+    let mut lines = upserts("a", 10, "v2");
+    lines.push(delete("b-3"));
+    let file = batch_file(dir.path(), "slow", &lines);
+    let handle = tokio::spawn(async move { slow.load(&file, 3).await });
+    pause.reached().await;
+    let report = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert_eq!(report.merged.len(), 2);
+    pause.resume();
+    let load_report = handle.await.unwrap().unwrap();
+    assert_eq!(load_report.attempts, 2, "Stale, then a rebase");
+    assert_eq!(
+        load_report.replaced, 11,
+        "re-resolved in the merged segment"
+    );
+
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 59);
+    assert!(!docs.contains_key("b-3"));
+    for i in 0..30 {
+        let want = if i < 10 { "v2" } else { "v1" };
+        assert_eq!(docs[&format!("a-{i}")]["fields"]["version"], want);
+    }
+}

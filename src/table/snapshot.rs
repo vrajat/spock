@@ -94,12 +94,18 @@ impl<'a> SnapshotBuilder<'a> {
         &self.table
     }
 
+    /// Live segments of the base with their sizes and current DVs.
+    pub async fn live_segments(&self) -> Result<Vec<LiveSegment>> {
+        let Some(snapshot) = self.table.metadata().current_snapshot() else {
+            return Ok(vec![]);
+        };
+        live_segments_at(&self.table, snapshot).await
+    }
+
     /// Live segments of the base and their current DV.
     pub async fn live(&self) -> Result<BTreeMap<String, Option<DvRef>>> {
-        let Some(snapshot) = self.table.metadata().current_snapshot() else {
-            return Ok(BTreeMap::new());
-        };
-        Ok(live_segments_at(&self.table, snapshot)
+        Ok(self
+            .live_segments()
             .await?
             .into_iter()
             .map(|s| (s.path, s.dv))

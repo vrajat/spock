@@ -46,6 +46,8 @@ pub enum Step {
     BeforeCommit,
     /// After a successful commit, as if the response was lost: the error is unclear.
     AfterCommit,
+    /// A merge, after its segment is uploaded and right before its Replace commit.
+    MergeBeforeCommit,
 }
 
 /// What a [`Failpoint`] does when its step is reached.
@@ -102,6 +104,23 @@ impl Failpoint {
             step,
             action,
             fired: Arc::default(),
+        }
+    }
+
+    /// Acts if this failpoint is set for `step` and has not fired.
+    pub(crate) async fn hit(&self, step: Step) -> Result<()> {
+        if self.step != step || self.fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        match &self.action {
+            Action::Fail => Err(Error::Io(std::io::Error::other(format!(
+                "injected failure at {step:?}"
+            )))),
+            Action::Pause(p) => {
+                p.reached.notify_one();
+                p.resume.notified().await;
+                Ok(())
+            }
         }
     }
 }
@@ -429,21 +448,9 @@ impl Writer {
 
     /// Acts on the failpoint if it is set for `step` and has not fired.
     async fn hit(&self, step: Step) -> Result<()> {
-        let Some(fp) = &self.config.failpoint else {
-            return Ok(());
-        };
-        if fp.step != step || fp.fired.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        match &fp.action {
-            Action::Fail => Err(Error::Io(std::io::Error::other(format!(
-                "injected failure at {step:?}"
-            )))),
-            Action::Pause(p) => {
-                p.reached.notify_one();
-                p.resume.notified().await;
-                Ok(())
-            }
+        match &self.config.failpoint {
+            Some(fp) => fp.hit(step).await,
+            None => Ok(()),
         }
     }
 }

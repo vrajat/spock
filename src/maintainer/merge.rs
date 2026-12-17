@@ -1,0 +1,310 @@
+//! Merge: pick live segments, download them with their DVs as `.del` files, merge them with
+//! Tantivy (deleted docs are dropped), upload the result and commit a Replace snapshot.
+//!
+//! The heap and the merge rounds follow `build_segment`: at most `MERGE_FANIN` segments per merge.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use iceberg::spec::DataFile;
+use tantivy::Index;
+use tantivy::indexer::NoMergePolicy;
+use tokio::io::AsyncWriteExt;
+
+use crate::catalog::{IndexRef, Root, SpockCatalog};
+use crate::format::dv;
+use crate::format::schema;
+use crate::format::segment::{
+    self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
+};
+use crate::index::directory::{DELETE_OPSTAMP, alive_file};
+use crate::table::snapshot::{DvRef, LiveSegment, SnapshotBuilder};
+use crate::writer::{Failpoint, Step};
+use crate::{Error, Result};
+
+/// Merge settings.
+#[derive(Clone, Debug)]
+pub struct MergeConfig {
+    /// Tantivy heap of the merge; at least 46, like the writer's.
+    pub heap_mib: usize,
+    /// A single segment is merged only when more than this share of its docs is deleted.
+    /// With several live segments, all of them are merged.
+    pub deleted_ratio: f64,
+    /// Most merge attempts: the first and the restarts after `Stale`.
+    pub max_attempts: u32,
+    /// Most Replace commits per attempt: the first and the rebases after `Conflict`.
+    pub max_commit_attempts: u32,
+    /// Where segments are downloaded and merged; the system temp dir if `None`.
+    pub temp_dir: Option<PathBuf>,
+    /// Test hook.
+    pub failpoint: Option<Failpoint>,
+}
+
+impl Default for MergeConfig {
+    fn default() -> Self {
+        MergeConfig {
+            heap_mib: 256,
+            deleted_ratio: 0.10,
+            max_attempts: 5,
+            max_commit_attempts: 32,
+            temp_dir: None,
+            failpoint: None,
+        }
+    }
+}
+
+/// What a merge did. Nothing was merged when `merged` is empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeReport {
+    /// URLs of the segments that were replaced.
+    pub merged: Vec<String>,
+    /// URL of the merged segment.
+    pub segment: Option<String>,
+    /// Id of the Replace snapshot.
+    pub snapshot_id: Option<i64>,
+    /// Docs in the merged segment.
+    pub live_docs: u64,
+    /// Deleted docs that the merge dropped.
+    pub dropped_docs: u64,
+    /// Merge attempts: 1 plus the restarts.
+    pub attempts: u32,
+}
+
+/// The segments picked, as they were when picked.
+struct Picked {
+    segments: Vec<LiveSegment>,
+    /// The suffix of each segment, in the same order.
+    heads: Vec<SegmentHead>,
+    /// The `merged → DV` map that `replace` checks.
+    map: BTreeMap<String, Option<DvRef>>,
+}
+
+/// Merges the segments of one index.
+pub struct Merger {
+    index: IndexRef,
+    catalog: SpockCatalog,
+    config: MergeConfig,
+}
+
+impl Merger {
+    pub fn new(index: &IndexRef, config: MergeConfig) -> Merger {
+        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        Merger {
+            index: index.clone(),
+            catalog,
+            config,
+        }
+    }
+
+    /// Merges the live segments if there is more than one or enough docs are deleted.
+    /// A `Conflict` rebuilds the Replace on the new head with the same map; `Stale` (a merged
+    /// segment got a new DV or is gone) starts over, up to `max_attempts`.
+    pub async fn merge(&self) -> Result<MergeReport> {
+        arena_bytes(self.config.heap_mib)?;
+        for attempt in 1..=self.config.max_attempts {
+            let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+            let Some(picked) = self.pick(&builder).await? else {
+                return Ok(MergeReport {
+                    attempts: attempt,
+                    ..MergeReport::default()
+                });
+            };
+            let (built, dropped) = self.build(&picked).await?;
+            let store = self.index.store();
+            let key = format!(
+                "{}data/{}.seg.puffin",
+                self.index.prefix(),
+                uuid::Uuid::new_v4()
+            );
+            let file = segment::write_segment(store, &key, &built).await?;
+            let live_docs = u64::from(built.meta.max_doc);
+            tokio::task::spawn_blocking(move || drop(built))
+                .await
+                .map_err(join_error)?;
+            let url = store.url_of(&key);
+            let data_file = file.data_file(&url)?;
+            if let Some(fp) = &self.config.failpoint {
+                fp.hit(Step::MergeBeforeCommit).await?;
+            }
+            match self.commit(builder, &picked.map, &data_file).await {
+                Ok(snapshot_id) => {
+                    return Ok(MergeReport {
+                        merged: picked.map.into_keys().collect(),
+                        segment: Some(url),
+                        snapshot_id: Some(snapshot_id),
+                        live_docs,
+                        dropped_docs: dropped,
+                        attempts: attempt,
+                    });
+                }
+                Err(Error::Stale(_)) => {
+                    // The merged segment was never referenced; remove it now.
+                    store.delete(&key).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// Commits the Replace on `builder`'s head; after `Conflict`, on each new head with the
+    /// same map. Returns the snapshot id.
+    async fn commit(
+        &self,
+        mut builder: SnapshotBuilder<'_>,
+        map: &BTreeMap<String, Option<DvRef>>,
+        file: &DataFile,
+    ) -> Result<i64> {
+        for _ in 0..self.config.max_commit_attempts {
+            let id = builder.snapshot_id();
+            match builder.replace(map, file.clone()).await {
+                Ok(_) => return Ok(id),
+                Err(Error::Conflict) => {
+                    builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// Picks the segments to merge, or `None` when there is nothing to do: no live docs, one
+    /// segment with few deleted docs, or no segment.
+    async fn pick(&self, builder: &SnapshotBuilder<'_>) -> Result<Option<Picked>> {
+        let segments = builder.live_segments().await?;
+        let map = builder.live().await?;
+        let store = self.index.store();
+        let mut total = 0u64;
+        let mut deleted = 0u64;
+        let mut heads = vec![];
+        for s in &segments {
+            let head = open_head(&self.index, s).await?;
+            total += u64::from(head.meta.max_doc);
+            heads.push(head);
+            if let Some(d) = &s.dv {
+                deleted += dv::read(store, &d.path, d.offset, d.len).await?.len();
+            }
+        }
+        let wanted = match segments.len() {
+            0 => false,
+            1 => deleted as f64 > self.config.deleted_ratio * total as f64 && deleted > 0,
+            _ => true,
+        };
+        if !wanted || deleted >= total {
+            return Ok(None);
+        }
+        Ok(Some(Picked {
+            segments,
+            heads,
+            map,
+        }))
+    }
+
+    /// Downloads the picked segments with their `.del` files, merges them, and returns the
+    /// merged segment and the number of deleted docs it dropped.
+    async fn build(&self, picked: &Picked) -> Result<(segment::BuiltSegment, u64)> {
+        let dir = match &self.config.temp_dir {
+            Some(parent) => tempfile::TempDir::new_in(parent)?,
+            None => tempfile::TempDir::new()?,
+        };
+        let store = self.index.store();
+        let mut listed = vec![];
+        let mut with_deletes = BTreeSet::new();
+        let mut dropped = 0;
+        for (s, head) in picked.segments.iter().zip(&picked.heads) {
+            let key = store.key_of(&s.path)?;
+            for (name, range) in &head.files {
+                let mut out = tokio::fs::File::create(dir.path().join(name)).await?;
+                let mut at = range.start;
+                while at < range.end {
+                    let end = (at + (1 << 20)).min(range.end);
+                    out.write_all(&store.read_range(key, at..end).await?)
+                        .await?;
+                    at = end;
+                }
+                out.flush().await?;
+            }
+            let mut count = 0;
+            if let Some(d) = &s.dv {
+                let bits = dv::read(store, &d.path, d.offset, d.len).await?;
+                let bytes = alive_file(head.meta.max_doc, &bits)
+                    .map_err(|e| Error::Invalid(format!("{}: {e}", s.path)))?;
+                let name = format!("{}.{DELETE_OPSTAMP}.del", head.meta.segment_id);
+                tokio::fs::write(dir.path().join(name), bytes).await?;
+                count = bits.len() as u32;
+                dropped += bits.len();
+                with_deletes.insert(head.meta.segment_id.clone());
+            }
+            listed.push((head.meta.clone(), count));
+        }
+        let refs: Vec<(&SegmentMeta, u32)> = listed.iter().map(|(m, c)| (m, *c)).collect();
+        let mut meta: serde_json::Value = serde_json::from_slice(
+            &SegmentMeta::index_meta_json_with_deletes(&refs, DELETE_OPSTAMP)?,
+        )?;
+        // The index opstamp must not be below its segments' delete opstamp.
+        meta["opstamp"] = DELETE_OPSTAMP.into();
+        tokio::fs::write(dir.path().join("meta.json"), serde_json::to_vec(&meta)?).await?;
+
+        let heap_mib = self.config.heap_mib;
+        let expected = listed
+            .iter()
+            .map(|(m, c)| u64::from(m.max_doc) - u64::from(*c))
+            .sum::<u64>();
+        let built = tokio::task::spawn_blocking(move || merge_dir(dir, &with_deletes, heap_mib))
+            .await
+            .map_err(join_error)??;
+        if u64::from(built.meta.max_doc) != expected {
+            return Err(Error::Invalid(format!(
+                "merged segment has {} docs, expected {expected}",
+                built.meta.max_doc
+            )));
+        }
+        Ok((built, dropped))
+    }
+}
+
+/// Reads the suffix of a live segment.
+async fn open_head(index: &IndexRef, s: &LiveSegment) -> Result<SegmentHead> {
+    let store = index.store();
+    let first = s
+        .suffix_start
+        .map_or(DEFAULT_FIRST_READ, |at| s.size.saturating_sub(at))
+        .min(s.size);
+    SegmentHead::read(store, store.key_of(&s.path)?, s.size, first).await
+}
+
+/// Merges every segment of the Tantivy index in `dir` into one, in rounds of `MERGE_FANIN`.
+/// A segment with deletes is merged even alone, which drops its deleted docs.
+fn merge_dir(
+    dir: tempfile::TempDir,
+    with_deletes: &BTreeSet<String>,
+    heap_mib: usize,
+) -> Result<segment::BuiltSegment> {
+    let index = Index::open_in_dir(dir.path())?;
+    schema::register_analyzer(&index);
+    let mut writer =
+        index.writer_with_num_threads::<tantivy::TantivyDocument>(1, arena_bytes(heap_mib)?)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    let mut ids = index.searchable_segment_ids()?;
+    let flushed = ids.len();
+    let mut first = true;
+    while ids.len() > 1 || (first && !with_deletes.is_empty()) {
+        for chunk in ids.chunks(MERGE_FANIN) {
+            let deletes = first
+                && chunk
+                    .iter()
+                    .any(|id| with_deletes.contains(&id.uuid_string()));
+            if chunk.len() > 1 || deletes {
+                writer.merge(chunk).wait()?;
+            }
+        }
+        first = false;
+        ids = index.searchable_segment_ids()?;
+    }
+    writer.wait_merging_threads()?;
+    segment::finish_segment(dir, &index, flushed)
+}
+
+fn join_error(e: tokio::task::JoinError) -> Error {
+    Error::Io(std::io::Error::other(e))
+}

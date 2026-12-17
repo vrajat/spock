@@ -25,7 +25,7 @@ use crate::storage::Store;
 use crate::{Error, Result};
 
 /// Opstamp that names every `.del` file; a snapshot has one DV per segment, so one is enough.
-const DELETE_OPSTAMP: u64 = 1;
+pub(crate) const DELETE_OPSTAMP: u64 = 1;
 
 /// One segment file, open: where it lives and what its suffix held.
 #[derive(Debug)]
@@ -124,7 +124,7 @@ impl SnapshotDirectory {
 
 /// The bytes of a Tantivy `.del` file (the alive set plus Tantivy's footer) for a segment of
 /// `max_doc` docs whose deleted doc ids are `dv`.
-fn alive_file(max_doc: u32, dv: &RoaringTreemap) -> Result<Vec<u8>> {
+pub(crate) fn alive_file(max_doc: u32, dv: &RoaringTreemap) -> Result<Vec<u8>> {
     if dv.max().is_some_and(|m| m >= u64::from(max_doc)) {
         return Err(Error::Invalid(format!(
             "a DV position is past the segment's {max_doc} docs"

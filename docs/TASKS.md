@@ -86,7 +86,7 @@ Every task is done when, besides its own checks:
 - **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict; uses `SnapshotBuilder::live()` to pick segments and passes the `merged → DV` map it applied to `replace`.
 - **Files:** `src/maintainer/merge.rs`, `tests/merge.rs`.
 - **Done when** tests show that:
-  - after a merge that leaves no DV, top 10 and scores equal one in-memory index over the live docs exactly (G16 merged case);
+  - after a merge of segments without DVs, top 10 and scores equal one in-memory index over the live docs exactly; after a merge of segments with DVs, the matching docs are the same and scores are within 1% on the fixture (G16 merged case);
   - a writer committing during a merge loses nothing (AC7);
   - deleted docs are gone from the merged segment.
 - **Deferred from P1.7:** a merge leaves deleted docs counted in the statistics of unmerged segments; compare with the live-docs reference only when no DV remains.
@@ -108,6 +108,8 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.6:** the reader refuses a `spock.format` other than `1` (`Unsupported`); a missing property means 1.
 
 ## Phase 2: utilities
+- **Deferred from P1.9:** expire skips the commit when nothing expires (`SpockCatalog::update` returns the base table on empty updates).
+- **Deferred from P1.8:** reclaim fully deleted live segments with a Replace that adds no segment.
 
 ### P2.1 S3
 - **Does:** `s3://` roots: opendal `s3` config, multipart upload, root CAS with `If-Match` and creation with `If-None-Match: *`, region and credentials from the environment.
@@ -116,6 +118,8 @@ Every task is done when, besides its own checks:
   - the P1.10 flow passes on a real S3 prefix with the same results as `file://` (AC9);
   - a two-writer race on S3 gives one `Conflict` (412).
 - **Deferred from P1.6:** a timed-out conditional PUT can land after the writer re-read the root; the writer then reports the original error for an applied batch (a rerun is refused as `Invalid`). Document it or poll the root once more.
+- **Deferred from P1.8:** settle an unclear merge commit error by reading the root for the Replace snapshot id, as the writer does.
+- **Deferred from P1.9:** gc takes last-modified from LIST entries where available instead of a HEAD per key; check S3 Last-Modified for multipart objects and that `grace` covers upload-to-commit.
 
 ### P2.2 OpenSearch query DSL in the library
 - **Does:** `query/opensearch.rs` (request parsing, translation, response types, error shapes); `query --dsl <file>`.
@@ -148,3 +152,5 @@ Every task is done when, besides its own checks:
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.
 - **Files:** `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
 - **Done when** `shellcheck` passes, and a run killed mid-phase and restarted finishes with the same phase files.
+
+- **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.

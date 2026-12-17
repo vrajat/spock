@@ -208,11 +208,7 @@ pub fn build_segment<I>(docs: I, config: &BuildConfig) -> Result<BuiltSegment>
 where
     I: IntoIterator<Item = Result<Doc>>,
 {
-    let budget = (config.heap_mib << 20)
-        .checked_sub(OVERHEAD)
-        .filter(|b| b / 2 >= MIN_ARENA)
-        .ok_or_else(|| Error::Invalid("heap_mib must be at least 46".into()))?;
-    let half = budget / 2;
+    let half = arena_bytes(config.heap_mib)?;
     let dir = tempfile::TempDir::new()?;
     let s = SpockSchema::new();
     let index = Index::create_in_dir(dir.path(), s.schema.clone())?;
@@ -248,7 +244,24 @@ where
         ids = index.searchable_segment_ids()?;
     }
     writer.wait_merging_threads()?;
+    finish_segment(dir, &index, flushed_segments)
+}
 
+/// Half of the heap after the fixed overhead: the Tantivy arena size, and the queue cap.
+pub(crate) fn arena_bytes(heap_mib: usize) -> Result<usize> {
+    let budget = (heap_mib << 20)
+        .checked_sub(OVERHEAD)
+        .filter(|b| b / 2 >= MIN_ARENA)
+        .ok_or_else(|| Error::Invalid("heap_mib must be at least 46".into()))?;
+    Ok(budget / 2)
+}
+
+/// Wraps the one segment that `index` (in `dir`) holds: its meta, file list and hotcache.
+pub(crate) fn finish_segment(
+    dir: tempfile::TempDir,
+    index: &Index,
+    flushed_segments: usize,
+) -> Result<BuiltSegment> {
     let metas = index.searchable_segment_metas()?;
     let [seg] = metas.as_slice() else {
         return Err(Error::Invalid(format!(
