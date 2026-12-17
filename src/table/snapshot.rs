@@ -84,6 +84,11 @@ impl<'a> SnapshotBuilder<'a> {
         })
     }
 
+    /// The id this builder's commit will give its snapshot.
+    pub fn snapshot_id(&self) -> i64 {
+        self.id
+    }
+
     /// The base table.
     pub fn table(&self) -> &Table {
         &self.table
@@ -116,6 +121,8 @@ impl<'a> SnapshotBuilder<'a> {
 
     /// Adds `segments` and deletes the doc ids in `deletes` (segment path → doc ids). A
     /// touched segment's new DV is the union with its old one, which this snapshot removes.
+    /// A segment that is not live is `Stale`; a doc id past a segment's `record_count` is
+    /// `Invalid`.
     pub async fn overwrite(
         self,
         segments: Vec<DataFile>,
@@ -123,14 +130,19 @@ impl<'a> SnapshotBuilder<'a> {
         batch: &Batch,
     ) -> Result<Table> {
         let base = self.base().await?;
-        let live = live_segments(&base);
+        let live = record_counts(&base);
         let (data, old_deletes) = split(base);
         let old = dvs_by_segment(&old_deletes);
         let store = self.index.store();
         let mut unions = vec![];
         for (segment, mut ids) in deletes {
-            if !live.contains(&segment) {
-                return Err(Error::Invalid(format!("{segment} is not a live segment")));
+            let Some(records) = live.get(&segment) else {
+                return Err(Error::Stale(format!("{segment} is not a live segment")));
+            };
+            if let Some(max) = ids.max().filter(|m| m >= records) {
+                return Err(Error::Invalid(format!(
+                    "{segment}: DV position {max} is not below its {records} docs"
+                )));
             }
             if let Some(entry) = old.get(&segment) {
                 ids |= dv::read_entry(store, entry.data_file()).await?;
@@ -427,6 +439,20 @@ fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DvRef>> {
                 }
             });
             (s, dv)
+        })
+        .collect()
+}
+
+/// Live segment path → its `record_count`.
+fn record_counts(base: &[BaseManifest]) -> BTreeMap<String, u64> {
+    base.iter()
+        .flat_map(|m| &m.entries)
+        .filter(|e| e.data_file().content_type() == DataContentType::Data)
+        .map(|e| {
+            (
+                e.data_file().file_path().to_string(),
+                e.data_file().record_count(),
+            )
         })
         .collect()
 }

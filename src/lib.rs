@@ -8,6 +8,7 @@ pub mod query;
 pub mod reader;
 pub mod storage;
 pub mod table;
+pub mod writer;
 
 /// Errors returned by spock.
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +28,9 @@ pub enum Error {
     /// A namespace or index name, URL or path that spock does not accept.
     #[error("invalid: {0}")]
     Invalid(String),
+    /// A newer batch id committed first, so this batch must not be applied (exit code 3).
+    #[error("lost race: batch {batch_id} is not newer than the index's last batch {last}")]
+    LostRace { batch_id: u64, last: u64 },
     /// A bad batch line; `line` counts from 1.
     #[error("batch line {line}: {reason}")]
     Batch { line: u64, reason: String },
@@ -56,7 +60,7 @@ impl Error {
             Error::Conflict | Error::Stale(_) => K::CatalogCommitConflicts,
             Error::AlreadyExists(_) => K::TableAlreadyExists,
             Error::NotFound(_) => K::TableNotFound,
-            Error::Invalid(_) | Error::Batch { .. } => K::DataInvalid,
+            Error::Invalid(_) | Error::Batch { .. } | Error::LostRace { .. } => K::DataInvalid,
             Error::Unsupported(_) => K::FeatureUnsupported,
             Error::Iceberg(e) => e.kind(),
             Error::Storage(_) | Error::Io(_) | Error::Json(_) | Error::Tantivy(_) => K::Unexpected,

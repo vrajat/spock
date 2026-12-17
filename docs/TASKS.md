@@ -72,11 +72,6 @@ Every task is done when, besides its own checks:
   - two writers racing end in batch-id order or "lost race", with no lost or duplicate id (AC3);
   - after a change batch, updated ids return only the new version and deleted ids nothing (AC4);
   - re-running a failed batch gives the same docs.
-- **Deferred note:** on a commit error other than `Conflict`, re-read the root to learn whether this commit's metadata location won before reporting failure or retrying.
-- **Deferred from P1.2:** a stdin batch is copied to a temp file (pass 2 rereads it); a `_bulk` `_index` that differs from the target index is an error; a configurable max line length and a memory-bound test; set `spock.analyzer=default-v1` and `spock.format=1` at create.
-- **Deferred from P1.3:** `WriterConfig` documents the minimum `heap_mib` (46) and passes it to `BuildConfig`; run `build_segment` in `spawn_blocking`.
-- **Deferred from P1.4:** `overwrite` refuses DV positions ≥ the segment's `record_count`; test it.
-- **Deferred from P1.4:** `overwrite` returns `Stale` (not `Invalid`) for a segment that is no longer live, so the rebase can tell a concurrent merge from a bug.
 
 ### P1.7 Cold-read path (built and reviewed together with P1.5)
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
@@ -95,6 +90,7 @@ Every task is done when, besides its own checks:
   - a writer committing during a merge loses nothing (AC7);
   - deleted docs are gone from the merged segment.
 - **Deferred from P1.7:** a merge leaves deleted docs counted in the statistics of unmerged segments; compare with the live-docs reference only when no DV remains.
+- **Deferred from P1.6:** test that a writer whose resolved segment is merged away before its commit gets `Stale`, rebases on the merged segment and loses no doc.
 
 ### P1.9 Maintainer: expire and gc (built and reviewed together with P1.8)
 - **Does:** expire through `SpockCatalog`, reachability, deletion of unreachable files, and gc over a LIST with grace.
@@ -109,6 +105,7 @@ Every task is done when, besides its own checks:
 - **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.
 - **Files:** `src/bin/spock.rs`, `tests/cli.rs`.
 - **Done when** an end-to-end test runs the binary through create → load → change batch → query → merge → expire → gc → query with the expected results, and `ls` and `info` match.
+- **Deferred from P1.6:** the reader refuses a `spock.format` other than `1` (`Unsupported`); a missing property means 1.
 
 ## Phase 2: utilities
 
@@ -118,6 +115,7 @@ Every task is done when, besides its own checks:
 - **Done when:**
   - the P1.10 flow passes on a real S3 prefix with the same results as `file://` (AC9);
   - a two-writer race on S3 gives one `Conflict` (412).
+- **Deferred from P1.6:** a timed-out conditional PUT can land after the writer re-read the root; the writer then reports the original error for an applied batch (a rerun is refused as `Invalid`). Document it or poll the root once more.
 
 ### P2.2 OpenSearch query DSL in the library
 - **Does:** `query/opensearch.rs` (request parsing, translation, response types, error shapes); `query --dsl <file>`.

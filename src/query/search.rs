@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
+use roaring::RoaringTreemap;
 use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery,
 };
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
-use tantivy::{DocAddress, Index, Score, Searcher, TantivyDocument};
+use tantivy::{DocAddress, DocSet, Index, Score, Searcher, TERMINATED, TantivyDocument};
 
 use crate::format::schema::{Attr, SpockSchema};
 use crate::storage::Store;
@@ -185,6 +186,70 @@ impl SnapshotSearcher {
             query: Arc::from(query),
             k,
         })
+    }
+
+    /// The live docs with each of `ids`: Tantivy segment id → doc ids. It looks the `_id`
+    /// terms up in every segment (round 1), loads their postings (round 2), then reads them.
+    pub async fn resolve(&self, ids: &[&str]) -> Result<BTreeMap<String, RoaringTreemap>> {
+        const CHUNK: usize = 4_096;
+        let counters = self.store.counters();
+        let mut found: BTreeMap<String, RoaringTreemap> = BTreeMap::new();
+        for (n, seg) in self.searcher.segment_readers().iter().enumerate() {
+            let inverted = seg.inverted_index(self.fields.id)?;
+            for chunk in ids.chunks(CHUNK) {
+                let terms: Vec<Term> = chunk
+                    .iter()
+                    .map(|id| Term::from_field_text(self.fields.id, id))
+                    .collect();
+                let lookups = terms.iter().map(|term| {
+                    let inverted = inverted.clone();
+                    async move {
+                        let hit = inverted
+                            .terms()
+                            .get_async(term.serialized_value_bytes())
+                            .await?
+                            .is_some();
+                        Ok::<_, Error>(hit.then_some(term))
+                    }
+                });
+                let hits: Vec<&Term> = counters
+                    .count_rounds(1, try_join_all(lookups))
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if hits.is_empty() {
+                    continue;
+                }
+                let postings = hits.iter().map(|t| inverted.warm_postings(t, false));
+                counters.count_rounds(1, try_join_all(postings)).await?;
+                let docs = self.read_docs(n, &hits)?;
+                found
+                    .entry(seg.segment_id().uuid_string())
+                    .or_default()
+                    .extend(docs);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Doc ids of the live docs of segment `n` that have one of `terms` (postings are warm).
+    fn read_docs(&self, n: usize, terms: &[&Term]) -> Result<Vec<u64>> {
+        let seg = &self.searcher.segment_readers()[n];
+        let inverted = seg.inverted_index(self.fields.id)?;
+        let mut docs = vec![];
+        for term in terms {
+            let Some(mut postings) = inverted.read_postings(term, IndexRecordOption::Basic)? else {
+                continue;
+            };
+            while postings.doc() != TERMINATED {
+                if !seg.is_deleted(postings.doc()) {
+                    docs.push(u64::from(postings.doc()));
+                }
+                postings.advance();
+            }
+        }
+        Ok(docs)
     }
 
     /// Runs a whole search: both warm-up rounds, the sync step, then the docs.

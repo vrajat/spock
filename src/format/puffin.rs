@@ -3,9 +3,9 @@
 //! iceberg's `PuffinWriter` needs whole blobs in memory; this writer streams them.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -81,11 +81,11 @@ impl PuffinWriter {
         path: &Path,
         len: u64,
     ) -> Result<BlobMeta> {
-        let mut f = File::open(path)?;
+        let mut f = File::open(path).await?;
         let mut copied = 0;
         loop {
             let mut buf = vec![0; COPY_CHUNK];
-            let n = f.read(&mut buf)?;
+            let n = f.read(&mut buf).await?;
             if n == 0 {
                 break;
             }

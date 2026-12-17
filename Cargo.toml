@@ -34,7 +34,7 @@ tantivy-common = "0.27.0"
 tantivy = { version = "0.27.0", features = ["quickwit"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
 typetag = "0.2"
 uuid = { version = "1", features = ["v4"] }
 

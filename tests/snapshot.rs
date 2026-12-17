@@ -330,7 +330,44 @@ async fn unknown_segment_is_refused() {
         )
         .await
         .unwrap_err();
+    assert!(matches!(err, spock::Error::Stale(_)), "{err}");
+}
+
+/// An Overwrite whose DV position is not below the segment's doc count is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn dv_position_past_record_count_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index(&dir).await;
+    let seg = segment(&index, "a", 3).await;
+    let path = seg.file_path().to_string();
+    let batch = |id| Batch {
+        id,
+        upserts: 1,
+        deletes: 0,
+    };
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg], &batch(1))
+        .await
+        .unwrap();
+    let err = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .overwrite(
+            vec![],
+            BTreeMap::from([(path.clone(), bitmap(&[0, 3]))]),
+            &batch(2),
+        )
+        .await
+        .unwrap_err();
     assert!(matches!(err, spock::Error::Invalid(_)), "{err}");
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .overwrite(vec![], BTreeMap::from([(path, bitmap(&[0, 2]))]), &batch(2))
+        .await
+        .unwrap();
 }
 
 /// Two builders on the same head: the second commit is a `Conflict`.

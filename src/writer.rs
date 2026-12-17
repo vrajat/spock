@@ -1,0 +1,479 @@
+//! The writer: one full load of one batch file into an index (pass 1, head and batch-id
+//! check, resolve, pass 2, upload, DVs, commit, rebase on conflict).
+//!
+//! Readers see the batch only when the root CAS succeeds; files of a failed run are orphans.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use iceberg::table::Table;
+use iceberg::{Catalog, NamespaceIdent, TableCreation};
+use roaring::RoaringTreemap;
+use tokio::sync::Notify;
+
+use crate::catalog::{IndexRef, Root, SpockCatalog};
+use crate::format::schema::{
+    ANALYZER_PROPERTY, ANALYZER_VERSION, Doc, FORMAT_PROPERTY, FORMAT_VERSION,
+};
+use crate::format::segment::{self, BuildConfig};
+use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
+use crate::ingest::plan::{OpKind, Plan};
+use crate::reader::{Reader, ReaderConfig, View};
+use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder};
+use crate::{Error, Result};
+
+/// Smallest `heap_mib` the segment build accepts.
+pub const MIN_HEAP_MIB: usize = 46;
+
+/// A step of a load, where a [`Failpoint`] can act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// After pass 1.
+    Plan,
+    /// After the head is read and the batch id checked.
+    Head,
+    /// After the ids are resolved against the head.
+    Resolve,
+    /// After pass 2 built the segment.
+    Build,
+    /// After the segment is uploaded.
+    Upload,
+    /// Right before the commit starts.
+    BeforeCommit,
+    /// After a successful commit, as if the response was lost: the error is unclear.
+    AfterCommit,
+}
+
+/// What a [`Failpoint`] does when its step is reached.
+#[derive(Clone, Debug)]
+pub enum Action {
+    /// Return an I/O error.
+    Fail,
+    /// Signal [`Pause::reached`], then wait for [`Pause::resume`].
+    Pause(Arc<Pause>),
+}
+
+/// A rendezvous for a paused writer: the test waits for `reached`, then calls `resume`.
+#[derive(Debug, Default)]
+pub struct Pause {
+    reached: Notify,
+    resume: Notify,
+}
+
+impl Pause {
+    pub fn new() -> Arc<Pause> {
+        Arc::default()
+    }
+
+    /// Waits until the writer is paused.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Lets the paused writer go on.
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
+}
+
+/// A test hook: acts once, the first time its step is reached.
+#[derive(Clone, Debug)]
+pub struct Failpoint {
+    step: Step,
+    action: Action,
+    fired: Arc<AtomicBool>,
+}
+
+impl Failpoint {
+    pub fn fail(step: Step) -> Failpoint {
+        Failpoint::new(step, Action::Fail)
+    }
+
+    pub fn pause(step: Step, pause: Arc<Pause>) -> Failpoint {
+        Failpoint::new(step, Action::Pause(pause))
+    }
+
+    fn new(step: Step, action: Action) -> Failpoint {
+        Failpoint {
+            step,
+            action,
+            fired: Arc::default(),
+        }
+    }
+}
+
+/// Writer settings.
+#[derive(Clone, Debug)]
+pub struct WriterConfig {
+    /// Tantivy indexing heap of the segment build; at least [`MIN_HEAP_MIB`] (46). The build
+    /// keeps 16 MiB for fixed overhead and splits the rest between arena and queue.
+    pub heap_mib: usize,
+    /// Longest batch line in bytes.
+    pub max_line_bytes: usize,
+    /// Accept a batch id that is not greater than the index's last one (FR8).
+    pub force: bool,
+    /// Most commit attempts (the first and the rebases) before giving up with `Conflict`.
+    pub max_attempts: u32,
+    /// Block cache of the view that resolves ids, in MiB.
+    pub resolve_cache_mib: usize,
+    /// Where a stdin batch is copied; the system temp dir if `None`.
+    pub temp_dir: Option<PathBuf>,
+    /// Test hook.
+    pub failpoint: Option<Failpoint>,
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        WriterConfig {
+            heap_mib: 256,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            force: false,
+            max_attempts: 32,
+            resolve_cache_mib: 32,
+            temp_dir: None,
+            failpoint: None,
+        }
+    }
+}
+
+/// What a load did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadReport {
+    pub batch_id: u64,
+    pub snapshot_id: i64,
+    /// Ops in the batch, before last-wins.
+    pub ops: u64,
+    /// Docs in the new segment.
+    pub upserts: u64,
+    /// Distinct ids whose last op deletes them.
+    pub deletes: u64,
+    /// Docs marked deleted in older segments (replaced or deleted).
+    pub replaced: u64,
+    /// URL of the new segment, if the batch upserts anything.
+    pub segment: Option<String>,
+    /// Commit attempts: 1 plus the rebases.
+    pub attempts: u32,
+}
+
+/// A segment built and uploaded once, reused by every commit attempt.
+struct Uploaded {
+    file: iceberg::spec::DataFile,
+    url: String,
+}
+
+/// Loads batches into one index.
+pub struct Writer {
+    index: IndexRef,
+    catalog: SpockCatalog,
+    config: WriterConfig,
+}
+
+impl Writer {
+    pub fn new(index: &IndexRef, config: WriterConfig) -> Writer {
+        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        Writer {
+            index: index.clone(),
+            catalog,
+            config,
+        }
+    }
+
+    /// Creates an empty index with `spock.format=1` and `spock.analyzer=default-v1`.
+    /// `AlreadyExists` if it exists.
+    pub async fn create_index(index: &IndexRef) -> Result<()> {
+        if index.root_file().read().await?.is_some() {
+            return Err(Error::AlreadyExists(index.url()));
+        }
+        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        let field =
+            |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::String));
+        let schema = Schema::builder()
+            .with_fields(vec![
+                field(1, "id").into(),
+                field(2, "title").into(),
+                field(3, "body").into(),
+                field(4, "url").into(),
+            ])
+            .build()?;
+        let creation = TableCreation::builder()
+            .name(index.name().to_string())
+            .schema(schema)
+            .properties(HashMap::from([
+                (FORMAT_PROPERTY.to_string(), FORMAT_VERSION.to_string()),
+                (ANALYZER_PROPERTY.to_string(), ANALYZER_VERSION.to_string()),
+            ]))
+            .build();
+        catalog
+            .create_table(
+                &NamespaceIdent::new(index.namespace().to_string()),
+                creation,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Loads the batch read from `input` (stdin): it is copied to a temp file first, because
+    /// pass 2 reads it again.
+    pub async fn load_reader<R: Read + Send + 'static>(
+        &self,
+        input: R,
+        batch_id: u64,
+    ) -> Result<LoadReport> {
+        let dir = self.config.temp_dir.clone();
+        let tmp = tokio::task::spawn_blocking(move || copy_to_temp(input, dir.as_deref()))
+            .await
+            .map_err(join_error)??;
+        let result = self.load(tmp.path(), batch_id).await;
+        tokio::task::spawn_blocking(move || drop(tmp))
+            .await
+            .map_err(join_error)?;
+        result
+    }
+
+    /// Loads the batch file at `path` (`.jsonl` or `.jsonl.gz`) as batch `batch_id`.
+    pub async fn load(&self, path: &Path, batch_id: u64) -> Result<LoadReport> {
+        if self.config.heap_mib < MIN_HEAP_MIB {
+            return Err(Error::Invalid(format!(
+                "heap_mib must be at least {MIN_HEAP_MIB}"
+            )));
+        }
+        let plan = Arc::new(self.plan(path).await?);
+        self.hit(Step::Plan).await?;
+
+        let mut uploaded: Option<Uploaded> = None;
+        let mut built = false;
+        for attempt in 1..=self.config.max_attempts {
+            let (builder, view) = self.base(batch_id, attempt == 1).await?;
+            if attempt == 1 {
+                self.hit(Step::Head).await?;
+            }
+            let deletes = resolve(&view, &plan).await?;
+            if attempt == 1 {
+                self.hit(Step::Resolve).await?;
+            }
+            if !built {
+                if plan.ids(OpKind::Upsert).next().is_some() {
+                    let seg = self.build(path, &plan).await?;
+                    self.hit(Step::Build).await?;
+                    uploaded = Some(self.upload(seg).await?);
+                    self.hit(Step::Upload).await?;
+                }
+                built = true;
+            }
+
+            let replaced = deletes.values().map(RoaringTreemap::len).sum();
+            let batch = Batch {
+                id: batch_id,
+                upserts: plan.ids(OpKind::Upsert).count() as u64,
+                deletes: plan.ids(OpKind::Delete).count() as u64,
+            };
+            let base_location = builder.table().metadata_location().map(String::from);
+            let snapshot_id = builder.snapshot_id();
+            let files: Vec<_> = uploaded.iter().map(|u| u.file.clone()).collect();
+            self.hit(Step::BeforeCommit).await?;
+            let result = if deletes.is_empty() && !files.is_empty() {
+                builder.append(files, &batch).await
+            } else {
+                builder.overwrite(files, deletes, &batch).await
+            };
+            let result = match result {
+                Ok(_) => self.hit(Step::AfterCommit).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result
+                && self
+                    .settle(e, base_location.as_deref(), snapshot_id)
+                    .await?
+                    .is_none()
+            {
+                continue;
+            }
+            return Ok(LoadReport {
+                batch_id,
+                snapshot_id,
+                ops: plan.ops(),
+                upserts: batch.upserts,
+                deletes: batch.deletes,
+                replaced,
+                segment: uploaded.as_ref().map(|u| u.url.clone()),
+                attempts: attempt,
+            });
+        }
+        Err(Error::Conflict)
+    }
+
+    fn options(&self) -> BatchOptions {
+        BatchOptions {
+            max_line_bytes: self.config.max_line_bytes,
+            index: Some(self.index.name().to_string()),
+        }
+    }
+
+    /// Pass 1: validates the whole batch and keeps each id's last op.
+    async fn plan(&self, path: &Path) -> Result<Plan> {
+        let (path, options) = (path.to_path_buf(), self.options());
+        tokio::task::spawn_blocking(move || Plan::build(BatchReader::open_with(&path, options)?))
+            .await
+            .map_err(join_error)?
+    }
+
+    /// Reads the head, checks the batch id, and opens a view of that same head: the ids are
+    /// resolved against exactly the snapshot the commit is based on.
+    async fn base(&self, batch_id: u64, first: bool) -> Result<(SnapshotBuilder<'_>, Arc<View>)> {
+        let config = ReaderConfig {
+            cache_bytes: self.config.resolve_cache_mib << 20,
+            ..ReaderConfig::default()
+        };
+        for _ in 0..self.config.max_attempts {
+            let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+            self.check_batch_id(builder.table(), batch_id, first)?;
+            let reader = Reader::open(&self.index, config.clone()).await?;
+            let view = reader.view();
+            if Some(view.metadata_location()) == builder.table().metadata_location() {
+                return Ok((builder, view));
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// Refuses a batch id that is not greater than the head's, unless forced: `Invalid` the
+    /// first time, `LostRace` after a conflict.
+    fn check_batch_id(&self, table: &Table, batch_id: u64, first: bool) -> Result<()> {
+        let Some(last) = table.metadata().properties().get(LAST_BATCH_ID) else {
+            return Ok(());
+        };
+        let last: u64 = last
+            .parse()
+            .map_err(|_| Error::Invalid(format!("{LAST_BATCH_ID} is {last:?}")))?;
+        if batch_id > last || self.config.force {
+            Ok(())
+        } else if first {
+            Err(Error::Invalid(format!(
+                "batch id {batch_id} is not greater than the last batch id {last}; \
+                 use force to load it anyway"
+            )))
+        } else {
+            Err(Error::LostRace { batch_id, last })
+        }
+    }
+
+    /// Pass 2: the last upsert of each id, built into one segment on a blocking thread.
+    async fn build(&self, path: &Path, plan: &Arc<Plan>) -> Result<segment::BuiltSegment> {
+        let (path, options, plan) = (path.to_path_buf(), self.options(), plan.clone());
+        let config = BuildConfig {
+            heap_mib: self.config.heap_mib,
+        };
+        tokio::task::spawn_blocking(move || {
+            let docs =
+                BatchReader::open_with(&path, options)?.filter_map(move |entry| match entry {
+                    Ok(Entry {
+                        line,
+                        op: Op::Upsert(doc),
+                    }) => plan.is_last(&doc.id, line).then_some(Ok::<Doc, Error>(doc)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(e)),
+                });
+            segment::build_segment(docs, &config)
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    async fn upload(&self, built: segment::BuiltSegment) -> Result<Uploaded> {
+        let store = self.index.store();
+        let key = format!(
+            "{}data/{}.seg.puffin",
+            self.index.prefix(),
+            uuid::Uuid::new_v4()
+        );
+        let file = segment::write_segment(store, &key, &built).await?;
+        tokio::task::spawn_blocking(move || drop(built))
+            .await
+            .map_err(join_error)?;
+        let url = store.url_of(&key);
+        Ok(Uploaded {
+            file: file.data_file(&url)?,
+            url,
+        })
+    }
+
+    /// After a failed commit: `Conflict` and `Stale` mean redo. Any other error may hide a
+    /// commit that won, so the root is read again: the commit won if this commit's snapshot id is in
+    /// the head's metadata (`Some`), the root did not move (the error stands), or another commit
+    /// won (redo).
+    async fn settle(
+        &self,
+        error: Error,
+        base_location: Option<&str>,
+        snapshot_id: i64,
+    ) -> Result<Option<Table>> {
+        if matches!(error, Error::Conflict | Error::Stale(_)) {
+            return Ok(None);
+        }
+        let Ok(Some(head)) = self.index.root_file().read().await else {
+            return Err(error);
+        };
+        if Some(head.pointer.metadata_location.as_str()) == base_location {
+            return Err(error);
+        }
+        let Ok(table) = self.catalog.table_at(&self.index, &head).await else {
+            return Err(error);
+        };
+        let ours = table.metadata().snapshot_by_id(snapshot_id).is_some();
+        Ok(ours.then_some(table))
+    }
+
+    /// Acts on the failpoint if it is set for `step` and has not fired.
+    async fn hit(&self, step: Step) -> Result<()> {
+        let Some(fp) = &self.config.failpoint else {
+            return Ok(());
+        };
+        if fp.step != step || fp.fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        match &fp.action {
+            Action::Fail => Err(Error::Io(std::io::Error::other(format!(
+                "injected failure at {step:?}"
+            )))),
+            Action::Pause(p) => {
+                p.reached.notify_one();
+                p.resume.notified().await;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The live docs of `view` that the plan replaces or deletes: segment URL → doc ids.
+async fn resolve(view: &View, plan: &Plan) -> Result<BTreeMap<String, RoaringTreemap>> {
+    let mut ids: Vec<&str> = plan
+        .ids(OpKind::Upsert)
+        .chain(plan.ids(OpKind::Delete))
+        .collect();
+    ids.sort_unstable();
+    view.resolve(&ids).await
+}
+
+/// Copies `input` to a temp file named `.jsonl`, or `.jsonl.gz` if it starts with the gzip magic.
+fn copy_to_temp<R: Read>(input: R, dir: Option<&Path>) -> Result<tempfile::NamedTempFile> {
+    let mut input = BufReader::new(input);
+    let gzip = input.fill_buf()?.starts_with(&[0x1f, 0x8b]);
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix("spock-batch-")
+        .suffix(if gzip { ".jsonl.gz" } else { ".jsonl" });
+    let mut file = match dir {
+        Some(dir) => builder.tempfile_in(dir)?,
+        None => builder.tempfile()?,
+    };
+    std::io::copy(&mut input, &mut file)?;
+    Ok(file)
+}
+
+fn join_error(e: tokio::task::JoinError) -> Error {
+    Error::Io(std::io::Error::other(e))
+}

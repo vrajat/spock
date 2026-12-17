@@ -3,7 +3,7 @@
 //! A [`View`] is immutable: opening one takes five rounds, querying reads no metadata. A
 //! [`Reader`] swaps its current view with `ArcSwap`; a request in flight keeps its view.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -109,6 +109,26 @@ impl View {
             Some(s) => s.search(req).await,
             None => Ok(SearchResult::default()),
         }
+    }
+
+    /// The live docs with each of `ids`: segment URL → doc ids. A segment with none is absent.
+    pub async fn resolve(&self, ids: &[&str]) -> Result<BTreeMap<String, RoaringTreemap>> {
+        let Some(searcher) = &self.searcher else {
+            return Ok(BTreeMap::new());
+        };
+        let urls: HashMap<&str, &str> = self
+            .segments
+            .iter()
+            .map(|s| (s.segment.head.meta.segment_id.as_str(), &*s.segment.url))
+            .collect();
+        let mut out = BTreeMap::new();
+        for (id, docs) in searcher.resolve(ids).await? {
+            let url = urls
+                .get(id.as_str())
+                .ok_or_else(|| Error::Invalid(format!("segment {id} is not in the view")))?;
+            out.insert(url.to_string(), docs);
+        }
+        Ok(out)
     }
 
     /// The live doc with `id`.

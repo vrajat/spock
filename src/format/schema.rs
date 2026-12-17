@@ -14,6 +14,10 @@ use tantivy::{Index, TantivyDocument};
 pub const ANALYZER: &str = "spock_default";
 /// Table property that records the analyzer version.
 pub const ANALYZER_PROPERTY: &str = "spock.analyzer";
+/// Table property that records the on-storage format version.
+pub const FORMAT_PROPERTY: &str = "spock.format";
+/// Value of the `spock.format` table property.
+pub const FORMAT_VERSION: &str = "1";
 /// Value of the `spock.analyzer` table property.
 pub const ANALYZER_VERSION: &str = "default-v1";
 /// Longest token kept, in bytes (FR3).

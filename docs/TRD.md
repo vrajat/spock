@@ -197,18 +197,19 @@ docs/
 
 ## Writer (`writer.rs`)
 
-1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → (last line, op kind)`; for `_bulk` the line is the action line. Memory: ids only. A batch from stdin is first copied to a temp file, because pass 2 reads it again.
-2. **Head:** read root and metadata. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8).
+1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → (last line, op kind)`; for `_bulk` the line is the action line. Memory: ids only. A batch from stdin is first copied to a temp file, because pass 2 reads it again. Lines longer than `max_line_bytes` (default 16 MiB) fail the batch without being buffered. A `_bulk` `_index` must be a string equal to the target index.
+2. **Head:** read root and metadata, then open a view and check that it names the same metadata location (re-read if not); resolve and commit both use this base. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8): `Invalid` on the first attempt, `LostRace` (exit 3) after a conflict.
 3. **Resolve:** open the head as a view. For each id in the plan, look up `_id` in every segment (`get_async` rounds, ids sorted) → per segment, the doc ids to delete. Skipped when the index is empty.
 4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, minimum 46, one thread). 16 MiB is reserved for fixed overhead. Half of the rest is Tantivy's indexing arena; the other half caps the estimated bytes of queued docs (2 × text), because Tantivy's queue of up to 10,000 pending docs is outside its own budget, so the build commits when that cap is reached. Indexing uses `NoMergePolicy`; the flushed segments are then merged in rounds of at most 10 until one remains, so merge memory does not grow with the segment count. Finally the build records the hotcache by opening the segment through a recording directory.
 5. **Upload:** `data/<uuid>.seg.puffin` (multipart). Write `data/<uuid>.dv.puffin` with the union DVs.
-6. **Commit** an Append (no deletes) or Overwrite snapshot with `spock.last-batch-id = batch_id`.
-7. **On `Conflict`:** read the root again.
-   - If its last batch id is now ≥ ours, exit with code 3 ("lost race").
+6. **Commit** an Append (segment, no deletes) or an Overwrite (any deletes, or no segment). A delete-only or empty batch commits an empty Overwrite, which advances `spock.last-batch-id`.
+7. **On `Conflict` or `Stale`** (a merge removed a resolved segment): go back to step 2, at most `max_attempts` (32) times, then `Conflict`.
+   - If its last batch id is now ≥ ours unless forced, exit with code 3 ("lost race").
    - Otherwise repeat steps 3, 5 (DVs only) and 6; the new segment is reused.
-8. Files of a failed or lost run are orphans for `gc`.
+8. **On any other commit error:** read the root again. If the head's metadata holds this attempt's snapshot id, the commit won (success). If the root did not move, the error stands. Otherwise go to the conflict step.
+9. Files of a failed or lost run are orphans for `gc`.
 
-Memory (FR10, G12): the id map, the index heap, and merge buffers. It grows with the batch's distinct ids, not with document sizes or the index size.
+Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the resolve view's block cache (`resolve_cache_mib`, default 32) and one line of at most `max_line_bytes`. It grows with the batch's distinct ids, not with document sizes or the index size. Test: a whole load peaks at ≤ `heap_mib` + 25% (G12).
 
 ## Reader (`reader.rs`, `index/`, `query/`)
 

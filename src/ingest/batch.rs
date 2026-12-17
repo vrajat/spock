@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
@@ -40,6 +40,27 @@ pub enum Format {
     Bulk,
 }
 
+/// Default longest line a batch reader accepts (16 MiB).
+pub const DEFAULT_MAX_LINE_BYTES: usize = 16 << 20;
+
+/// Limits and checks of a batch reader.
+#[derive(Clone, Debug)]
+pub struct BatchOptions {
+    /// Longest line in bytes, without its line ending; a longer line is a batch error.
+    pub max_line_bytes: usize,
+    /// The target index: a `_bulk` `_index` that differs from it is an error.
+    pub index: Option<String>,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        BatchOptions {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            index: None,
+        }
+    }
+}
+
 /// An op and the line it starts on (1-based; the action line for `_bulk`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -54,25 +75,36 @@ pub struct BatchReader<R> {
     line: u64,
     first: Option<String>,
     done: bool,
+    options: BatchOptions,
 }
 
 impl BatchReader<Box<dyn BufRead + Send>> {
     /// Opens a batch file; a `.gz` name is read through gzip.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, BatchOptions::default())
+    }
+
+    /// Like [`BatchReader::open`], with limits and the target index.
+    pub fn open_with(path: &Path, options: BatchOptions) -> Result<Self> {
         let file = File::open(path)?;
         let input: Box<dyn BufRead + Send> = if path.extension().is_some_and(|e| e == "gz") {
             Box::new(BufReader::new(MultiGzDecoder::new(file)))
         } else {
             Box::new(BufReader::new(file))
         };
-        BatchReader::new(input)
+        BatchReader::new_with(input, options)
     }
 }
 
 impl<R: BufRead> BatchReader<R> {
     /// Reads the first line to choose the format (stdin works too).
-    pub fn new(mut input: R) -> Result<Self> {
-        let first = read_line(&mut input)?;
+    pub fn new(input: R) -> Result<Self> {
+        Self::new_with(input, BatchOptions::default())
+    }
+
+    /// Like [`BatchReader::new`], with limits and the target index.
+    pub fn new_with(mut input: R, options: BatchOptions) -> Result<Self> {
+        let first = read_line(&mut input, 1, options.max_line_bytes)?;
         let format = match &first {
             Some(line) if is_bulk_action(line) => Format::Bulk,
             _ => Format::Jsonl,
@@ -83,6 +115,7 @@ impl<R: BufRead> BatchReader<R> {
             line: 0,
             first,
             done: false,
+            options,
         })
     }
 
@@ -93,7 +126,7 @@ impl<R: BufRead> BatchReader<R> {
     fn next_line(&mut self) -> Result<Option<String>> {
         let line = match self.first.take() {
             Some(l) => Some(l),
-            None => read_line(&mut self.input)?,
+            None => read_line(&mut self.input, self.line + 1, self.options.max_line_bytes)?,
         };
         if line.is_some() {
             self.line += 1;
@@ -110,24 +143,26 @@ impl<R: BufRead> BatchReader<R> {
         let value = parse_object(&text).map_err(fail)?;
         let op = match self.format {
             Format::Jsonl => jsonl_op(value).map_err(fail)?,
-            Format::Bulk => match bulk_action(value).map_err(fail)? {
-                BulkAction::Delete(id) => Op::Delete { id },
-                BulkAction::Index(id) => {
-                    let Some(source) = self.next_line()? else {
-                        return Err(Error::Batch {
-                            line: line + 1,
-                            reason: "missing the source line of the action".into(),
-                        });
-                    };
-                    let source_line = self.line;
-                    let fail = |reason: String| Error::Batch {
-                        line: source_line,
-                        reason,
-                    };
-                    let source = parse_object(&source).map_err(fail)?;
-                    Op::Upsert(bulk_doc(id, source).map_err(fail)?)
+            Format::Bulk => {
+                match bulk_action(value, self.options.index.as_deref()).map_err(fail)? {
+                    BulkAction::Delete(id) => Op::Delete { id },
+                    BulkAction::Index(id) => {
+                        let Some(source) = self.next_line()? else {
+                            return Err(Error::Batch {
+                                line: line + 1,
+                                reason: "missing the source line of the action".into(),
+                            });
+                        };
+                        let source_line = self.line;
+                        let fail = |reason: String| Error::Batch {
+                            line: source_line,
+                            reason,
+                        };
+                        let source = parse_object(&source).map_err(fail)?;
+                        Op::Upsert(bulk_doc(id, source).map_err(fail)?)
+                    }
                 }
-            },
+            }
         };
         Ok(Some(Entry { line, op }))
     }
@@ -148,15 +183,32 @@ impl<R: BufRead> Iterator for BatchReader<R> {
     }
 }
 
-/// One line without its line ending, or `None` at the end of the input.
-fn read_line<R: BufRead>(input: &mut R) -> Result<Option<String>> {
-    let mut buf = String::new();
-    if input.read_line(&mut buf)? == 0 {
+/// One line without its line ending, or `None` at the end of the input. Reads at most
+/// `max + 1` bytes of a line, so a longer line fails without being buffered.
+fn read_line<R: BufRead>(input: &mut R, line: u64, max: usize) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let read = input
+        .by_ref()
+        .take(max as u64 + 1 + 2)
+        .read_until(b'\n', &mut buf)?;
+    if read == 0 {
         return Ok(None);
     }
-    let end = buf.trim_end_matches(['\n', '\r']).len();
+    let mut end = buf.len();
+    while end > 0 && matches!(buf[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end > max {
+        return Err(Error::Batch {
+            line,
+            reason: format!("line is longer than {max} bytes"),
+        });
+    }
     buf.truncate(end);
-    Ok(Some(buf))
+    String::from_utf8(buf).map(Some).map_err(|_| Error::Batch {
+        line,
+        reason: "line is not valid UTF-8".into(),
+    })
 }
 
 fn is_bulk_action(line: &str) -> bool {
@@ -224,13 +276,19 @@ enum BulkAction {
     Delete(String),
 }
 
-fn bulk_action(m: Map<String, Value>) -> Reason<BulkAction> {
+fn bulk_action(m: Map<String, Value>, target: Option<&str>) -> Reason<BulkAction> {
     let mut it = m.into_iter();
     let (Some((action, Value::Object(mut meta))), None) = (it.next(), it.next()) else {
         return Err("a _bulk action line must be one action with an object".into());
     };
     let id = take_id(&mut meta, "_id")?;
-    meta.remove("_index");
+    match (meta.remove("_index"), target) {
+        (Some(Value::String(i)), Some(t)) if i != t => {
+            return Err(format!("\"_index\" is {i:?}, the target index is {t:?}"));
+        }
+        (Some(Value::String(_)) | None, _) => {}
+        (Some(_), _) => return Err("\"_index\" must be a string".into()),
+    }
     no_other_keys(&meta)?;
     match action.as_str() {
         "index" | "create" => Ok(BulkAction::Index(id)),
