@@ -41,7 +41,7 @@ Every task is done when, besides its own checks:
 - **Done when** tests show that:
   - the Puffin footer lists every segment file;
   - the hotcache covers every range read by open + searcher + probe term lookups (a reopen from it makes no other reads);
-  - peak heap stays near `heap_mib` for a 50k-doc build.
+  - peak heap stays at or below 1.1 × `heap_mib` for a 50k-doc build, and for 1,500 docs of about 40 KB at `heap_mib` 48 whose build merges more than 10 flushed segments in rounds.
 
 ### P1.4 Snapshots and deletion vectors
 - **Does:** DV framing and `*.dv.puffin` files; Append, Overwrite and Replace v3 snapshots with row lineage; the one-DV-per-segment union rule.
@@ -50,6 +50,7 @@ Every task is done when, besides its own checks:
   - `plan_files` returns the expected segments, each with exactly its current DV;
   - DVs round-trip;
   - `next_row_id` advances by the added docs.
+- **Deferred from P1.3:** put the suffix start (offset of the meta blob) in the data file's `split_offsets`, so a reader asks for exactly the suffix.
 
 ### P1.5 Reader: snapshot directory, query, get
 - **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json` and `.del`), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
@@ -60,6 +61,7 @@ Every task is done when, besides its own checks:
   - a view pinned to an old snapshot is unchanged by later commits.
 - **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
 - **Deferred from P1.2:** register `spock_default` on every index open and check `spock.analyzer`; attribute filter terms use the stored value's type (string, i64, u64, f64, bool).
+- **Deferred from P1.3:** `SegmentHead::read` checks the footer magic and that every blob range lies inside the file size.
 
 ### P1.6 Writer
 - **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, DVs, commit, conflict rebase, exit code 3), and the library `Writer`.
@@ -71,6 +73,7 @@ Every task is done when, besides its own checks:
   - re-running a failed batch gives the same docs.
 - **Deferred note:** on a commit error other than `Conflict`, re-read the root to learn whether this commit's metadata location won before reporting failure or retrying.
 - **Deferred from P1.2:** a stdin batch is copied to a temp file (pass 2 rereads it); a `_bulk` `_index` that differs from the target index is an error; a configurable max line length and a memory-bound test; set `spock.analyzer=default-v1` and `spock.format=1` at create.
+- **Deferred from P1.3:** `WriterConfig` documents the minimum `heap_mib` (46) and passes it to `BuildConfig`; run `build_segment` in `spawn_blocking`.
 
 ### P1.7 Cold-read path
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
@@ -79,6 +82,7 @@ Every task is done when, besides its own checks:
   - a fresh view's open plus first query take ≤ 5 + 3 rounds, and the sync search step makes no reads;
   - a repeated query makes no reads;
   - a following reader switches to a new snapshot within `reload_secs` while a request in flight finishes on the old one.
+- **Deferred from P1.3:** turn fieldnorms off for `_id` and `attrs` (only `title`/`body` need them); about 3.5 B/doc today makes the suffix exceed 1 MiB above about 300k docs.
 
 ### P1.8 Maintainer: merge
 - **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict.

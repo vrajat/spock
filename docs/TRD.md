@@ -139,11 +139,13 @@ docs/
 | Order | Blob type | Content |
 |---|---|---|
 | 1..n | `spock-tantivy-file-v1`, property `file` | One Tantivy segment file each (`<seg>.term`, `.idx`, `.pos`, `.store`, `.fast`, `.fieldnorm`), Tantivy footer included |
-| n+1 | `spock-segment-meta-v1` | Segment id, `max_doc`, Tantivy schema and index settings (JSON) |
-| n+2 | `spock-hotcache-v1` | Sorted `(file, offset, length)` entries plus bytes |
+| n+1 | `spock-segment-meta-v1` | JSON `{segment_id, max_doc, schema, index_settings}`; enough to write `meta.json` |
+| n+2 | `spock-hotcache-v1` | u32 LE header length, JSON header `[{file, offset, length}]` sorted by file and offset, then the bytes in that order |
 | — | Puffin footer | Uncompressed |
 
-- **Hotcache:** every range that `Index::open`, `reader()` and `searcher()` read, plus `get_async` of one probe term per indexed field, plus all `.fieldnorm` bytes. Fieldnorms are 1 byte per doc per text field.
+- Every blob has `fields: []` and `snapshot-id` / `sequence-number` -1. Footer property `created-by: spock`. spock writes the file itself, as one streaming PUT with segment files copied in 1 MiB chunks; iceberg's `PuffinWriter` needs whole blobs in memory. Iceberg's `PuffinReader` reads the result.
+
+- **Hotcache:** every range that `Index::open`, `reader()` and `searcher()` read, plus `get_async(b"a")` per indexed field, plus all `.fieldnorm` bytes. Opening a field's inverted index reads its whole term-dictionary index; the probe forces that open. Fieldnorms are 1 byte per doc per text field.
 - **Data file entry:** `content = Data`, `file_format = Puffin`, `record_count = max_doc`.
 - **First read:** one suffix GET of `first_read` bytes (default 1 MiB) gets the footer, meta and hotcache. If they are larger, a second GET reads the rest.
 
@@ -193,7 +195,7 @@ docs/
 1. **Plan (pass 1):** stream the batch, validate every line (FR5), keep `id → (last line, op kind)`; for `_bulk` the line is the action line. Memory: ids only. A batch from stdin is first copied to a temp file, because pass 2 reads it again.
 2. **Head:** read root and metadata. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8).
 3. **Resolve:** open the head as a view. For each id in the plan, look up `_id` in every segment (`get_async` rounds, ids sorted) → per segment, the doc ids to delete. Skipped when the index is empty.
-4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, one thread). Commit, merge the flushed segments into one, and record the hotcache by opening the segment through a recording directory.
+4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, minimum 46, one thread). 16 MiB is reserved for fixed overhead. Half of the rest is Tantivy's indexing arena; the other half caps the estimated bytes of queued docs (2 × text), because Tantivy's queue of up to 10,000 pending docs is outside its own budget, so the build commits when that cap is reached. Indexing uses `NoMergePolicy`; the flushed segments are then merged in rounds of at most 10 until one remains, so merge memory does not grow with the segment count. Finally the build records the hotcache by opening the segment through a recording directory.
 5. **Upload:** `data/<uuid>.seg.puffin` (multipart). Write `data/<uuid>.dv.puffin` with the union DVs.
 6. **Commit** an Append (no deletes) or Overwrite snapshot with `spock.last-batch-id = batch_id`.
 7. **On `Conflict`:** read the root again.
