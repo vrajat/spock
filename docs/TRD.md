@@ -80,7 +80,8 @@ src/
   format/
     schema.rs         Tantivy schema, analyzer, document type
     segment.rs        build a segment; Puffin file with segment meta and hotcache
-    dv.rs             DV framing, Puffin DV files, DV → .del bytes
+    puffin.rs         Puffin writer (streaming) and footer reader, shared by segment and DV files
+    dv.rs             DV framing, *.dv.puffin files and their delete-file entries
   table/
     snapshot.rs       append / overwrite / replace snapshot builders
   index/
@@ -146,7 +147,7 @@ docs/
 - Every blob has `fields: []` and `snapshot-id` / `sequence-number` -1. Footer property `created-by: spock`. spock writes the file itself, as one streaming PUT with segment files copied in 1 MiB chunks; iceberg's `PuffinWriter` needs whole blobs in memory. Iceberg's `PuffinReader` reads the result.
 
 - **Hotcache:** every range that `Index::open`, `reader()` and `searcher()` read, plus `get_async(b"a")` per indexed field, plus all `.fieldnorm` bytes. Opening a field's inverted index reads its whole term-dictionary index; the probe forces that open. Fieldnorms are 1 byte per doc per text field.
-- **Data file entry:** `content = Data`, `file_format = Puffin`, `record_count = max_doc`.
+- **Data file entry:** `content = Data`, `file_format = Puffin`, `record_count = max_doc`; `split_offsets = [offset of the spock-segment-meta-v1 blob]`, so the first read is exactly the suffix.
 - **First read:** one suffix GET of `first_read` bytes (default 1 MiB) gets the footer, meta and hotcache. If they are larger, a second GET reads the rest.
 
 ### Deletion vectors (`*.dv.puffin`)
@@ -155,6 +156,8 @@ docs/
 - Framing per the Iceberg spec: big-endian length, magic `D1 D3 39 64`, portable 64-bit roaring bitmap, big-endian CRC-32.
 - **Entry:** `content = PositionDeletes`, `file_format = Puffin`, `referenced_data_file`, `content_offset`, `content_size_in_bytes`, `record_count` = cardinality.
 - **One DV per segment per snapshot:** a new DV is the union with the old one, and the old entry is removed in the same snapshot.
+- Blob `fields = [2147483645]` (`_pos`), `snapshot-id` / `sequence-number` -1. One `*.dv.puffin` per Overwrite holds the DVs of every segment that Overwrite touches; untouched segments keep their entries, which point into older DV files.
+- Byte layout identical to iceberg-rust's `frame_dv_blob` and Iceberg Java; keys are written in sorted order.
 
 ## Commit protocol (`catalog/`)
 
@@ -185,10 +188,11 @@ docs/
 - So the crate's `Transaction` actions (expire snapshots, set properties) commit through the same CAS, and their built-in retry handles `Conflict` (returned as a retryable `CatalogCommitConflicts`).
 
 **spock snapshots (`table/snapshot.rs`)** are built by hand (spike #2) and committed with Commit:
-- Append: keep the base's manifests; add one data manifest for the new segment.
-- Overwrite: also rewrite the delete manifest, replacing the touched segments' DVs.
-- Replace: rewrite the data manifests without the merged segments; drop their DVs.
-- Each sets `first_row_id = next_row_id` and `added_rows` = new segment docs.
+- Append: keep the base's manifests; add one data manifest (`metadata/<uuid>-m<n>.avro`) with the new segments as `Added`.
+- Overwrite(segments, new deletes per segment): for each touched segment, the new DV is the union with its current one. Write one `*.dv.puffin` and one rewritten delete manifest: untouched DVs `Existing`, replaced DVs `Deleted`, union DVs `Added`. Data manifests are reused. A P1.6 rebase calls it again on a new head.
+- Replace(merged → the DV each was merged with, segment): refuse with `Stale` if a merged segment is gone or its current DV differs from the one given. Otherwise rewrite each touched data manifest (kept segments `Existing` with their original sequence numbers and first row ids; merged segments `Deleted`), drop the merged segments' DVs the same way, and add the merged segment as `Added`.
+- Each sets `first_row_id = next_row_id` and `added_rows` = new segment docs. A Replace gives the merged segment's docs fresh row ids: a Tantivy segment cannot hold a `_row_id` column, so lineage is not kept across merges. Nothing in spock reads `_row_id` (identity is `_id`); `next_row_id` grows by the merged doc count per merge.
+- `spock.segments` = live data files after the snapshot.
 
 ## Writer (`writer.rs`)
 
@@ -246,7 +250,7 @@ A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rou
 2. Download them into a temp dir, then write their `.del` files and a `meta.json`.
 3. `IndexWriter::merge(ids)` gives one segment without deleted docs. Write it as a Puffin file and upload it.
 4. Commit a Replace snapshot.
-5. On `Conflict`, re-read the root. If any merged segment got a new DV or is gone, discard and start over (bounded retries). Otherwise rebase the Replace on the new head.
+5. On `Conflict`, re-read the root. Rebuild the Replace on the new head with the same `merged → DV` map. `Stale` (a merged segment got a new DV or is gone) means: discard and start over (bounded retries).
 
 **Expire (`expire.rs`):** `expire_snapshots().expire_older_than_ms(now − older_than).retain_last(n)` through `SpockCatalog` (default 1 h, keep 3). Then delete `reach(before) − reach(after)`.
 - `reach` = metadata files in the log, manifest lists, manifests, segment files and DV files referenced by the snapshots.

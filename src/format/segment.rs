@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -21,6 +22,7 @@ use tantivy::directory::{
 use tantivy::indexer::NoMergePolicy;
 use tantivy::{HasLen, Index, ReloadPolicy, Searcher};
 
+use crate::format::puffin::{BlobMeta, PuffinWriter, Tail};
 use crate::format::schema::{self, Doc, SpockSchema};
 use crate::storage::Store;
 use crate::{Error, Result};
@@ -36,10 +38,6 @@ pub const DEFAULT_FIRST_READ: u64 = 1 << 20;
 /// Key looked up in every indexed field so the hotcache holds the term dictionary index.
 pub const PROBE_TERM: &[u8] = b"a";
 
-const MAGIC: &[u8; 4] = b"PFA1";
-/// Footer struct after the payload: payload size (u32 LE), flags (4 bytes), magic.
-const FOOTER_STRUCT: usize = 12;
-const COPY_CHUNK: usize = 1 << 20;
 /// Tantivy's smallest indexing budget per thread (15,000,000 B), rounded up to 15 MiB.
 const MIN_ARENA: usize = 15 << 20;
 /// Heap reserved for fixed build overhead outside the arena and the queue cap.
@@ -434,28 +432,6 @@ impl Directory for RecordingDirectory {
     }
 }
 
-/// One blob entry of a Puffin footer (Iceberg Puffin spec, uncompressed).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub struct BlobMeta {
-    #[serde(rename = "type")]
-    pub blob_type: String,
-    pub fields: Vec<i32>,
-    pub snapshot_id: i64,
-    pub sequence_number: i64,
-    pub offset: u64,
-    pub length: u64,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub properties: BTreeMap<String, String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Footer {
-    blobs: Vec<BlobMeta>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    properties: BTreeMap<String, String>,
-}
-
 /// A written segment file: its size and footer blobs.
 #[derive(Clone, Debug)]
 pub struct SegmentFile {
@@ -467,69 +443,44 @@ pub struct SegmentFile {
 /// Writes `seg` to `key` as a Puffin file in one streaming PUT. Segment files are copied in
 /// 1 MiB chunks, so memory does not grow with the segment size.
 pub async fn write_segment(store: &Store, key: &str, seg: &BuiltSegment) -> Result<SegmentFile> {
-    let mut w = store.writer(key).await?;
-    let mut at = MAGIC.len() as u64;
-    w.write(Bytes::from_static(MAGIC)).await?;
-    let mut blobs = vec![];
-    let mut blob = |blob_type: &str, offset: u64, length: u64, file: Option<&str>| {
-        blobs.push(BlobMeta {
-            blob_type: blob_type.into(),
-            fields: vec![],
-            snapshot_id: -1,
-            sequence_number: -1,
-            offset,
-            length,
-            properties: file
-                .map(|f| [("file".to_string(), f.to_string())].into())
-                .unwrap_or_default(),
-        });
-    };
+    let mut w = PuffinWriter::new(store, key).await?;
     for (name, len) in &seg.files {
-        let mut f = File::open(seg.path().join(name))?;
-        let mut copied = 0;
-        loop {
-            let mut buf = vec![0; COPY_CHUNK];
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            buf.truncate(n);
-            copied += n as u64;
-            w.write(Bytes::from(buf)).await?;
-        }
-        if copied != *len {
-            return Err(Error::Invalid(format!(
-                "{name} changed while it was copied"
-            )));
-        }
-        blob(FILE_BLOB, at, copied, Some(name));
-        at += copied;
+        let props = [("file".to_string(), name.clone())].into();
+        w.add_file(FILE_BLOB, props, &seg.path().join(name), *len)
+            .await?;
     }
-    let meta = serde_json::to_vec(&seg.meta)?;
-    blob(META_BLOB, at, meta.len() as u64, None);
-    at += meta.len() as u64;
-    w.write(Bytes::from(meta)).await?;
-    let hot = seg.hotcache.encode()?;
-    blob(HOTCACHE_BLOB, at, hot.len() as u64, None);
-    w.write(Bytes::from(hot)).await?;
-
-    let payload = serde_json::to_vec(&Footer {
-        blobs: blobs.clone(),
-        properties: [("created-by".to_string(), "spock".to_string())].into(),
-    })?;
-    let mut footer = Vec::with_capacity(payload.len() + 16);
-    footer.extend_from_slice(MAGIC);
-    footer.extend_from_slice(&payload);
-    footer.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    footer.extend_from_slice(&[0; 4]);
-    footer.extend_from_slice(MAGIC);
-    w.write(Bytes::from(footer)).await?;
-    let size = w.close().await?;
+    let meta = Bytes::from(serde_json::to_vec(&seg.meta)?);
+    w.add(META_BLOB, vec![], BTreeMap::new(), meta).await?;
+    let hot = Bytes::from(seg.hotcache.encode()?);
+    w.add(HOTCACHE_BLOB, vec![], BTreeMap::new(), hot).await?;
+    let (size, blobs) = w.finish().await?;
     Ok(SegmentFile {
         size,
         max_doc: seg.meta.max_doc,
         blobs,
     })
+}
+
+impl SegmentFile {
+    /// The iceberg data file entry for this segment at `url`. `split_offsets` holds the
+    /// suffix start (the meta blob offset), so a reader can ask for exactly the suffix.
+    pub fn data_file(&self, url: &str) -> Result<DataFile> {
+        let meta = self
+            .blobs
+            .iter()
+            .find(|b| b.blob_type == META_BLOB)
+            .ok_or_else(|| Error::Invalid(format!("{url}: no {META_BLOB} blob")))?;
+        DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(url.to_string())
+            .file_format(DataFileFormat::Puffin)
+            .record_count(self.max_doc as u64)
+            .file_size_in_bytes(self.size)
+            .partition_spec_id(0)
+            .split_offsets(Some(vec![meta.offset as i64]))
+            .build()
+            .map_err(|e| Error::Invalid(format!("segment entry: {e}")))
+    }
 }
 
 /// What a reader learns from a segment file's suffix: file ranges, meta and hotcache.
@@ -546,40 +497,17 @@ impl SegmentHead {
     /// range GETs only if they do not fit. `size` comes from the manifest.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<SegmentHead> {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
-        let mut tail_start = size.saturating_sub(first_read);
-        let mut tail = store.read_suffix(key, size, first_read).await?;
-        let n = tail.len();
-        if n < FOOTER_STRUCT || &tail[n - 4..] != MAGIC {
-            return Err(bad("not a Puffin file"));
-        }
-        if tail[n - 8..n - 4] != [0; 4] {
-            return Err(bad("compressed Puffin footers are not supported"));
-        }
-        let payload_len = u32::from_le_bytes(tail[n - 12..n - 8].try_into().unwrap()) as u64;
-        let footer_start = size
-            .checked_sub(payload_len + FOOTER_STRUCT as u64 + 4)
-            .ok_or_else(|| bad("footer is longer than the file"))?;
-        let footer = read_from(store, key, &mut tail, &mut tail_start, footer_start).await?;
-        let footer_bytes = footer.slice(4..4 + payload_len as usize);
-        let footer: Footer = serde_json::from_slice(&footer_bytes)?;
-
-        let find = |t: &str| {
-            footer
-                .blobs
-                .iter()
-                .find(|b| b.blob_type == t)
-                .ok_or_else(|| bad(t))
-        };
-        let (meta, hot) = (find(META_BLOB)?, find(HOTCACHE_BLOB)?);
-        let need = meta.offset.min(hot.offset);
-        read_from(store, key, &mut tail, &mut tail_start, need).await?;
-        let blob = |b: &BlobMeta| {
-            let from = (b.offset - tail_start) as usize;
-            tail.slice(from..from + b.length as usize)
-        };
-        let meta: SegmentMeta = serde_json::from_slice(&blob(meta))?;
-        let hotcache = Hotcache::decode(blob(hot))?;
-        let files = footer
+        let mut tail = Tail::read(store, key, size, first_read).await?;
+        let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?.clone();
+        let hot = tail
+            .find(HOTCACHE_BLOB)
+            .ok_or_else(|| bad(HOTCACHE_BLOB))?
+            .clone();
+        tail.extend_to(store, key, meta.offset.min(hot.offset))
+            .await?;
+        let meta: SegmentMeta = serde_json::from_slice(&tail.blob(&meta)?)?;
+        let hotcache = Hotcache::decode(tail.blob(&hot)?)?;
+        let files = tail
             .blobs
             .iter()
             .filter(|b| b.blob_type == FILE_BLOB)
@@ -597,23 +525,4 @@ impl SegmentHead {
             hotcache,
         })
     }
-}
-
-/// Makes `tail` start at or before `from` (one more range GET if needed); returns `tail[from..]`.
-async fn read_from(
-    store: &Store,
-    key: &str,
-    tail: &mut Bytes,
-    tail_start: &mut u64,
-    from: u64,
-) -> Result<Bytes> {
-    if from < *tail_start {
-        let head = store.read_range(key, from..*tail_start).await?;
-        let mut joined = Vec::with_capacity(head.len() + tail.len());
-        joined.extend_from_slice(&head);
-        joined.extend_from_slice(tail);
-        *tail = Bytes::from(joined);
-        *tail_start = from;
-    }
-    Ok(tail.slice((from - *tail_start) as usize..))
 }

@@ -1,0 +1,422 @@
+//! Append, Overwrite and Replace snapshots, built by hand and committed through the root CAS.
+//!
+//! Each snapshot sets `first_row_id = next_row_id` and adds the new segments' docs as rows.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use iceberg::spec::{
+    DataContentType, DataFile, MAIN_BRANCH, ManifestContentType, ManifestEntryRef, ManifestFile,
+    ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, Snapshot,
+    SnapshotReference, SnapshotRetention, Summary,
+};
+use iceberg::table::Table;
+use roaring::RoaringTreemap;
+
+use crate::catalog::{Head, IndexRef, SpockCatalog};
+use crate::format::dv;
+use crate::{Error, Result};
+
+/// Table property: the id of the last committed batch.
+pub const LAST_BATCH_ID: &str = "spock.last-batch-id";
+
+/// The batch an Append or Overwrite commits; it fills the snapshot summary.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub id: u64,
+    pub upserts: u64,
+    pub deletes: u64,
+}
+
+/// Where a segment's DV lives: its `*.dv.puffin` and the blob range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvRef {
+    pub path: String,
+    pub offset: i64,
+    pub len: i64,
+}
+
+/// One base manifest and its live entries.
+struct BaseManifest {
+    file: ManifestFile,
+    entries: Vec<ManifestEntryRef>,
+}
+
+/// Builds one snapshot on the head it read. A lost CAS is `Conflict`; the caller reads a
+/// new head and builds again.
+pub struct SnapshotBuilder<'a> {
+    catalog: &'a SpockCatalog,
+    index: &'a IndexRef,
+    head: Head,
+    table: Table,
+    id: i64,
+    uuid: uuid::Uuid,
+    manifests: usize,
+}
+
+impl<'a> SnapshotBuilder<'a> {
+    /// Reads the head of `index` as the base.
+    pub async fn new(
+        catalog: &'a SpockCatalog,
+        index: &'a IndexRef,
+    ) -> Result<SnapshotBuilder<'a>> {
+        let (head, table) = catalog.head(index).await?;
+        let uuid = uuid::Uuid::new_v4();
+        Ok(SnapshotBuilder {
+            catalog,
+            index,
+            head,
+            table,
+            id: (uuid.as_u64_pair().0 & i64::MAX as u64) as i64,
+            uuid,
+            manifests: 0,
+        })
+    }
+
+    /// The base table.
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    /// Live segments of the base and their current DV.
+    pub async fn live(&self) -> Result<BTreeMap<String, Option<DvRef>>> {
+        Ok(live_map(&self.base().await?))
+    }
+
+    /// Adds `segments` (data file entries from `SegmentFile::data_file`) in a new manifest.
+    pub async fn append(self, segments: Vec<DataFile>, batch: &Batch) -> Result<Table> {
+        if segments.is_empty() {
+            return Err(Error::Invalid("an append needs a segment".into()));
+        }
+        let base = self.base().await?;
+        let (data, deletes) = split(base);
+        let data = data.into_iter().map(|m| m.file).collect();
+        let deletes = deletes.into_iter().map(|m| m.file).collect();
+        self.finish(Operation::Append, data, segments, deletes, Some(batch))
+            .await
+    }
+
+    /// Adds `segments` and deletes the doc ids in `deletes` (segment path → doc ids). A
+    /// touched segment's new DV is the union with its old one, which this snapshot removes.
+    pub async fn overwrite(
+        self,
+        segments: Vec<DataFile>,
+        deletes: BTreeMap<String, RoaringTreemap>,
+        batch: &Batch,
+    ) -> Result<Table> {
+        let base = self.base().await?;
+        let live = live_segments(&base);
+        let (data, old_deletes) = split(base);
+        let old = dvs_by_segment(&old_deletes);
+        let store = self.index.store();
+        let mut unions = vec![];
+        for (segment, mut ids) in deletes {
+            if !live.contains(&segment) {
+                return Err(Error::Invalid(format!("{segment} is not a live segment")));
+            }
+            if let Some(entry) = old.get(&segment) {
+                ids |= dv::read_entry(store, entry.data_file()).await?;
+            }
+            unions.push((segment, ids));
+        }
+        let new_dvs = if unions.is_empty() {
+            vec![]
+        } else {
+            let key = format!(
+                "{}data/{}.dv.puffin",
+                self.index.prefix(),
+                uuid::Uuid::new_v4()
+            );
+            dv::write_dv_file(store, &key, &unions).await?
+        };
+        let touched = unions.into_iter().map(|(s, _)| s).collect();
+        let data = data.into_iter().map(|m| m.file).collect();
+        let mut this = self;
+        let deletes = this.rewrite_deletes(old_deletes, &touched, new_dvs).await?;
+        this.finish(Operation::Overwrite, data, segments, deletes, Some(batch))
+            .await
+    }
+
+    /// Replaces the `merged` segments with `segment` and drops their DVs. `merged` maps each
+    /// segment to the DV it was merged with; `Stale` if one is gone or its DV changed.
+    pub async fn replace(
+        mut self,
+        merged: &BTreeMap<String, Option<DvRef>>,
+        segment: DataFile,
+    ) -> Result<Table> {
+        let base = self.base().await?;
+        let live = live_map(&base);
+        for (path, dv) in merged {
+            match live.get(path) {
+                Some(current) if current == dv => {}
+                Some(_) => return Err(Error::Stale(format!("{path} has a new DV"))),
+                None => return Err(Error::Stale(format!("{path} is not a live segment"))),
+            }
+        }
+        let merged: BTreeSet<String> = merged.keys().cloned().collect();
+        let (data, old_deletes) = split(base);
+        let mut kept = vec![];
+        for m in data {
+            let touches = m
+                .entries
+                .iter()
+                .any(|e| merged.contains(e.data_file().file_path()));
+            if !touches {
+                kept.push(m.file);
+                continue;
+            }
+            let mut w = self.writer(true)?;
+            for e in &m.entries {
+                if merged.contains(e.data_file().file_path()) {
+                    remove(&mut w, e)?;
+                } else {
+                    keep(&mut w, e)?;
+                }
+            }
+            // Live entries carry their first row ids, so the rewrite takes no new ones.
+            let mut file = w.write_manifest_file().await?;
+            file.first_row_id = m.file.first_row_id;
+            kept.push(file);
+        }
+        let deletes = self.rewrite_deletes(old_deletes, &merged, vec![]).await?;
+        self.finish(Operation::Replace, kept, vec![segment], deletes, None)
+            .await
+    }
+
+    /// The current snapshot's manifests with their live entries; empty for a new index.
+    async fn base(&self) -> Result<Vec<BaseManifest>> {
+        let Some(snapshot) = self.table.metadata().current_snapshot() else {
+            return Ok(vec![]);
+        };
+        let list = self.table.manifest_list_reader(snapshot).load().await?;
+        let mut out = vec![];
+        for file in list.entries() {
+            let manifest = self.table.manifest_reader().read(file).await?;
+            let entries = manifest
+                .entries()
+                .iter()
+                .filter(|e| e.is_alive())
+                .cloned()
+                .collect();
+            out.push(BaseManifest {
+                file: file.clone(),
+                entries,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Keeps the delete manifests as they are when nothing changes; otherwise writes one
+    /// delete manifest without the DVs of `drop` and with `add`.
+    async fn rewrite_deletes(
+        &mut self,
+        base: Vec<BaseManifest>,
+        drop: &BTreeSet<String>,
+        add: Vec<DataFile>,
+    ) -> Result<Vec<ManifestFile>> {
+        let dropped = |e: &ManifestEntryRef| {
+            e.data_file()
+                .referenced_data_file()
+                .is_some_and(|s| drop.contains(&s))
+        };
+        if add.is_empty() && !base.iter().flat_map(|m| &m.entries).any(dropped) {
+            return Ok(base.into_iter().map(|m| m.file).collect());
+        }
+        let mut w = self.writer(false)?;
+        for e in base.iter().flat_map(|m| &m.entries) {
+            if dropped(e) {
+                remove(&mut w, e)?;
+            } else {
+                keep(&mut w, e)?;
+            }
+        }
+        let seq = self.sequence_number();
+        for d in add {
+            w.add_file(d, seq)?;
+        }
+        Ok(vec![w.write_manifest_file().await?])
+    }
+
+    fn sequence_number(&self) -> i64 {
+        self.table.metadata().last_sequence_number() + 1
+    }
+
+    /// A data or delete manifest writer at `metadata/<uuid>-m<n>.avro`.
+    fn writer(&mut self, data: bool) -> Result<ManifestWriter> {
+        let md = self.table.metadata();
+        let location = format!(
+            "{}/metadata/{}-m{}.avro",
+            md.location(),
+            self.uuid,
+            self.manifests
+        );
+        self.manifests += 1;
+        let builder = ManifestWriterBuilder::new(
+            self.catalog.file_io().new_output(location)?,
+            Some(self.id),
+            md.current_schema().clone(),
+            md.default_partition_spec().as_ref().clone(),
+        );
+        Ok(if data {
+            builder.build_v3_data()
+        } else {
+            builder.build_v3_deletes()
+        })
+    }
+
+    /// Writes the new data manifest and the manifest list, then commits the snapshot.
+    async fn finish(
+        mut self,
+        operation: Operation,
+        mut data: Vec<ManifestFile>,
+        segments: Vec<DataFile>,
+        deletes: Vec<ManifestFile>,
+        batch: Option<&Batch>,
+    ) -> Result<Table> {
+        let seq = self.sequence_number();
+        let md = self.table.metadata().clone();
+        let first_row_id = md.next_row_id();
+        let added_rows: u64 = segments.iter().map(|s| s.record_count()).sum();
+        if !segments.is_empty() {
+            let mut w = self.writer(true)?;
+            for s in segments {
+                w.add_file(s, seq)?;
+            }
+            data.push(w.write_manifest_file().await?);
+        }
+
+        let file_io = self.catalog.file_io();
+        let list = format!(
+            "{}/metadata/snap-{}-{}.avro",
+            md.location(),
+            self.id,
+            self.uuid
+        );
+        let parent = md.current_snapshot().map(|s| s.snapshot_id());
+        let output = file_io.new_output(&list)?.writer().await?;
+        let mut lw = ManifestListWriter::v3(output, self.id, parent, seq, Some(first_row_id));
+        let segment_count = count_files(&data);
+        lw.add_manifests(data.into_iter().chain(deletes))?;
+        if lw.next_row_id() != Some(first_row_id + added_rows) {
+            return Err(Error::Invalid(format!(
+                "manifest list assigns row ids up to {:?}, expected {}",
+                lw.next_row_id(),
+                first_row_id + added_rows
+            )));
+        }
+        lw.close().await?;
+
+        let mut summary = HashMap::from([("spock.segments".into(), segment_count.to_string())]);
+        let mut properties = HashMap::new();
+        if let Some(b) = batch {
+            summary.insert("spock.batch-id".into(), b.id.to_string());
+            summary.insert("spock.upserts".into(), b.upserts.to_string());
+            summary.insert("spock.deletes".into(), b.deletes.to_string());
+            properties.insert(LAST_BATCH_ID.to_string(), b.id.to_string());
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .as_millis() as i64;
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(self.id)
+            .with_parent_snapshot_id(parent)
+            .with_sequence_number(seq)
+            .with_timestamp_ms(now.max(md.last_updated_ms()))
+            .with_manifest_list(list)
+            .with_summary(Summary {
+                operation,
+                additional_properties: summary,
+            })
+            .with_schema_id(md.current_schema_id())
+            .with_row_range(first_row_id, added_rows)
+            .build();
+        let base_location = self.head.pointer.metadata_location.clone();
+        let metadata = md
+            .into_builder(Some(base_location))
+            .set_properties(properties)?
+            .add_snapshot(snapshot)?
+            .set_ref(
+                MAIN_BRANCH,
+                SnapshotReference::new(self.id, SnapshotRetention::branch(None, None, None)),
+            )?
+            .build()?
+            .metadata;
+        self.catalog.commit(self.index, &self.head, metadata).await
+    }
+}
+
+fn split(base: Vec<BaseManifest>) -> (Vec<BaseManifest>, Vec<BaseManifest>) {
+    base.into_iter()
+        .partition(|m| m.file.content == ManifestContentType::Data)
+}
+
+fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DvRef>> {
+    // Data entries have no referenced data file, so this sees only the DVs.
+    let dvs = dvs_by_segment(base);
+    live_segments(base)
+        .into_iter()
+        .map(|s| {
+            let dv = dvs.get(&s).map(|e| {
+                let d = e.data_file();
+                DvRef {
+                    path: d.file_path().to_string(),
+                    offset: d.content_offset().unwrap_or(-1),
+                    len: d.content_size_in_bytes().unwrap_or(-1),
+                }
+            });
+            (s, dv)
+        })
+        .collect()
+}
+
+fn live_segments(base: &[BaseManifest]) -> BTreeSet<String> {
+    base.iter()
+        .flat_map(|m| &m.entries)
+        .filter(|e| e.data_file().content_type() == DataContentType::Data)
+        .map(|e| e.data_file().file_path().to_string())
+        .collect()
+}
+
+fn dvs_by_segment(deletes: &[BaseManifest]) -> BTreeMap<String, ManifestEntryRef> {
+    deletes
+        .iter()
+        .flat_map(|m| &m.entries)
+        .filter_map(|e| Some((e.data_file().referenced_data_file()?, e.clone())))
+        .collect()
+}
+
+/// Live data files in `manifests`, from their counts.
+fn count_files(manifests: &[ManifestFile]) -> u64 {
+    manifests
+        .iter()
+        .map(|m| (m.added_files_count.unwrap_or(0) + m.existing_files_count.unwrap_or(0)) as u64)
+        .sum()
+}
+
+fn keep(w: &mut ManifestWriter, e: &ManifestEntryRef) -> Result<()> {
+    let (snapshot_id, seq) = entry_ids(e)?;
+    w.add_existing_file(
+        e.data_file().clone(),
+        snapshot_id,
+        seq,
+        e.file_sequence_number,
+    )?;
+    Ok(())
+}
+
+fn remove(w: &mut ManifestWriter, e: &ManifestEntryRef) -> Result<()> {
+    let (_, seq) = entry_ids(e)?;
+    w.add_delete_file(e.data_file().clone(), seq, e.file_sequence_number)?;
+    Ok(())
+}
+
+fn entry_ids(e: &ManifestEntryRef) -> Result<(i64, i64)> {
+    match (e.snapshot_id(), e.sequence_number()) {
+        (Some(s), Some(q)) => Ok((s, q)),
+        _ => Err(Error::Invalid(format!(
+            "{}: manifest entry without snapshot id or sequence number",
+            e.data_file().file_path()
+        ))),
+    }
+}

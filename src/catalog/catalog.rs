@@ -68,6 +68,26 @@ impl SpockCatalog {
         Ok((head, metadata))
     }
 
+    /// The head of an index and the table it names (two GETs): the base of a commit.
+    pub async fn head(&self, index: &IndexRef) -> Result<(Head, Table)> {
+        let (head, metadata) = self.load(index).await?;
+        let location = head.pointer.metadata_location.clone();
+        Ok((head, self.table(index, metadata, location)?))
+    }
+
+    /// Commits `metadata` on `base`: writes it under a new name, then CASes the root.
+    /// A lost race is `Conflict`; retry and rebase belong to the caller.
+    pub async fn commit(
+        &self,
+        index: &IndexRef,
+        base: &Head,
+        metadata: TableMetadata,
+    ) -> Result<Table> {
+        let location = self.write_metadata(index, &metadata).await?;
+        index.root_file().cas(base, location.clone()).await?;
+        self.table(index, metadata, location)
+    }
+
     /// Writes `metadata` to `metadata/<uuid>.metadata.json` and returns its location.
     async fn write_metadata(&self, index: &IndexRef, metadata: &TableMetadata) -> Result<String> {
         let location = format!(
@@ -129,9 +149,7 @@ impl SpockCatalog {
             builder = update.apply(builder)?;
         }
         let metadata = builder.build()?.metadata;
-        let location = self.write_metadata(&index, &metadata).await?;
-        index.root_file().cas(&head, location.clone()).await?;
-        self.table(&index, metadata, location)
+        self.commit(&index, &head, metadata).await
     }
 }
 

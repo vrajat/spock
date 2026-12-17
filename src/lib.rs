@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod format;
 pub mod ingest;
 pub mod storage;
+pub mod table;
 
 /// Errors returned by spock.
 #[derive(Debug, thiserror::Error)]
@@ -11,6 +12,9 @@ pub enum Error {
     /// A conditional root write lost the race: the root changed since it was read.
     #[error("commit conflict: the root changed since it was read")]
     Conflict,
+    /// The base changed so that the prepared change no longer applies; redo it.
+    #[error("stale: {0}")]
+    Stale(String),
     /// The object or index already exists.
     #[error("already exists: {0}")]
     AlreadyExists(String),
@@ -46,7 +50,7 @@ impl Error {
     fn iceberg_kind(&self) -> iceberg::ErrorKind {
         use iceberg::ErrorKind as K;
         match self {
-            Error::Conflict => K::CatalogCommitConflicts,
+            Error::Conflict | Error::Stale(_) => K::CatalogCommitConflicts,
             Error::AlreadyExists(_) => K::TableAlreadyExists,
             Error::NotFound(_) => K::TableNotFound,
             Error::Invalid(_) | Error::Batch { .. } => K::DataInvalid,
@@ -59,7 +63,8 @@ impl Error {
 
 impl From<Error> for iceberg::Error {
     /// Maps spock errors to iceberg kinds. `Conflict` becomes a retryable
-    /// `CatalogCommitConflicts`, so `Transaction::commit` retries it.
+    /// `CatalogCommitConflicts`, so `Transaction::commit` retries it; `Stale` is a
+    /// non-retryable one.
     fn from(e: Error) -> Self {
         match e {
             Error::Iceberg(inner) => inner,

@@ -45,12 +45,12 @@ Every task is done when, besides its own checks:
 
 ### P1.4 Snapshots and deletion vectors
 - **Does:** DV framing and `*.dv.puffin` files; Append, Overwrite and Replace v3 snapshots with row lineage; the one-DV-per-segment union rule.
-- **Files:** `src/format/dv.rs`, `src/table/snapshot.rs`, `tests/snapshot.rs`.
+- **Files:** `src/format/dv.rs`, `src/format/puffin.rs`, `src/table/snapshot.rs`, `tests/snapshot.rs`.
 - **Done when** tests show that, after Append → Overwrite → Overwrite on the same segment → Replace:
   - `plan_files` returns the expected segments, each with exactly its current DV;
   - DVs round-trip;
-  - `next_row_id` advances by the added docs.
-- **Deferred from P1.3:** put the suffix start (offset of the meta blob) in the data file's `split_offsets`, so a reader asks for exactly the suffix.
+  - `next_row_id` advances by the added docs;
+  - a Replace whose merged segments' DVs changed since the merge read them is refused with `Stale`.
 
 ### P1.5 Reader: snapshot directory, query, get
 - **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json` and `.del`), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
@@ -74,6 +74,8 @@ Every task is done when, besides its own checks:
 - **Deferred note:** on a commit error other than `Conflict`, re-read the root to learn whether this commit's metadata location won before reporting failure or retrying.
 - **Deferred from P1.2:** a stdin batch is copied to a temp file (pass 2 rereads it); a `_bulk` `_index` that differs from the target index is an error; a configurable max line length and a memory-bound test; set `spock.analyzer=default-v1` and `spock.format=1` at create.
 - **Deferred from P1.3:** `WriterConfig` documents the minimum `heap_mib` (46) and passes it to `BuildConfig`; run `build_segment` in `spawn_blocking`.
+- **Deferred from P1.4:** `overwrite` refuses DV positions ≥ the segment's `record_count`; test it.
+- **Deferred from P1.4:** `overwrite` returns `Stale` (not `Invalid`) for a segment that is no longer live, so the rebase can tell a concurrent merge from a bug.
 
 ### P1.7 Cold-read path
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
@@ -85,7 +87,7 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.3:** turn fieldnorms off for `_id` and `attrs` (only `title`/`body` need them); about 3.5 B/doc today makes the suffix exceed 1 MiB above about 300k docs.
 
 ### P1.8 Maintainer: merge
-- **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict.
+- **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict; uses `SnapshotBuilder::live()` to pick segments and passes the `merged → DV` map it applied to `replace`.
 - **Files:** `src/maintainer/merge.rs`, `tests/merge.rs`.
 - **Done when** tests show that:
   - after a merge, top 10 and scores equal the single-index reference exactly (G16 merged case);
@@ -99,6 +101,7 @@ Every task is done when, besides its own checks:
   - after load → change → merge → expire → gc, every file a kept snapshot references exists, and leftovers of a failed writer and a losing committer's metadata file are removed after the grace period but not before (AC8);
   - a view on a kept snapshot still answers.
 - **Deferred note:** gc removes `root.json.tmp-*` leftovers older than the grace period, and never deletes `root.json` or `root.json.lock`.
+- **Deferred from P1.4:** a `*.dv.puffin` is reachable while any `Existing`/`Added` entry in a kept snapshot points at it (one file holds DVs for several segments).
 
 ### P1.10 CLI and end-to-end test
 - **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.
@@ -136,6 +139,7 @@ Every task is done when, besides its own checks:
   - a `parity` phase against an in-memory Tantivy index.
 - **Files:** `src/bench/*.rs`, `src/bin/spock-bench.rs`, `tests/bench_smoke.rs`.
 - **Done when** a smoke run on a 2,000-doc fixture writes every phase, and a rerun with the same run id skips them all.
+- **Deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.

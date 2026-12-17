@@ -2719,10 +2719,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "crc32fast",
  "flate2",
  "futures",
  "iceberg",
  "opendal",
+ "roaring",
  "serde",
  "serde_json",
  "tantivy",
