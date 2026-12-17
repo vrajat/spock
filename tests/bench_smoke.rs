@@ -2,14 +2,10 @@
 //! rerun with the same run id that skips every phase.
 #![cfg(feature = "bench")]
 
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_spock-bench");
@@ -27,98 +23,6 @@ const PHASES: [&str; 11] = [
     "race",
     "storage",
 ];
-
-/// A word `w0..w299`, skewed towards the low numbers, from a seed.
-fn word(seed: u64) -> String {
-    let mix = |mut x: u64| {
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    };
-    format!("w{}", (mix(seed) % 20) * (mix(seed ^ 77) % 15) % 300)
-}
-
-fn text(seed: u64, words: u64) -> String {
-    (0..words)
-        .map(|i| word(seed * 1000 + i))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn upsert(id: usize, version: u64) -> Value {
-    json!({
-        "op": "upsert", "id": format!("doc-{id}"),
-        "title": text(id as u64 * 10 + version, 4),
-        "body": text(id as u64 * 10 + version + 5, 30),
-        "url": format!("https://example.org/{id}"),
-        "fields": {"group": format!("g{}", id % 5), "version": version},
-    })
-}
-
-fn write_gz(path: &Path, lines: &[Value]) {
-    let mut gz = GzEncoder::new(File::create(path).unwrap(), Compression::fast());
-    for l in lines {
-        writeln!(gz, "{l}").unwrap();
-    }
-    gz.finish().unwrap();
-}
-
-/// A change batch over `n` ids: 80% updates, 10% deletes, 10% inserts from the tail; the last
-/// line is an update with a title of its own (the freshness probe).
-fn change(n: usize, first_tail: usize, stride: usize) -> Vec<Value> {
-    let mut ops = vec![];
-    for i in 0..n * 8 / 10 - 1 {
-        ops.push(upsert(i * stride, 1));
-    }
-    for i in 0..n / 10 {
-        ops.push(json!({"op": "delete", "id": format!("doc-{}", n * stride + i * stride + 1)}));
-    }
-    for i in 0..n / 10 {
-        ops.push(upsert(first_tail + i, 0));
-    }
-    let mut probe = upsert(1, 2);
-    probe["title"] = json!(format!("freshness probe {n}"));
-    ops.push(probe);
-    ops
-}
-
-/// The `--data` layout with a deterministic corpus.
-fn make_data(dir: &Path) {
-    let batches = dir.join("batches/smoke");
-    std::fs::create_dir_all(&batches).unwrap();
-    std::fs::create_dir_all(dir.join("queries")).unwrap();
-    let load: Vec<Value> = (0..DOCS).map(|i| upsert(i, 0)).collect();
-    write_gz(&batches.join("load.jsonl.gz"), &load);
-    write_gz(&batches.join("change-1.jsonl.gz"), &change(20, DOCS, 3));
-    write_gz(
-        &batches.join("change-10.jsonl.gz"),
-        &change(200, DOCS + 20, 3),
-    );
-    let tail: Vec<Value> = (DOCS..DOCS + 220).map(|i| upsert(i, 0)).collect();
-    write_gz(&batches.join("tail.jsonl.gz"), &tail);
-    let mut q = File::create(dir.join("queries/smoke.jsonl")).unwrap();
-    for (i, qs) in [
-        "w1",
-        "w3 w7",
-        "w2 w5 w11",
-        "w0 OR w9 OR w13",
-        "w1 AND w2",
-        "\"w1 w2\"",
-        "title:w4",
-        "w19 w18 w17",
-        "w100 w101",
-        "w14 AND (w3 OR w8)",
-        "w7",
-        "w5 -w1",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let category = if i % 2 == 0 { "term" } else { "boolean" };
-        writeln!(q, "{}", json!({"category": category, "q": qs, "top_k": 10})).unwrap();
-    }
-}
 
 fn bench(data: &Path, root: &Path, out: &Path, run: &str, phases: &str) -> Output {
     Command::new(BIN)
@@ -184,7 +88,7 @@ fn every_phase_writes_a_file_and_a_rerun_skips_them() {
         tmp.path().join("root"),
         tmp.path().join("out"),
     );
-    make_data(&data);
+    spock::bench::fixture::make_data(&data, DOCS).unwrap();
 
     // A phase whose prerequisite has not run fails and says so.
     let early = bench(&data, &root, &out, "early", "change-1");

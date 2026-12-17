@@ -93,6 +93,14 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Writes a small deterministic dataset (`batches/smoke`, `queries/smoke.jsonl`).
+    #[command(hide = true)]
+    Fixture {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 2000)]
+        docs: usize,
+    },
     /// Fresh-process probe: open an index, run one query or get, print one JSON line.
     #[command(hide = true)]
     Probe {
@@ -114,6 +122,15 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::Fixture { out, docs }) = &cli.command {
+        return match bench::fixture::make_data(out, *docs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("spock-bench: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(Command::Probe {
         root,
         namespace,

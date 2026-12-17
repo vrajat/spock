@@ -157,4 +157,6 @@ Every task is done when, besides its own checks:
 - **Files:** `scripts/bench/ec2-run.sh`, `scripts/bench/ec2-cleanup.sh`.
 - **Done when** `shellcheck` passes, and a run killed mid-phase and restarted finishes with the same phase files.
 - **Deferred from P2.4b:** phase files are not fsynced; the per-phase S3 sync is what makes results survive a lost box.
+- **Done (P2.5 local):** `scripts/bench/{ec2-run,box-run,ec2-cleanup}.sh` and `test-resume-local.sh` (shellcheck clean; the kill test passes in local mode; the fsync before each sync lives in `box-run.sh`); hidden `spock-bench fixture`. The real spot run (EC2 launch, S3 sync, `tests/s3.rs` on real S3) is pending launch details from the user.
 
+- **For the real spot run:** check the AMI's ssh user and root device, the SSM AMI parameter, SSH reachability (public IP or `SPOCK_USE_PRIVATE_IP`), `iceberg-slate` access to the bench bucket prefix, instance-role credentials in spock's S3 store (`tests/s3.rs` on the box), the `fresh=1` path (new box, `file://` root), and that the instance store mounts. The first 8 GB data copy is restartable, not resumable: switch to `rsync --partial` if a box dies during it. A box is left up after a run for inspection until `ec2-cleanup.sh` runs.

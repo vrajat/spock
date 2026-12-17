@@ -5,6 +5,7 @@
 //! A phase whose file exists is skipped, so an interrupted run resumes with the same command.
 
 pub mod data;
+pub mod fixture;
 pub mod ingest;
 pub mod parity;
 pub mod probe;
