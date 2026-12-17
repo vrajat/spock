@@ -1,0 +1,332 @@
+//! P1.7: cold-read rounds, the block cache and following the root.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{Fixture, batch, doc, scored, write_segment};
+use spock::format::schema::Doc;
+use spock::query::search::SearchRequest;
+use spock::reader::{Reader, ReaderConfig};
+use spock::storage::{Counts, Kind, Store};
+use spock::table::snapshot::SnapshotBuilder;
+use tempfile::TempDir;
+
+fn counts(store: &Store) -> Counts {
+    store.counters().snapshot()
+}
+
+fn describe(c: &Counts) -> String {
+    let bytes: u64 = Kind::ALL.iter().map(|k| c.bytes(*k)).sum();
+    format!(
+        "{} rounds, {} requests ({} GET, {} range GET), {bytes} bytes",
+        c.rounds(),
+        c.total_requests(),
+        c.requests(Kind::Get),
+        c.requests(Kind::RangeGet),
+    )
+}
+
+/// Docs whose words are all different, so the term dictionary spans many blocks and a lookup
+/// is not covered by the hotcache: doc `i` has words `u{20 i}`..`u{20 i + 19}`.
+fn wide_docs(prefix: &str, n: usize) -> Vec<Doc> {
+    (0..n)
+        .map(|i| {
+            let words: Vec<_> = (0..20).map(|j| format!("u{}", 20 * i + j)).collect();
+            Doc {
+                id: format!("{prefix}-{i}"),
+                title: words[..3].join(" "),
+                body: words.join(" "),
+                url: None,
+                fields: Default::default(),
+            }
+        })
+        .collect()
+}
+
+/// A fixture whose segments are wide-vocabulary docs, with a DV on each.
+async fn wide_fixture() -> Fixture {
+    let mut f = Fixture::build(&[], None).await;
+    let mut dvs = std::collections::BTreeMap::new();
+    for n in 0..3 {
+        let seg = write_segment(&f.index, wide_docs(&format!("x{n}"), 4_000)).await;
+        SnapshotBuilder::new(&f.catalog, &f.index)
+            .await
+            .unwrap()
+            .append(vec![seg.file.clone()], &batch(n + 1))
+            .await
+            .unwrap();
+        let bits = [
+            seg.doc_ids[&format!("x{n}-5")],
+            seg.doc_ids[&format!("x{n}-7")],
+        ]
+        .into_iter()
+        .map(u64::from)
+        .collect();
+        dvs.insert(seg.file.file_path().to_string(), bits);
+        f.segs.push(seg);
+    }
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .overwrite(vec![], dvs, &batch(4))
+        .await
+        .unwrap();
+    f
+}
+
+/// Done when: a fresh view's open plus first query take at most 5 + 3 rounds, and the sync
+/// search step makes no reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn cold_open_and_first_query_take_at_most_eight_rounds() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let before = counts(store);
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let opened = counts(store);
+    let open = opened.since(&before);
+    println!("open: {}", describe(&open));
+    assert_eq!(open.rounds(), 5);
+    let open_bytes: u64 = Kind::ALL.iter().map(|k| open.bytes(*k)).sum();
+    assert!(open_bytes < 100_000, "open read {open_bytes} bytes");
+    assert_eq!(open.requests(Kind::RangeGet), 6, "{}", describe(&open));
+    assert_eq!(reader.view().segment_count(), 3);
+
+    // Words from the last blocks of each term dictionary: round 1 has to read term blocks.
+    let view = reader.view();
+    let s = view.searcher().unwrap();
+    let req = SearchRequest::new("u59990 u59995 u100 title:u30000", 10);
+    let warmed = s.warm(s.query(&req).unwrap(), 10).await.unwrap();
+    let warm = counts(store).since(&opened);
+    println!("query, rounds 1 and 2: {}", describe(&warm));
+    assert_eq!(warm.rounds(), 2);
+
+    let before_sync = counts(store);
+    let collected = warmed.collect().await.unwrap();
+    let sync = counts(store).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe(&sync)
+    );
+    assert_eq!(sync.rounds(), 0);
+
+    let before_docs = counts(store);
+    let result = warmed.hits(collected).await.unwrap();
+    let docs = counts(store).since(&before_docs);
+    println!("query, round 3: {}", describe(&docs));
+    assert!(!result.hits.is_empty());
+    assert_eq!(docs.rounds(), 1);
+
+    let total = counts(store).since(&before);
+    println!("open + first query: {}", describe(&total));
+    assert!(total.rounds() <= 5 + 3, "{}", describe(&total));
+    assert_eq!(total.rounds(), 8);
+}
+
+/// Done when: a repeated query makes no reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_query_makes_no_reads() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let req = SearchRequest::new("u59990 u100 w1", 10);
+    let first = reader.search(&req).await.unwrap();
+    let hit = first.hits[0].id.clone();
+    reader.get(&hit).await.unwrap().unwrap();
+
+    let before = counts(store);
+    let again = reader.search(&req).await.unwrap();
+    let got = reader.get(&hit).await.unwrap().unwrap();
+    let delta = counts(store).since(&before);
+    assert_eq!(scored(&again), scored(&first));
+    assert_eq!(got.id, hit);
+    assert_eq!(delta.total_requests(), 0, "{}", describe(&delta));
+    assert_eq!(delta.rounds(), 0);
+
+    // A query with new terms reads again: the cache is not hiding the counters.
+    let before = counts(store);
+    reader
+        .search(&SearchRequest::new("u40000 u50001", 10))
+        .await
+        .unwrap();
+    assert!(counts(store).since(&before).total_requests() > 0);
+}
+
+/// A get costs the three search rounds at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_get_takes_at_most_three_rounds() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let before = counts(store);
+    let hit = reader.get("x2-3999").await.unwrap().unwrap();
+    let delta = counts(store).since(&before);
+    println!("get: {}", describe(&delta));
+    assert_eq!(hit.id, "x2-3999");
+    assert!(delta.rounds() <= 3);
+    assert!(reader.get("x1-7").await.unwrap().is_none(), "deleted");
+}
+
+/// Done when: a following reader switches to a new snapshot within `reload_secs` while a
+/// request in flight finishes on the old one; the switch reads only the new segment's suffix.
+#[tokio::test(flavor = "multi_thread")]
+async fn following_switches_views_and_in_flight_requests_finish_on_the_old_one() {
+    let f = Fixture::build(&[150, 150, 150], None).await;
+    let store = f.index.store();
+    let config = ReaderConfig {
+        reload_secs: 1,
+        ..ReaderConfig::default()
+    };
+    let reader = Arc::new(Reader::open(&f.index, config).await.unwrap());
+    reader.follow();
+    let old = reader.view();
+    let old_snapshot = old.snapshot_id();
+
+    // A request in flight: its terms are warmed on the old view.
+    let req = SearchRequest::new("w1 w2", 1_000);
+    let s = old.searcher().unwrap();
+    let in_flight = s.warm(s.query(&req).unwrap(), 1_000).await.unwrap();
+    let want = old.search(&req).await.unwrap();
+
+    // A new segment of matching docs.
+    let late = write_segment(&f.index, (0..80).map(|i| doc("late", i)).collect()).await;
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .append(vec![late.file.clone()], &batch(9))
+        .await
+        .unwrap();
+    let committed = Instant::now();
+    let committed_counts = counts(store);
+
+    let switched = loop {
+        let v = reader.view();
+        if v.snapshot_id() != old_snapshot {
+            break v;
+        }
+        assert!(
+            committed.elapsed() < Duration::from_secs(5),
+            "never switched"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let took = committed.elapsed();
+    let switch = counts(store).since(&committed_counts);
+    println!("switch took {took:?}: {}", describe(&switch));
+    assert!(
+        took <= Duration::from_millis(1_000 + 1_000),
+        "took {took:?}"
+    );
+    assert_eq!(switched.segment_count(), 4);
+    assert_eq!(switched.num_docs(), 530);
+
+    // The request that started on the old view finishes there.
+    let collected = in_flight.collect().await.unwrap();
+    let done = in_flight.hits(collected).await.unwrap();
+    assert_eq!(scored(&done), scored(&want));
+    assert!(done.hits.iter().all(|h| !h.id.starts_with("late-")));
+    assert_eq!(old.num_docs(), 450);
+
+    // A new request sees the new docs.
+    let now = reader.search(&req).await.unwrap();
+    assert!(now.hits.iter().any(|h| h.id.starts_with("late-")));
+
+    // The switch reused the three open segments: a cold open reads three more suffixes.
+    let fresh_before = counts(store);
+    let fresh = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(fresh.view().snapshot_id(), switched.snapshot_id());
+    let cold = counts(store).since(&fresh_before);
+    let saved = cold.requests(Kind::RangeGet) - switch.requests(Kind::RangeGet);
+    assert_eq!(
+        saved,
+        3,
+        "cold open: {}; switch: {}",
+        describe(&cold),
+        describe(&switch)
+    );
+
+    // Dropping the reader stops the follower.
+    drop((reader, switched, old));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopped = counts(store);
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    assert_eq!(counts(store), stopped, "the follower kept reading");
+}
+
+/// A failed refresh keeps the old view and records the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_refresh_keeps_the_old_view() {
+    let f = Fixture::build(&[50], None).await;
+    let config = ReaderConfig {
+        reload_secs: 1,
+        ..ReaderConfig::default()
+    };
+    let reader = Arc::new(Reader::open(&f.index, config).await.unwrap());
+    reader.follow();
+    let snapshot = reader.view().snapshot_id();
+    let late = write_segment(&f.index, vec![doc("late", 1)]).await;
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .append(vec![late.file.clone()], &batch(2))
+        .await
+        .unwrap();
+    std::fs::remove_file(
+        f.dir.path().join(
+            late.file
+                .file_path()
+                .strip_prefix(&format!("file://{}/", f.dir.path().display()))
+                .unwrap(),
+        ),
+    )
+    .unwrap();
+    let start = Instant::now();
+    while reader.last_error().is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "no error recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(reader.view().snapshot_id(), snapshot);
+    let hits = reader.search(&SearchRequest::new("w1", 5)).await.unwrap();
+    assert!(!hits.hits.is_empty());
+}
+
+/// The disk tier serves a second reader that has an empty memory cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_disk_cache_serves_a_new_reader() {
+    let f = Fixture::build(&[200, 200], None).await;
+    let store = f.index.store();
+    let cache_dir = TempDir::new().unwrap();
+    let config = || ReaderConfig {
+        disk_cache: Some(cache_dir.path().join("blocks")),
+        ..ReaderConfig::default()
+    };
+    let req = SearchRequest::new("w1 w2 w5", 10);
+
+    let first = Reader::open(&f.index, config()).await.unwrap();
+    let want = first.search(&req).await.unwrap();
+    assert!(first.cache_stats().fetched > 0);
+    assert_eq!(first.cache_stats().disk_hits, 0);
+
+    let second = Reader::open(&f.index, config()).await.unwrap();
+    let before = counts(store);
+    let got = second.search(&req).await.unwrap();
+    let delta = counts(store).since(&before);
+    assert_eq!(scored(&got), scored(&want));
+    assert_eq!(delta.total_requests(), 0, "{}", describe(&delta));
+    assert_eq!(second.cache_stats().fetched, 0);
+    assert!(second.cache_stats().disk_hits > 0);
+}

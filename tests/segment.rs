@@ -169,6 +169,105 @@ fn footer_lists_every_segment_file() {
     assert_eq!(head.meta, seg.meta);
 }
 
+/// Deferred from P1.3: `SegmentHead::read` rejects a footer without the magic and blob ranges
+/// outside the file.
+#[test]
+fn segment_head_rejects_a_damaged_footer() {
+    let _g = serial();
+    let rt = Runtime::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let (_seg, _size, store) = build_and_write(&rt, &dir, 300, 46);
+    let path = dir.path().join(KEY);
+    let good = std::fs::read(&path).unwrap();
+    let n = good.len();
+    let payload_len = u32::from_le_bytes(good[n - 12..n - 8].try_into().unwrap()) as usize;
+    let footer_start = n - payload_len - 16;
+    let read = |bytes: &[u8]| {
+        std::fs::write(&path, bytes).unwrap();
+        rt.block_on(SegmentHead::read(
+            &store,
+            KEY,
+            bytes.len() as u64,
+            DEFAULT_FIRST_READ,
+        ))
+    };
+    let rejected = |bytes: &[u8], why: &str| match read(bytes) {
+        Err(spock::Error::Invalid(m)) => assert!(m.contains(why), "{m} should mention {why}"),
+        other => panic!("expected Invalid({why}), got {other:?}"),
+    };
+    // The footer is: magic, JSON payload, payload length, flags, magic.
+    let with_footer = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let payload = &good[footer_start + 4..footer_start + 4 + payload_len];
+        let mut json: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        edit(&mut json);
+        let payload = serde_json::to_vec(&json).unwrap();
+        let mut out = good[..footer_start].to_vec();
+        out.extend_from_slice(b"PFA1");
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(b"PFA1");
+        out
+    };
+
+    assert!(read(&good).is_ok());
+    // The rewritten footer is valid until a blob is moved.
+    assert!(read(&with_footer(&|_| {})).is_ok());
+
+    let mut bad_start = good.clone();
+    bad_start[footer_start] = b'X';
+    rejected(&bad_start, "magic");
+    let mut bad_end = good.clone();
+    bad_end[n - 1] = b'X';
+    rejected(&bad_end, "Puffin");
+
+    let size = n as u64;
+    rejected(
+        &with_footer(&|j| j["blobs"][0]["length"] = (size + 1).into()),
+        "outside the file",
+    );
+    rejected(
+        &with_footer(&|j| j["blobs"][1]["offset"] = (footer_start as u64).into()),
+        "outside the file",
+    );
+    rejected(
+        &with_footer(&|j| {
+            j["blobs"][0]["offset"] = (u64::MAX - 1).into();
+            j["blobs"][0]["length"] = 10.into();
+        }),
+        "outside the file",
+    );
+    rejected(
+        &with_footer(&|j| j["blobs"][0]["offset"] = 0.into()),
+        "outside the file",
+    );
+}
+
+/// Deferred from P1.3: only `title` and `body` carry fieldnorms.
+#[test]
+fn only_text_fields_have_fieldnorms() {
+    let _g = serial();
+    let seg = segment::build_segment(docs(200), &BuildConfig { heap_mib: 46 }).unwrap();
+    let index = Index::open_in_dir(seg.path()).unwrap();
+    let s = SpockSchema::new();
+    let reader = index.reader().unwrap().searcher();
+    let seg_reader = &reader.segment_readers()[0];
+    for field in [s.title, s.body] {
+        assert!(seg_reader.get_fieldnorms_reader(field).is_ok());
+    }
+    for field in [s.id, s.attrs] {
+        assert!(seg_reader.get_fieldnorms_reader(field).is_err());
+    }
+    let norm_bytes: u64 = seg
+        .files
+        .iter()
+        .filter(|(f, _)| f.ends_with(".fieldnorm"))
+        .map(|(_, len)| *len)
+        .sum();
+    // Two fields at one byte per doc, plus a composite header; four fields would take over 800.
+    assert!(norm_bytes < 3 * 200, "{norm_bytes}");
+}
+
 /// Done when: the hotcache covers open + searcher + probe lookups; a reopen makes no other reads.
 #[test]
 fn reopen_from_the_hotcache_makes_no_other_reads() {

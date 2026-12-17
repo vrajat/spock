@@ -33,6 +33,11 @@ impl Root {
         })
     }
 
+    /// A root over an open store, so roles share its counters.
+    pub fn from_store(store: Store) -> Root {
+        Root { store }
+    }
+
     pub fn store(&self) -> &Store {
         &self.store
     }

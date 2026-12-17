@@ -68,6 +68,13 @@ impl SpockCatalog {
         Ok((head, metadata))
     }
 
+    /// The table that `head` names (one GET): for a reader that has read the root itself.
+    pub async fn table_at(&self, index: &IndexRef, head: &Head) -> Result<Table> {
+        let location = head.pointer.metadata_location.clone();
+        let metadata = TableMetadata::read_from(&self.file_io, &location).await?;
+        self.table(index, metadata, location)
+    }
+
     /// The head of an index and the table it names (two GETs): the base of a commit.
     pub async fn head(&self, index: &IndexRef) -> Result<(Head, Table)> {
         let (head, metadata) = self.load(index).await?;

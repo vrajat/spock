@@ -2717,17 +2717,20 @@ dependencies = [
 name = "spock"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bytes",
  "crc32fast",
  "flate2",
  "futures",
  "iceberg",
+ "lru",
  "opendal",
  "roaring",
  "serde",
  "serde_json",
  "tantivy",
+ "tantivy-common",
  "tempfile",
  "thiserror",
  "tokio",

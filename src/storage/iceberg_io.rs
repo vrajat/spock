@@ -62,18 +62,22 @@ impl Storage for SpockStorage {
         let key = self.key(path)?;
         match self.store.stat(key).await? {
             Some(m) => Ok(FileMetadata { size: m.size }),
-            None => Err(Error::NotFound(path.to_string()).into()),
+            None => Err(missing(path)),
         }
     }
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
-        Ok(self.store.read(self.key(path)?).await?)
+        self.store
+            .read(self.key(path)?)
+            .await
+            .map_err(|e| file_error(e, path))
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
         Ok(Box::new(SpockFileRead {
             store: self.store.clone(),
             key: self.key(path)?.to_string(),
+            path: path.to_string(),
         }))
     }
 
@@ -116,12 +120,32 @@ impl Storage for SpockStorage {
 struct SpockFileRead {
     store: Store,
     key: String,
+    path: String,
 }
 
 #[async_trait]
 impl FileRead for SpockFileRead {
     async fn read(&self, range: Range<u64>) -> iceberg::Result<Bytes> {
-        Ok(self.store.read_range(&self.key, range).await?)
+        self.store
+            .read_range(&self.key, range)
+            .await
+            .map_err(|e| file_error(e, &self.path))
+    }
+}
+
+/// A file that a table references but the store does not have. It is `Unexpected`, not
+/// `TableNotFound`: the table exists, its files are damaged or collected.
+fn missing(path: &str) -> iceberg::Error {
+    iceberg::Error::new(
+        iceberg::ErrorKind::Unexpected,
+        format!("referenced file is missing: {path}"),
+    )
+}
+
+fn file_error(e: Error, path: &str) -> iceberg::Error {
+    match e {
+        Error::NotFound(_) => missing(path),
+        other => other.into(),
     }
 }
 

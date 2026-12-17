@@ -1,5 +1,6 @@
 //! `Store`: one opendal operator per root URL, with request and byte counters by kind.
 
+use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ impl Kind {
 pub struct Counters {
     requests: [AtomicU64; 6],
     bytes: [AtomicU64; 6],
+    rounds: AtomicU64,
 }
 
 impl Counters {
@@ -47,12 +49,32 @@ impl Counters {
         self.bytes[kind as usize].fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Runs `fut` and counts `n` rounds if it made any request. A round is a group of
+    /// requests issued together, each group depending on the one before: the store cannot
+    /// see dependencies, so readers mark their rounds. A step served from cache is no round.
+    pub async fn count_rounds<T>(&self, n: u64, fut: impl Future<Output = T>) -> T {
+        let before = self.total();
+        let out = fut.await;
+        if self.total() > before {
+            self.rounds.fetch_add(n, Ordering::Relaxed);
+        }
+        out
+    }
+
+    fn total(&self) -> u64 {
+        self.requests
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed))
+            .sum()
+    }
+
     /// A point-in-time copy of the counters.
     pub fn snapshot(&self) -> Counts {
         let load = |a: &[AtomicU64; 6]| std::array::from_fn(|i| a[i].load(Ordering::Relaxed));
         Counts {
             requests: load(&self.requests),
             bytes: load(&self.bytes),
+            rounds: self.rounds.load(Ordering::Relaxed),
         }
     }
 }
@@ -62,6 +84,7 @@ impl Counters {
 pub struct Counts {
     requests: [u64; 6],
     bytes: [u64; 6],
+    rounds: u64,
 }
 
 impl Counts {
@@ -71,6 +94,11 @@ impl Counts {
 
     pub fn bytes(&self, kind: Kind) -> u64 {
         self.bytes[kind as usize]
+    }
+
+    /// Rounds counted with [`Counters::count_rounds`].
+    pub fn rounds(&self) -> u64 {
+        self.rounds
     }
 
     /// Requests of all kinds.
@@ -83,6 +111,7 @@ impl Counts {
         Counts {
             requests: std::array::from_fn(|i| self.requests[i] - earlier.requests[i]),
             bytes: std::array::from_fn(|i| self.bytes[i] - earlier.bytes[i]),
+            rounds: self.rounds - earlier.rounds,
         }
     }
 }

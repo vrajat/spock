@@ -69,13 +69,26 @@ pub struct SegmentMeta {
 impl SegmentMeta {
     /// Tantivy `meta.json` bytes for these segments, with no deletes.
     pub fn index_meta_json(segments: &[&SegmentMeta]) -> Result<Vec<u8>> {
-        let first = segments
+        let listed: Vec<_> = segments.iter().map(|s| (*s, 0)).collect();
+        Self::index_meta_json_with_deletes(&listed, 0)
+    }
+
+    /// Tantivy `meta.json` bytes for these segments. Each is paired with its number of deleted
+    /// docs; where it is not 0 the entry names `delete_opstamp`, which names its `.del` file.
+    pub fn index_meta_json_with_deletes(
+        segments: &[(&SegmentMeta, u32)],
+        delete_opstamp: u64,
+    ) -> Result<Vec<u8>> {
+        let (first, _) = segments
             .first()
             .ok_or_else(|| Error::Invalid("meta.json needs a segment".into()))?;
         let segs: Vec<Value> = segments
             .iter()
-            .map(|s| {
-                serde_json::json!({"segment_id": s.segment_id, "max_doc": s.max_doc, "deletes": null})
+            .map(|(s, deleted)| {
+                let deletes = (*deleted > 0).then(
+                    || serde_json::json!({"opstamp": delete_opstamp, "num_deleted_docs": deleted}),
+                );
+                serde_json::json!({"segment_id": s.segment_id, "max_doc": s.max_doc, "deletes": deletes})
             })
             .collect();
         let meta = serde_json::json!({

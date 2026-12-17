@@ -4,14 +4,16 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use tantivy::schema::{
-    Field, IndexRecordOption, JsonObjectOptions, OwnedValue, STORED, STRING, Schema,
-    TextFieldIndexing, TextOptions,
+    Field, IndexRecordOption, JsonObjectOptions, OwnedValue, STORED, Schema, TextFieldIndexing,
+    TextOptions,
 };
 use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
 use tantivy::{Index, TantivyDocument};
 
 /// Name of the text analyzer; table property `spock.analyzer` records its version.
 pub const ANALYZER: &str = "spock_default";
+/// Table property that records the analyzer version.
+pub const ANALYZER_PROPERTY: &str = "spock.analyzer";
 /// Value of the `spock.analyzer` table property.
 pub const ANALYZER_VERSION: &str = "default-v1";
 /// Longest token kept, in bytes (FR3).
@@ -71,7 +73,17 @@ impl Default for SpockSchema {
 impl SpockSchema {
     pub fn new() -> SpockSchema {
         let mut b = Schema::builder();
-        let id = b.add_text_field("_id", STRING | STORED);
+        // `_id` and `attrs` are never scored by length, so they carry no fieldnorms.
+        let id_indexing = TextFieldIndexing::default()
+            .set_tokenizer("raw")
+            .set_index_option(IndexRecordOption::Basic)
+            .set_fieldnorms(false);
+        let id = b.add_text_field(
+            "_id",
+            TextOptions::default()
+                .set_indexing_options(id_indexing)
+                .set_stored(),
+        );
         let text = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(ANALYZER)
@@ -84,7 +96,8 @@ impl SpockSchema {
             JsonObjectOptions::default().set_indexing_options(
                 TextFieldIndexing::default()
                     .set_tokenizer("raw")
-                    .set_index_option(IndexRecordOption::Basic),
+                    .set_index_option(IndexRecordOption::Basic)
+                    .set_fieldnorms(false),
             ),
         );
         let source = b.add_text_field("_source", STORED);

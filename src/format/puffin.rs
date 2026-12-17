@@ -150,7 +150,8 @@ pub struct Tail {
 
 impl Tail {
     /// Reads the footer with one suffix GET of `first_read` bytes (a second if the footer is
-    /// longer). `size` comes from the manifest.
+    /// longer). `size` comes from the manifest. Checks both footer magics and that every blob
+    /// lies between the header and the footer.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<Tail> {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
         let mut tail = Tail {
@@ -171,9 +172,25 @@ impl Tail {
             .checked_sub(payload_len + FOOTER_STRUCT as u64 + 4)
             .ok_or_else(|| bad("footer is longer than the file"))?;
         tail.extend_to(store, key, footer_start).await?;
-        let from = (footer_start - tail.start) as usize + MAGIC.len();
+        let from = (footer_start - tail.start) as usize;
+        if &tail.bytes[from..from + MAGIC.len()] != MAGIC {
+            return Err(bad("footer does not start with the Puffin magic"));
+        }
+        let from = from + MAGIC.len();
         let footer: Footer =
             serde_json::from_slice(&tail.bytes[from..from + payload_len as usize])?;
+        for b in &footer.blobs {
+            let inside = b.offset >= MAGIC.len() as u64
+                && b.offset
+                    .checked_add(b.length)
+                    .is_some_and(|end| end <= footer_start);
+            if !inside {
+                return Err(bad(&format!(
+                    "blob {} at {}+{} lies outside the file",
+                    b.blob_type, b.offset, b.length
+                )));
+            }
+        }
         tail.blobs = footer.blobs;
         Ok(tail)
     }

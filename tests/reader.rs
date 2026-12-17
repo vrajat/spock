@@ -1,0 +1,480 @@
+//! P1.5: the snapshot directory, search with filters, get by id, pinned views.
+
+mod common;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+use common::{
+    Fixture, QUERIES, Reference, assert_same_ranking, batch, doc, new_index, new_index_with,
+    scored, write_segment,
+};
+use iceberg::ErrorKind;
+use spock::Error;
+use spock::format::schema::{Attr, Doc};
+use spock::query::search::{Filter, SearchRequest};
+use spock::reader::{Reader, ReaderConfig};
+use spock::table::snapshot::SnapshotBuilder;
+use tempfile::TempDir;
+
+async fn open(f: &Fixture) -> Reader {
+    Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap()
+}
+
+/// Done when: 3 segments give the same top 10 and scores as one in-memory Tantivy index over
+/// the same docs (G16 initial case, no deletes).
+#[tokio::test(flavor = "multi_thread")]
+async fn three_segments_match_one_in_memory_index() {
+    let f = Fixture::build(&[400, 300, 250], None).await;
+    let reference = Reference::new(&f.all_docs(), &HashSet::new());
+    let reader = open(&f).await;
+    let view = reader.view();
+    assert_eq!(view.segment_count(), 3);
+    assert_eq!(view.num_docs(), 950);
+    for q in QUERIES {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: total");
+    }
+}
+
+/// Done when: 3 segments with DVs give the same top 10 and scores as one in-memory index over
+/// the same docs with the same docs deleted, and deleted docs never appear.
+///
+/// The reference holds the deleted docs and deletes them: Tantivy's BM25 counts deleted docs
+/// until a merge, for both. The matching docs also equal those of an index of the live docs.
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_with_dvs_match_the_reference_and_hide_deleted_docs() {
+    let f = Fixture::build(&[400, 300, 250], Some(7)).await;
+    assert!(f.deleted.len() > 100);
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let live_only = Reference::new(&f.live_docs(), &HashSet::new());
+    let reader = open(&f).await;
+    assert_eq!(reader.view().num_docs() as usize, f.live_docs().len());
+
+    for q in QUERIES {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: total");
+
+        // Everything that matches, at the largest k: no deleted doc, and the live matches.
+        let all = reader.search(&SearchRequest::new(q, 1_000)).await.unwrap();
+        let ids: HashSet<_> = all.hits.iter().map(|h| h.id.clone()).collect();
+        assert!(
+            ids.is_disjoint(&f.deleted),
+            "{q}: a deleted doc was returned"
+        );
+        let (live_hits, live_total) = live_only.search(q, 1_000);
+        assert_eq!(
+            all.total as usize, live_total,
+            "{q}: matches of the live docs"
+        );
+        let live_ids: HashSet<_> = live_hits.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, live_ids, "{q}: matching docs");
+    }
+    let all = reader.search(&SearchRequest::default()).await.unwrap();
+    assert_eq!(all.total as usize, f.live_docs().len());
+}
+
+/// Done when: a view pinned to an old snapshot is unchanged by later commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_view_is_unchanged_by_later_commits() {
+    let f = Fixture::build(&[200, 150], None).await;
+    let reader = open(&f).await;
+    let pinned = reader.view();
+    let at_first = reader.view_at(f.snapshots[0]).await.unwrap();
+    let req = SearchRequest::new("w1 w2", 10);
+    let before = scored(&pinned.search(&req).await.unwrap());
+    assert!(!before.is_empty());
+
+    // A new segment with docs that match, and an Overwrite that deletes the top hit.
+    let extra = write_segment(&f.index, (0..100).map(|i| doc("late", i)).collect()).await;
+    let top = &before[0].0;
+    let seg = f.segs.iter().find(|s| s.doc_ids.contains_key(top)).unwrap();
+    let dv = BTreeMap::from([(
+        seg.file.file_path().to_string(),
+        [u64::from(seg.doc_ids[top])].into_iter().collect(),
+    )]);
+    let b = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
+    b.overwrite(vec![extra.file.clone()], dv, &batch(10))
+        .await
+        .unwrap();
+
+    let after = scored(&pinned.search(&req).await.unwrap());
+    assert_eq!(after, before, "the pinned view changed");
+    assert_eq!(pinned.get(top).await.unwrap().unwrap().id, *top);
+    assert_eq!(at_first.num_docs(), 200);
+    assert_eq!(pinned.num_docs(), 350);
+
+    // The reader's own view moves only on refresh; then it sees the commit.
+    assert!(reader.refresh().await.unwrap());
+    assert!(!reader.refresh().await.unwrap());
+    let now = reader.view();
+    assert_eq!(now.num_docs(), 350 + 100 - 1);
+    assert!(now.get(top).await.unwrap().is_none());
+    let late = reader
+        .search(&SearchRequest::new("w1 w2", 1_000))
+        .await
+        .unwrap();
+    assert!(late.hits.iter().any(|h| h.id.starts_with("late-")));
+    assert_ne!(scored(&late), before);
+    // The old snapshot is still there to open.
+    let again = reader.view_at(f.snapshots[1]).await.unwrap();
+    assert_eq!(scored(&again.search(&req).await.unwrap()), before);
+    assert!(reader.view_at(42).await.is_err());
+}
+
+fn filter(key: &str, value: Attr) -> Filter {
+    Filter {
+        key: key.to_string(),
+        value,
+    }
+}
+
+fn num<T: Into<serde_json::Number>>(n: T) -> Attr {
+    Attr::Num(n.into())
+}
+
+/// Attribute filters build terms of the stored value's type and AND with the query.
+#[tokio::test(flavor = "multi_thread")]
+async fn filters_match_the_stored_type() {
+    let f = Fixture::build(&[120], None).await;
+    let reader = open(&f).await;
+    let docs: Vec<&Doc> = f.all_docs();
+    let count = |p: &dyn Fn(&Doc) -> bool| docs.iter().filter(|d| p(d)).count() as u64;
+    let run = |filters: Vec<Filter>, q: Option<&str>| {
+        let req = SearchRequest {
+            q: q.map(str::to_string),
+            filters,
+            k: 1_000,
+        };
+        let reader = &reader;
+        async move { reader.search(&req).await.unwrap() }
+    };
+
+    // string, i64, bool, f64 and u64 (above i64::MAX) each match the docs that hold them.
+    let r = run(vec![filter("group", Attr::Str("g3".into()))], None).await;
+    assert_eq!(
+        r.total,
+        count(&|d| d.fields["group"] == Attr::Str("g3".into()))
+    );
+    let r = run(vec![filter("n", num(17i64))], None).await;
+    assert_eq!(
+        r.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["s0-17"]
+    );
+    let r = run(vec![filter("flag", Attr::Bool(true))], None).await;
+    assert_eq!(r.total, 60);
+    let r = run(vec![filter("price", num_f(18.5))], None).await;
+    assert_eq!(
+        r.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["s0-18"]
+    );
+    let big = u64::MAX - 14;
+    let r = run(vec![filter("big", num(big))], None).await;
+    assert_eq!(
+        r.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["s0-14"]
+    );
+    let r = run(
+        vec![filter("url", Attr::Str("https://example.org/s0/5".into()))],
+        None,
+    )
+    .await;
+    assert_eq!(r.hits.len(), 1);
+
+    // A value of another type does not match: the string "17" is not the integer 17.
+    assert_eq!(
+        run(vec![filter("n", Attr::Str("17".into()))], None)
+            .await
+            .total,
+        0
+    );
+    assert_eq!(run(vec![filter("n", num_f(17.0))], None).await.total, 0);
+    assert_eq!(run(vec![filter("group", num(3i64))], None).await.total, 0);
+    assert_eq!(
+        run(vec![filter("absent", Attr::Bool(true))], None)
+            .await
+            .total,
+        0
+    );
+
+    // Filters AND with each other and with the query, and score nothing themselves.
+    let both = run(
+        vec![
+            filter("group", Attr::Str("g1".into())),
+            filter("flag", Attr::Bool(false)),
+        ],
+        Some("w1"),
+    )
+    .await;
+    let plain = run(vec![], Some("w1")).await;
+    let want: Vec<_> = plain
+        .hits
+        .iter()
+        .filter(|h| {
+            let d = docs.iter().find(|d| d.id == h.id).unwrap();
+            d.fields["group"] == Attr::Str("g1".into()) && d.fields["flag"] == Attr::Bool(false)
+        })
+        .map(|h| (h.id.clone(), h.score))
+        .collect();
+    assert!(!want.is_empty());
+    assert_same_ranking(
+        &scored(&both),
+        &want,
+        1_000,
+        "filtered query keeps the query scores",
+    );
+
+    for bad in ["", "a.b"] {
+        let req = SearchRequest {
+            filters: vec![filter(bad, Attr::Bool(true))],
+            ..SearchRequest::default()
+        };
+        assert!(matches!(reader.search(&req).await, Err(Error::Invalid(_))));
+    }
+    assert!(matches!(
+        reader.search(&SearchRequest::new("w1", 0)).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        reader.search(&SearchRequest::new("title:(", 5)).await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+fn num_f(x: f64) -> Attr {
+    Attr::Num(serde_json::Number::from_f64(x).unwrap())
+}
+
+/// Get returns the live doc with its source, and nothing for a missing or deleted id.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_by_id() {
+    let f = Fixture::build(&[100, 100], Some(10)).await;
+    let reader = open(&f).await;
+    let want = f.segs[1].docs[3].clone();
+    let hit = reader.get(&want.id).await.unwrap().unwrap();
+    assert_eq!(hit.id, want.id);
+    assert_eq!(hit.source["title"], want.title);
+    assert_eq!(hit.source["fields"]["group"], "g3");
+    assert!(reader.get("nope-1").await.unwrap().is_none());
+    let gone = f.deleted.iter().next().unwrap();
+    assert!(reader.get(gone).await.unwrap().is_none());
+    assert!(reader.get(&f.segs[0].docs[1].id).await.unwrap().is_some());
+}
+
+/// An index with no snapshot opens and returns nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_index_has_no_hits() {
+    let dir = TempDir::new().unwrap();
+    let (_catalog, index) = new_index(&dir).await;
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    assert_eq!(reader.view().snapshot_id(), None);
+    assert!(
+        reader
+            .search(&SearchRequest::new("w1", 10))
+            .await
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert!(reader.get("x").await.unwrap().is_none());
+}
+
+/// A reader needs the table to record the analyzer it was built for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_analyzer_property_is_checked() {
+    for props in [
+        Default::default(),
+        [("spock.analyzer".to_string(), "default-v2".to_string())].into(),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (_catalog, index) = new_index_with(&dir, props).await;
+        let err = Reader::open(&index, ReaderConfig::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::Invalid(m) if m.contains("spock.analyzer")));
+    }
+}
+
+fn is_unexpected(e: &Error) -> bool {
+    matches!(e, Error::Iceberg(e) if e.kind() == ErrorKind::Unexpected)
+}
+
+/// A file that the root, a manifest list or a manifest references but is missing is
+/// `Unexpected`; an index that does not exist is `NotFound`.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_referenced_files_are_unexpected() {
+    let f = Fixture::build(&[50, 50], Some(5)).await;
+    let root = f.dir.path().join("ns/idx");
+    let list = |dir: &str, ext: &str| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root.join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(ext))
+            .collect()
+    };
+    let hide = |p: &std::path::Path| {
+        let moved = p.with_extension("hidden");
+        std::fs::rename(p, &moved).unwrap();
+        (p.to_path_buf(), moved)
+    };
+    let restore = |(p, moved): (std::path::PathBuf, std::path::PathBuf)| {
+        std::fs::rename(moved, p).unwrap();
+    };
+    let try_open = || Reader::open(&f.index, ReaderConfig::default());
+
+    // The files the head references: every segment and manifest, the DV file, the metadata
+    // file the root names and the current snapshot's manifest list. Older metadata files and
+    // lists are not read.
+    let root_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("metadata/root.json")).unwrap()).unwrap();
+    let metadata_path = root_json["metadata_location"].as_str().unwrap();
+    let metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(metadata_path.strip_prefix("file://").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let current = metadata["current-snapshot-id"].as_i64().unwrap();
+    let snapshot = metadata["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["snapshot-id"].as_i64() == Some(current))
+        .unwrap();
+    let list_path = snapshot["manifest-list"].as_str().unwrap();
+    let mut referenced = list("data", ".seg.puffin");
+    referenced.extend(list("data", ".dv.puffin"));
+    referenced.extend(list("metadata", ".avro").into_iter().filter(|p| {
+        let name = p.file_name().unwrap().to_string_lossy();
+        name.contains("-m")
+            || p.to_string_lossy()
+                .ends_with(list_path.rsplit('/').next().unwrap())
+    }));
+    referenced.push(metadata_path.strip_prefix("file://").unwrap().into());
+    assert!(referenced.len() >= 7, "{referenced:?}");
+    for path in referenced {
+        let hidden = hide(&path);
+        let err = try_open().await.err();
+        restore(hidden);
+        let err = err.unwrap_or_else(|| panic!("opened without {}", path.display()));
+        assert!(is_unexpected(&err), "{}: {err:?}", path.display());
+    }
+    try_open().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let root = spock::catalog::Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("nope").unwrap();
+    let err = Reader::open(&index, ReaderConfig::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+}
+
+/// The snapshot directory lists `meta.json` with the DV's deletes, serves the `.del` file and
+/// segment blobs, and refuses every write.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_directory_is_read_only() {
+    use roaring::RoaringTreemap;
+    use spock::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
+    use spock::index::cache::BlockCache;
+    use spock::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
+    use std::path::Path;
+    use tantivy::directory::Directory;
+
+    let f = Fixture::build(&[30], None).await;
+    let store = f.index.store();
+    let file = &f.segs[0].file;
+    let key = store.key_of(file.file_path()).unwrap().to_string();
+    let size = file.file_size_in_bytes();
+    let head = SegmentHead::read(store, &key, size, DEFAULT_FIRST_READ)
+        .await
+        .unwrap();
+    let segment_id = head.meta.segment_id.clone();
+    let deleted: RoaringTreemap = [2u64, 5].into_iter().collect();
+    let input = SegmentInput {
+        segment: Arc::new(OpenSegment {
+            url: Arc::from(file.file_path()),
+            key,
+            size,
+            head,
+        }),
+        deleted: Some(Arc::new(deleted)),
+    };
+    let cache = BlockCache::new(1 << 20, None).unwrap();
+    let dir =
+        SnapshotDirectory::new(store, &cache, tokio::runtime::Handle::current(), &[input]).unwrap();
+
+    let meta: serde_json::Value =
+        serde_json::from_slice(&dir.atomic_read(Path::new("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["segments"][0]["segment_id"], segment_id);
+    assert_eq!(meta["segments"][0]["deletes"]["num_deleted_docs"], 2);
+    let del = format!(
+        "{segment_id}.{}.del",
+        meta["segments"][0]["deletes"]["opstamp"]
+    );
+    assert!(dir.exists(Path::new(&del)).unwrap());
+    assert!(
+        dir.exists(Path::new(&format!("{segment_id}.term")))
+            .unwrap()
+    );
+    assert!(!dir.exists(Path::new("other.term")).unwrap());
+
+    assert!(dir.open_write(Path::new("new.term")).is_err());
+    assert!(dir.atomic_write(Path::new("meta.json"), b"{}").is_err());
+    assert!(dir.delete(Path::new(&del)).is_err());
+    assert!(dir.get_file_handle(Path::new("other.term")).is_err());
+
+    // A DV position past the segment is refused when the directory is built.
+    let bad: RoaringTreemap = [30u64].into_iter().collect();
+    let again = SegmentInput {
+        segment: Arc::new(OpenSegment {
+            url: Arc::from(file.file_path()),
+            key: store.key_of(file.file_path()).unwrap().to_string(),
+            size,
+            head: SegmentHead::read(
+                store,
+                store.key_of(file.file_path()).unwrap(),
+                size,
+                DEFAULT_FIRST_READ,
+            )
+            .await
+            .unwrap(),
+        }),
+        deleted: Some(Arc::new(bad)),
+    };
+    let err = SnapshotDirectory::new(store, &cache, tokio::runtime::Handle::current(), &[again]);
+    assert!(matches!(err, Err(Error::Invalid(_))));
+}
+
+/// A `view_at` that opens segments no view holds yet must not panic when `refresh` prunes
+/// the shared maps at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn view_at_survives_concurrent_refresh() {
+    let f = Fixture::build(&[50, 40], None).await;
+    let reader = Arc::new(open(&f).await);
+    let mut snapshots = f.snapshots.clone();
+    for i in 0..50usize {
+        let extra = write_segment(&f.index, (0..5).map(|j| doc("race", i * 5 + j)).collect()).await;
+        let b = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
+        let table = b
+            .append(vec![extra.file.clone()], &batch(100 + i as u64))
+            .await
+            .unwrap();
+        let id = table.metadata().current_snapshot().unwrap().snapshot_id();
+        let (viewed, refreshed) = tokio::join!(reader.view_at(id), reader.refresh(),);
+        viewed.unwrap();
+        refreshed.unwrap();
+        // An older snapshot, whose segments the refresh may just have dropped.
+        let old = snapshots[i % snapshots.len()];
+        let (viewed, refreshed) = tokio::join!(reader.view_at(old), reader.refresh());
+        viewed.unwrap();
+        refreshed.unwrap();
+        snapshots.push(id);
+    }
+}

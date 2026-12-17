@@ -27,6 +27,7 @@ Java Iceberg's file-based (Hadoop) tables cannot read this layout. That is accep
 | `iceberg` | 0.11.0 (latest release) | Metadata, manifests, manifest lists, scan planning with deletes, Puffin, expire snapshots |
 | `tantivy` | 0.27.0, feature `quickwit` | Index, sstable term dictionary, async warm-up (`get_async`, `warm_postings`, `doc_async`) |
 | `tantivy-common` | 0.27.0 | `BitSet` for `.del` files |
+| `lru` | current | Block cache LRU |
 | `opendal` | 0.58 (`services-fs`, `services-s3`) | Range reads, conditional PUT (`if_match`, `if_not_exists`), delimited list, delete |
 | `roaring`, `crc32fast` | 0.11, 1 | Deletion vector bitmaps and framing |
 | `tokio`, `futures`, `serde_json`, `uuid`, `clap`, `flate2`, `arc-swap` | current | Runtime, CLI, input |
@@ -212,23 +213,26 @@ Memory (FR10, G12): the id map, the index heap, and merge buffers. It grows with
 ## Reader (`reader.rs`, `index/`, `query/`)
 
 **Open a view** of the head or of a snapshot id. Each operation pins one view for its whole run: a CLI run, a library `Reader::open`, or one server refresh.
-1. Round 1: GET `root.json`. Round 2: GET the metadata it names.
-2. `scan().snapshot_id(s).plan_files()` → tasks (segment path, size, `max_doc`, DV range). This is round 3 (manifest list) and round 4 (manifests, in parallel), through `FileIO` on the counted store.
-3. Round 5: a suffix GET per segment (footer, meta, hotcache) and a range GET per DV blob, all in parallel.
+1. Round 1: GET `root.json`. Round 2: GET the metadata it names. The table must have `spock.analyzer = default-v1`; another value or none is `Invalid`.
+2. Round 3: the manifest list. Round 4: the manifests, in parallel. Read the manifest entries directly, not through `plan_files`, because `FileScanTask` drops `split_offsets` → segment path, size, suffix start, DV range.
+3. Round 5: a range GET per segment from `split_offsets[0]` to the end (`first_read` bytes when absent), and a range GET per DV blob, all in parallel.
 4. `SnapshotDirectory`:
    - `meta.json` lists every segment, with `deletes = {num_deleted_docs, opstamp}` where a DV exists;
    - `<seg>.<opstamp>.del` comes from the DV;
    - every other path is a blob range in its segment file.
    - Writes are errors; the lock is a no-op; `watch` is empty.
-5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher.
+5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher. `Index::open` runs on `spawn_blocking`.
+- BM25 statistics (doc count, doc freq, token totals) count docs a DV deletes until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes; they equal an index of the live docs only after a merge leaves no DV.
 
 A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2).
 
 **Query (`query/search.rs`):** `QueryParser` over `title` and `body`, or an OpenSearch DSL query. Filters become `ConstScore(Term(attrs.k = v))` under `Must`.
 1. Collect the terms. Round 1: `get_async` for each term in each segment.
 2. Round 2: `warm_postings` (positions only for phrases).
-3. Sync `search` with `TopDocs`, served from cache.
+3. Sync `search` with `TopDocs` on `spawn_blocking`, served from cache; a read no warm-up covered blocks on the runtime handle (tests assert the sync step makes no request).
 4. Round 3: `doc_async` for the top k.
+
+The reader counts rounds with `Counters::count_rounds(n, step)`; a step served wholly from cache counts 0 rounds.
 
 **Get by id (`query/get.rs`):** the same three rounds with `_id`.
 

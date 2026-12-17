@@ -1,0 +1,265 @@
+//! Search over one snapshot: Tantivy query syntax over `title` and `body`, attribute filters,
+//! top `k` by BM25 with statistics over every segment.
+//!
+//! A query runs as round 1 (term blocks), round 2 (postings), one sync step that reads
+//! nothing, then round 3 (stored docs).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use futures::future::try_join_all;
+use serde_json::Value;
+use tantivy::collector::{Count, TopDocs};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery,
+};
+use tantivy::schema::{IndexRecordOption, Term, Value as _};
+use tantivy::{DocAddress, Index, Score, Searcher, TantivyDocument};
+
+use crate::format::schema::{Attr, SpockSchema};
+use crate::storage::Store;
+use crate::{Error, Result};
+
+/// Largest `k` a query may ask for (FR13).
+pub const MAX_K: usize = 1_000;
+
+/// An exact match on an attribute. The term has the type of the stored value: a string, an
+/// integer (`i64`, or `u64` above `i64::MAX`), a float or a bool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Filter {
+    pub key: String,
+    pub value: Attr,
+}
+
+/// A search: `q` in Tantivy query syntax (none means every doc), filters ANDed with it, and `k`.
+#[derive(Clone, Debug)]
+pub struct SearchRequest {
+    pub q: Option<String>,
+    pub filters: Vec<Filter>,
+    pub k: usize,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        SearchRequest {
+            q: None,
+            filters: vec![],
+            k: 10,
+        }
+    }
+}
+
+impl SearchRequest {
+    /// A request for the top `k` hits of `q`, with no filters.
+    pub fn new(q: &str, k: usize) -> SearchRequest {
+        SearchRequest {
+            q: Some(q.to_string()),
+            filters: vec![],
+            k,
+        }
+    }
+}
+
+/// One hit: the doc id, its score and the stored document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub id: String,
+    pub score: Score,
+    pub source: Value,
+}
+
+/// The top hits and the exact number of docs that match.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchResult {
+    pub total: u64,
+    pub hits: Vec<Hit>,
+}
+
+/// The Tantivy index, searcher and schema of one snapshot with at least one segment.
+#[derive(Clone)]
+pub struct SnapshotSearcher {
+    index: Index,
+    searcher: Searcher,
+    fields: SpockSchema,
+    store: Store,
+}
+
+/// The result of the sync step: the match count and the top hits, not yet loaded.
+#[derive(Debug)]
+pub struct Collected {
+    total: u64,
+    top: Vec<(Score, DocAddress)>,
+}
+
+/// A query whose terms are warmed: its synchronous step reads nothing.
+pub struct Warmed {
+    searcher: SnapshotSearcher,
+    query: Arc<dyn Query>,
+    k: usize,
+}
+
+impl SnapshotSearcher {
+    pub fn new(index: Index, searcher: Searcher, fields: SpockSchema, store: Store) -> Self {
+        SnapshotSearcher {
+            index,
+            searcher,
+            fields,
+            store,
+        }
+    }
+
+    /// Live docs in the snapshot.
+    pub fn num_docs(&self) -> u64 {
+        self.searcher.num_docs()
+    }
+
+    pub(crate) fn fields(&self) -> &SpockSchema {
+        &self.fields
+    }
+
+    /// The Tantivy query of a request.
+    pub fn query(&self, req: &SearchRequest) -> Result<Box<dyn Query>> {
+        if !(1..=MAX_K).contains(&req.k) {
+            return Err(Error::Invalid(format!("k must be 1..={MAX_K}: {}", req.k)));
+        }
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
+        if let Some(q) = req.q.as_deref().filter(|q| !q.trim().is_empty()) {
+            let parser =
+                QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.body]);
+            let parsed = parser
+                .parse_query(q)
+                .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
+            clauses.push((Occur::Must, parsed));
+        }
+        for f in &req.filters {
+            let term = filter_term(&self.fields, f)?;
+            let term_query = TermQuery::new(term, IndexRecordOption::Basic);
+            clauses.push((
+                Occur::Must,
+                Box::new(ConstScoreQuery::new(Box::new(term_query), 0.0)),
+            ));
+        }
+        Ok(match clauses.len() {
+            0 => Box::new(AllQuery),
+            1 => clauses.pop().expect("one clause").1,
+            _ => Box::new(BooleanQuery::new(clauses)),
+        })
+    }
+
+    /// Rounds 1 and 2: loads the term blocks and postings that `query` needs.
+    pub async fn warm(&self, query: Box<dyn Query>, k: usize) -> Result<Warmed> {
+        let mut wanted: BTreeMap<Term, bool> = BTreeMap::new();
+        query.query_terms(&mut |term, positions| {
+            *wanted.entry(term.clone()).or_default() |= positions;
+        });
+        let terms: Vec<_> = wanted.into_iter().collect();
+        let counters = self.store.counters();
+        if !terms.is_empty() {
+            let mut lookups = vec![];
+            for seg in self.searcher.segment_readers() {
+                for (term, positions) in &terms {
+                    let inverted = seg.inverted_index(term.field())?;
+                    lookups.push(async move {
+                        let found = inverted
+                            .terms()
+                            .get_async(term.serialized_value_bytes())
+                            .await?
+                            .is_some();
+                        Ok::<_, Error>(found.then_some((inverted, term, *positions)))
+                    });
+                }
+            }
+            let found: Vec<_> = counters
+                .count_rounds(1, try_join_all(lookups))
+                .await?
+                .into_iter()
+                .flatten()
+                .collect();
+            let postings = found
+                .iter()
+                .map(|(inv, term, positions)| inv.warm_postings(term, *positions));
+            counters.count_rounds(1, try_join_all(postings)).await?;
+        }
+        Ok(Warmed {
+            searcher: self.clone(),
+            query: Arc::from(query),
+            k,
+        })
+    }
+
+    /// Runs a whole search: both warm-up rounds, the sync step, then the docs.
+    pub async fn search(&self, req: &SearchRequest) -> Result<SearchResult> {
+        let warmed = self.warm(self.query(req)?, req.k).await?;
+        let collected = warmed.collect().await?;
+        warmed.hits(collected).await
+    }
+
+    fn hit(&self, score: Score, doc: &TantivyDocument) -> Result<Hit> {
+        let text = |f| doc.get_first(f).and_then(|v| v.as_str());
+        let bad = |what: &str| Error::Invalid(format!("stored document has no {what}"));
+        let id = text(self.fields.id).ok_or_else(|| bad("_id"))?;
+        let source = text(self.fields.source).ok_or_else(|| bad("_source"))?;
+        Ok(Hit {
+            id: id.to_string(),
+            score,
+            source: serde_json::from_str(source)?,
+        })
+    }
+}
+
+impl Warmed {
+    /// The sync step: top `k` and the exact match count. It runs on a blocking thread and
+    /// reads only what the warm-up loaded.
+    pub async fn collect(&self) -> Result<Collected> {
+        let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
+        let (total, top) = tokio::task::spawn_blocking(move || {
+            searcher.search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        Ok(Collected {
+            total: total as u64,
+            top,
+        })
+    }
+
+    /// Round 3: loads the stored documents of the top hits.
+    pub async fn hits(&self, collected: Collected) -> Result<SearchResult> {
+        let s = &self.searcher;
+        let fetch = try_join_all(collected.top.iter().map(|(score, addr)| async move {
+            let doc: TantivyDocument = s.searcher.doc_async(*addr).await?;
+            Ok::<_, Error>((*score, doc))
+        }));
+        let docs = s.store.counters().count_rounds(1, fetch).await?;
+        let hits = docs
+            .into_iter()
+            .map(|(score, doc)| s.hit(score, &doc))
+            .collect::<Result<_>>()?;
+        Ok(SearchResult {
+            total: collected.total,
+            hits,
+        })
+    }
+}
+
+/// The term of an attribute filter, typed like the stored value.
+fn filter_term(fields: &SpockSchema, f: &Filter) -> Result<Term> {
+    if f.key.is_empty() || f.key.contains('.') {
+        return Err(Error::Invalid(format!(
+            "filter key {:?} must be non-empty and have no '.'",
+            f.key
+        )));
+    }
+    let mut term = Term::from_field_json_path(fields.attrs, &f.key, false);
+    match &f.value {
+        Attr::Str(s) => term.append_type_and_str(s),
+        Attr::Bool(b) => term.append_type_and_fast_value(*b),
+        Attr::Num(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => term.append_type_and_fast_value(i),
+            (_, Some(u), _) => term.append_type_and_fast_value(u),
+            (_, _, Some(x)) => term.append_type_and_fast_value(x),
+            _ => return Err(Error::Invalid(format!("filter {}: bad number", f.key))),
+        },
+    }
+    Ok(term)
+}

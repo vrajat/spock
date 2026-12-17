@@ -1,0 +1,323 @@
+//! Shared fixtures for the reader tests: real segments on a temp `file://` root, snapshots
+//! built with `SnapshotBuilder`, and a one-index in-memory Tantivy reference.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use iceberg::spec::{DataFile, NestedField, PrimitiveType, Schema, Type};
+use iceberg::{Catalog, NamespaceIdent, TableCreation};
+use roaring::RoaringTreemap;
+use spock::catalog::{IndexRef, Root, SpockCatalog};
+use spock::format::schema::{self, ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, SpockSchema};
+use spock::format::segment::{self, BuildConfig};
+use spock::query::search::SearchResult;
+use spock::table::snapshot::{Batch, SnapshotBuilder};
+use tantivy::collector::{Count, TopDocs};
+use tantivy::directory::RamDirectory;
+use tantivy::query::QueryParser;
+use tantivy::schema::Value as _;
+use tantivy::{Index, TantivyDocument, Term};
+use tempfile::TempDir;
+
+fn table_schema() -> Schema {
+    let field = |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::String));
+    Schema::builder()
+        .with_fields(vec![
+            field(1, "id").into(),
+            field(2, "title").into(),
+            field(3, "body").into(),
+            field(4, "url").into(),
+        ])
+        .build()
+        .unwrap()
+}
+
+/// Creates index `ns/idx` under `dir` with the given table properties.
+pub async fn new_index_with(
+    dir: &TempDir,
+    properties: HashMap<String, String>,
+) -> (SpockCatalog, IndexRef) {
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let catalog = SpockCatalog::new(root.clone());
+    let creation = TableCreation::builder()
+        .name("idx".to_string())
+        .schema(table_schema())
+        .properties(properties)
+        .build();
+    catalog
+        .create_table(&NamespaceIdent::new("ns".into()), creation)
+        .await
+        .unwrap();
+    (catalog, root.namespace("ns").unwrap().index("idx").unwrap())
+}
+
+/// Creates an index that carries the `spock.analyzer` property.
+pub async fn new_index(dir: &TempDir) -> (SpockCatalog, IndexRef) {
+    let props = HashMap::from([(ANALYZER_PROPERTY.to_string(), ANALYZER_VERSION.to_string())]);
+    new_index_with(dir, props).await
+}
+
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// A deterministic doc: words `w0..w299` with a skewed frequency, 3-8 title words, 8-70 body
+/// words, and attributes of every type.
+pub fn doc(prefix: &str, i: usize) -> Doc {
+    let seed = prefix.bytes().fold(7u64, |h, b| mix(h ^ u64::from(b))) ^ i as u64;
+    let mut state = mix(seed);
+    let mut next = move || {
+        state = mix(state);
+        state
+    };
+    let mut words = |n: usize| -> String {
+        (0..n)
+            .map(|_| format!("w{}", (next() % 20) * (next() % 15) % 300))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let title_len = 3 + (mix(seed ^ 1) % 6) as usize;
+    let body_len = 8 + (mix(seed ^ 2) % 63) as usize;
+    let mut fields = BTreeMap::new();
+    fields.insert("group".to_string(), Attr::Str(format!("g{}", i % 5)));
+    fields.insert(
+        "n".to_string(),
+        Attr::Num(serde_json::Number::from(i as i64)),
+    );
+    fields.insert("flag".to_string(), Attr::Bool(i.is_multiple_of(2)));
+    fields.insert(
+        "price".to_string(),
+        Attr::Num(serde_json::Number::from_f64(i as f64 + 0.5).unwrap()),
+    );
+    if i.is_multiple_of(7) {
+        fields.insert(
+            "big".to_string(),
+            Attr::Num(serde_json::Number::from(u64::MAX - i as u64)),
+        );
+    }
+    Doc {
+        id: format!("{prefix}-{i}"),
+        title: words(title_len),
+        body: words(body_len),
+        url: Some(format!("https://example.org/{prefix}/{i}")),
+        fields,
+    }
+}
+
+pub fn docs(prefix: &str, n: usize) -> Vec<Doc> {
+    (0..n).map(|i| doc(prefix, i)).collect()
+}
+
+/// A written segment: its data file entry, its docs and each doc's Tantivy doc id.
+pub struct Seg {
+    pub file: DataFile,
+    pub docs: Vec<Doc>,
+    pub doc_ids: HashMap<String, u32>,
+}
+
+/// Builds and writes a real segment of `docs`.
+pub async fn write_segment(index: &IndexRef, docs: Vec<Doc>) -> Seg {
+    let built = segment::build_segment(docs.iter().cloned().map(Ok), &BuildConfig { heap_mib: 46 })
+        .unwrap();
+    let key = format!("{}data/{}.seg.puffin", index.prefix(), uuid::Uuid::new_v4());
+    let file = segment::write_segment(index.store(), &key, &built)
+        .await
+        .unwrap();
+    let file_entry = file.data_file(&index.store().url_of(&key)).unwrap();
+
+    // Tantivy doc ids are not insertion order, so read each doc's id back from the built index.
+    let local = Index::open_in_dir(built.path()).unwrap();
+    let s = SpockSchema::new();
+    let searcher = local.reader().unwrap().searcher();
+    let mut doc_ids = HashMap::new();
+    for reader in searcher.segment_readers() {
+        let store = reader.get_store_reader(1).unwrap();
+        for d in 0..reader.max_doc() {
+            let doc: TantivyDocument = store.get(d).unwrap();
+            let id = doc.get_first(s.id).unwrap().as_str().unwrap().to_string();
+            doc_ids.insert(id, d);
+        }
+    }
+    assert_eq!(doc_ids.len(), docs.len());
+    Seg {
+        file: file_entry,
+        docs,
+        doc_ids,
+    }
+}
+
+pub fn batch(id: u64) -> Batch {
+    Batch {
+        id,
+        upserts: 1,
+        deletes: 0,
+    }
+}
+
+/// Three segments appended one by one, then one Overwrite that deletes docs in each.
+pub struct Fixture {
+    pub dir: TempDir,
+    pub catalog: SpockCatalog,
+    pub index: IndexRef,
+    pub segs: Vec<Seg>,
+    pub deleted: HashSet<String>,
+    /// Snapshot ids in commit order.
+    pub snapshots: Vec<i64>,
+}
+
+impl Fixture {
+    /// `sizes` docs per segment; with `delete_every = Some(k)`, every k-th doc of each
+    /// segment is deleted in a last Overwrite.
+    pub async fn build(sizes: &[usize], delete_every: Option<usize>) -> Fixture {
+        let dir = TempDir::new().unwrap();
+        let (catalog, index) = new_index(&dir).await;
+        let mut segs = vec![];
+        let mut snapshots = vec![];
+        for (n, size) in sizes.iter().enumerate() {
+            let seg = write_segment(&index, docs(&format!("s{n}"), *size)).await;
+            let table = SnapshotBuilder::new(&catalog, &index)
+                .await
+                .unwrap()
+                .append(vec![seg.file.clone()], &batch(n as u64 + 1))
+                .await
+                .unwrap();
+            snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());
+            segs.push(seg);
+        }
+        let mut deleted = HashSet::new();
+        if let Some(k) = delete_every {
+            let mut dvs = BTreeMap::new();
+            for seg in &segs {
+                let mut bits = RoaringTreemap::new();
+                for d in seg.docs.iter().step_by(k) {
+                    bits.insert(u64::from(seg.doc_ids[&d.id]));
+                    deleted.insert(d.id.clone());
+                }
+                dvs.insert(seg.file.file_path().to_string(), bits);
+            }
+            let table = SnapshotBuilder::new(&catalog, &index)
+                .await
+                .unwrap()
+                .overwrite(vec![], dvs, &batch(sizes.len() as u64 + 1))
+                .await
+                .unwrap();
+            snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());
+        }
+        Fixture {
+            dir,
+            catalog,
+            index,
+            segs,
+            deleted,
+            snapshots,
+        }
+    }
+
+    pub fn all_docs(&self) -> Vec<&Doc> {
+        self.segs.iter().flat_map(|s| &s.docs).collect()
+    }
+
+    pub fn live_docs(&self) -> Vec<&Doc> {
+        let mut docs = self.all_docs();
+        docs.retain(|d| !self.deleted.contains(&d.id));
+        docs
+    }
+}
+
+/// One in-memory Tantivy index: the reference that spock must match.
+pub struct Reference {
+    index: Index,
+    fields: SpockSchema,
+}
+
+impl Reference {
+    /// Indexes `docs` in one writer, then deletes the ids in `deleted` (no merge, so the
+    /// statistics count deleted docs as Tantivy's do for unmerged segments).
+    pub fn new(docs: &[&Doc], deleted: &HashSet<String>) -> Reference {
+        let fields = SpockSchema::new();
+        let index = Index::create(
+            RamDirectory::create(),
+            fields.schema.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        schema::register_analyzer(&index);
+        let mut w = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        for d in docs {
+            w.add_document(fields.document(d)).unwrap();
+        }
+        for id in deleted {
+            w.delete_term(Term::from_field_text(fields.id, id));
+        }
+        w.commit().unwrap();
+        Reference { index, fields }
+    }
+
+    /// Top `k` (id, score) and the match count for a query string.
+    pub fn search(&self, q: &str, k: usize) -> (Vec<(String, f32)>, usize) {
+        let searcher = self.index.reader().unwrap().searcher();
+        let parser = QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.body]);
+        let query = parser.parse_query(q).unwrap();
+        let (total, top) = searcher
+            .search(&query, &(Count, TopDocs::with_limit(k).order_by_score()))
+            .unwrap();
+        let hits = top
+            .into_iter()
+            .map(|(score, addr)| {
+                let doc: TantivyDocument = searcher.doc(addr).unwrap();
+                let id = doc.get_first(self.fields.id).unwrap().as_str().unwrap();
+                (id.to_string(), score)
+            })
+            .collect();
+        (hits, total)
+    }
+}
+
+/// (id, score) pairs of a result.
+pub fn scored(r: &SearchResult) -> Vec<(String, f32)> {
+    r.hits.iter().map(|h| (h.id.clone(), h.score)).collect()
+}
+
+/// Queries that exercise terms, OR, AND, NOT, phrases, fields and misses.
+pub const QUERIES: &[&str] = &[
+    "w1",
+    "w3 w7",
+    "w2 w5 w11",
+    "w0 OR w9 OR w13",
+    "w1 AND w2",
+    "w5 -w1",
+    "\"w1 w2\"",
+    "\"w3 w4 w5\"",
+    "title:w4",
+    "body:w6 title:w2",
+    "w19 w18 w17 w16 w15",
+    "w100 w101 w102",
+    "nothingmatchesthis",
+    "w7 w7 w7",
+    "w14 AND (w3 OR w8)",
+];
+
+/// Asserts `got` (the top k) is the reference ranking up to ties: the scores agree rank by
+/// rank, and every hit has that score in `full`, the reference's whole result.
+pub fn assert_same_ranking(got: &[(String, f32)], full: &[(String, f32)], k: usize, what: &str) {
+    let close = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+    assert_eq!(got.len(), full.len().min(k), "{what}: hit count");
+    let scores: HashMap<_, _> = full.iter().map(|(id, s)| (id.as_str(), *s)).collect();
+    for (rank, (id, score)) in got.iter().enumerate() {
+        assert!(
+            close(*score, full[rank].1),
+            "{what}: score at rank {rank}: {score} vs {}",
+            full[rank].1
+        );
+        let want = scores
+            .get(id.as_str())
+            .unwrap_or_else(|| panic!("{what}: {id} is no match"));
+        assert!(
+            close(*score, *want),
+            "{what}: {id} scores {score}, the reference says {want}"
+        );
+    }
+}

@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures::future::try_join_all;
 use iceberg::spec::{
     DataContentType, DataFile, MAIN_BRANCH, ManifestContentType, ManifestEntryRef, ManifestFile,
-    ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, Snapshot,
+    ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotRef,
     SnapshotReference, SnapshotRetention, Summary,
 };
 use iceberg::table::Table;
@@ -34,6 +35,16 @@ pub struct DvRef {
     pub path: String,
     pub offset: i64,
     pub len: i64,
+}
+
+/// A live segment of a snapshot: its file, where the suffix starts, and its current DV.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSegment {
+    pub path: String,
+    pub size: u64,
+    /// `split_offsets[0]` of the data file: where the segment's suffix starts.
+    pub suffix_start: Option<u64>,
+    pub dv: Option<DvRef>,
 }
 
 /// One base manifest and its live entries.
@@ -80,7 +91,14 @@ impl<'a> SnapshotBuilder<'a> {
 
     /// Live segments of the base and their current DV.
     pub async fn live(&self) -> Result<BTreeMap<String, Option<DvRef>>> {
-        Ok(live_map(&self.base().await?))
+        let Some(snapshot) = self.table.metadata().current_snapshot() else {
+            return Ok(BTreeMap::new());
+        };
+        Ok(live_segments_at(&self.table, snapshot)
+            .await?
+            .into_iter()
+            .map(|s| (s.path, s.dv))
+            .collect())
     }
 
     /// Adds `segments` (data file entries from `SegmentFile::data_file`) in a new manifest.
@@ -188,22 +206,7 @@ impl<'a> SnapshotBuilder<'a> {
         let Some(snapshot) = self.table.metadata().current_snapshot() else {
             return Ok(vec![]);
         };
-        let list = self.table.manifest_list_reader(snapshot).load().await?;
-        let mut out = vec![];
-        for file in list.entries() {
-            let manifest = self.table.manifest_reader().read(file).await?;
-            let entries = manifest
-                .entries()
-                .iter()
-                .filter(|e| e.is_alive())
-                .cloned()
-                .collect();
-            out.push(BaseManifest {
-                file: file.clone(),
-                entries,
-            });
-        }
-        Ok(out)
+        load_manifests(&self.table, snapshot).await
     }
 
     /// Keeps the delete manifests as they are when nothing changes; otherwise writes one
@@ -344,6 +347,64 @@ impl<'a> SnapshotBuilder<'a> {
             .metadata;
         self.catalog.commit(self.index, &self.head, metadata).await
     }
+}
+
+/// The manifest list of `snapshot` (one round), then its manifests in parallel (one round).
+async fn load_manifests(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<BaseManifest>> {
+    let list = table.manifest_list_reader(snapshot).load().await?;
+    try_join_all(list.entries().iter().map(|file| async move {
+        let manifest = table.manifest_reader().read(file).await?;
+        let entries = manifest
+            .entries()
+            .iter()
+            .filter(|e| e.is_alive())
+            .cloned()
+            .collect();
+        Ok::<_, Error>(BaseManifest {
+            file: file.clone(),
+            entries,
+        })
+    }))
+    .await
+}
+
+/// The live segments of `snapshot` with their DVs. A DV without a blob range is `Invalid`.
+pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<LiveSegment>> {
+    let base = load_manifests(table, snapshot).await?;
+    let dvs = dvs_by_segment(&base);
+    base.iter()
+        .flat_map(|m| &m.entries)
+        .filter(|e| e.data_file().content_type() == DataContentType::Data)
+        .map(|e| {
+            let f = e.data_file();
+            let path = f.file_path().to_string();
+            let dv = match dvs.get(&path) {
+                None => None,
+                Some(d) => {
+                    let d = d.data_file();
+                    let (Some(offset), Some(len)) = (d.content_offset(), d.content_size_in_bytes())
+                    else {
+                        return Err(Error::Invalid(format!("{} has no DV range", d.file_path())));
+                    };
+                    Some(DvRef {
+                        path: d.file_path().to_string(),
+                        offset,
+                        len,
+                    })
+                }
+            };
+            let suffix_start = f
+                .split_offsets()
+                .and_then(|o| o.first())
+                .and_then(|o| u64::try_from(*o).ok());
+            Ok(LiveSegment {
+                path,
+                size: f.file_size_in_bytes(),
+                suffix_start,
+                dv,
+            })
+        })
+        .collect()
 }
 
 fn split(base: Vec<BaseManifest>) -> (Vec<BaseManifest>, Vec<BaseManifest>) {

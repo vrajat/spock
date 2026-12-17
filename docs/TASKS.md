@@ -52,11 +52,12 @@ Every task is done when, besides its own checks:
   - `next_row_id` advances by the added docs;
   - a Replace whose merged segments' DVs changed since the merge read them is refused with `Stale`.
 
-### P1.5 Reader: snapshot directory, query, get
+### P1.5 Reader: snapshot directory, query, get (built and reviewed together with P1.7)
 - **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json` and `.del`), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
 - **Files:** `src/index/directory.rs`, `src/query/{search,get}.rs`, `src/reader.rs`, `tests/reader.rs`.
 - **Done when** tests show that:
-  - 3 segments with DVs give the same top 10 and scores as one in-memory Tantivy index over the live docs (G16 initial case);
+  - 3 segments give the same top 10 and scores as one in-memory Tantivy index over the same docs (G16 initial case);
+  - 3 segments with DVs give the same top 10 and scores as one in-memory Tantivy index over the same docs with the same docs deleted and not merged, and the same matching docs as an index of the live docs only;
   - deleted docs never appear;
   - a view pinned to an old snapshot is unchanged by later commits.
 - **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
@@ -77,7 +78,7 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.4:** `overwrite` refuses DV positions ≥ the segment's `record_count`; test it.
 - **Deferred from P1.4:** `overwrite` returns `Stale` (not `Invalid`) for a segment that is no longer live, so the rebase can tell a concurrent merge from a bug.
 
-### P1.7 Cold-read path
+### P1.7 Cold-read path (built and reviewed together with P1.5)
 - **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
 - **Files:** `src/index/{directory,cache}.rs`, `src/query/search.rs`, `src/reader.rs`, `tests/cold.rs`.
 - **Done when** tests show that:
@@ -86,15 +87,16 @@ Every task is done when, besides its own checks:
   - a following reader switches to a new snapshot within `reload_secs` while a request in flight finishes on the old one.
 - **Deferred from P1.3:** turn fieldnorms off for `_id` and `attrs` (only `title`/`body` need them); about 3.5 B/doc today makes the suffix exceed 1 MiB above about 300k docs.
 
-### P1.8 Maintainer: merge
+### P1.8 Maintainer: merge (built and reviewed together with P1.9)
 - **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict; uses `SnapshotBuilder::live()` to pick segments and passes the `merged → DV` map it applied to `replace`.
 - **Files:** `src/maintainer/merge.rs`, `tests/merge.rs`.
 - **Done when** tests show that:
-  - after a merge, top 10 and scores equal the single-index reference exactly (G16 merged case);
+  - after a merge that leaves no DV, top 10 and scores equal one in-memory index over the live docs exactly (G16 merged case);
   - a writer committing during a merge loses nothing (AC7);
   - deleted docs are gone from the merged segment.
+- **Deferred from P1.7:** a merge leaves deleted docs counted in the statistics of unmerged segments; compare with the live-docs reference only when no DV remains.
 
-### P1.9 Maintainer: expire and gc
+### P1.9 Maintainer: expire and gc (built and reviewed together with P1.8)
 - **Does:** expire through `SpockCatalog`, reachability, deletion of unreachable files, and gc over a LIST with grace.
 - **Files:** `src/maintainer/{expire,gc}.rs`, `tests/expire.rs`.
 - **Done when** tests show that:
@@ -130,6 +132,7 @@ Every task is done when, besides its own checks:
   - an index outside the namespace returns 404;
   - `cargo build` without the feature pulls in no axum.
 - **Deferred from P1.2:** `_doc` and `_search` responses flatten `_source` back to `{title, body, url, ...fields}` so `_bulk` input round-trips.
+- **Deferred from P1.7:** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
 
 ### P2.4 Bench harness
 - **Does:**
@@ -140,6 +143,8 @@ Every task is done when, besides its own checks:
 - **Files:** `src/bench/*.rs`, `src/bin/spock-bench.rs`, `tests/bench_smoke.rs`.
 - **Done when** a smoke run on a 2,000-doc fixture writes every phase, and a rerun with the same run id skips them all.
 - **Deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
+- **Deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
+- **Deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
 
 ### P2.5 EC2 runner
 - **Does:** scripts to start a same-region spot box, build, run `spock-bench` phase by phase, sync results to S3 after each phase, resume after an interruption, and clean up.
