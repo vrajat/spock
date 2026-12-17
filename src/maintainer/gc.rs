@@ -1,7 +1,7 @@
 //! Gc: LIST the index prefix and delete what no kept snapshot reaches once it is older than
 //! the grace period. This removes the orphans of failed or lost writers and committers.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
@@ -53,12 +53,16 @@ pub async fn gc(index: &IndexRef, config: &GcConfig) -> Result<GcReport> {
         deleted: vec![],
         young: 0,
     };
-    for key in list_all(index).await? {
+    for (key, listed) in list_all(index).await? {
         if keep.contains(&key) {
             continue;
         }
-        // Without a modification time the object is never deleted.
-        let modified = store.stat(&key).await?.and_then(|m| m.last_modified_ms);
+        // The LIST entry carries the modification time where the store gives one; otherwise a
+        // HEAD does. Without a modification time the object is never deleted.
+        let modified = match listed {
+            Some(ms) => Some(ms),
+            None => store.stat(&key).await?.and_then(|m| m.last_modified_ms),
+        };
         match modified {
             Some(ms) if now - ms > config.grace.as_millis() as i64 => {
                 store.delete(&key).await?;
@@ -70,17 +74,18 @@ pub async fn gc(index: &IndexRef, config: &GcConfig) -> Result<GcReport> {
     Ok(report)
 }
 
-/// Every object key under the index prefix, by delimited LISTs down the prefixes.
-async fn list_all(index: &IndexRef) -> Result<BTreeSet<String>> {
+/// Every object key under the index prefix with its last-modified time if the LIST gave it,
+/// by delimited LISTs down the prefixes.
+async fn list_all(index: &IndexRef) -> Result<BTreeMap<String, Option<i64>>> {
     let store = index.store();
-    let mut keys = BTreeSet::new();
+    let mut keys = BTreeMap::new();
     let mut todo = vec![index.prefix()];
     while let Some(prefix) = todo.pop() {
         for entry in store.list(&prefix).await? {
             if entry.is_dir {
                 todo.push(entry.key);
             } else {
-                keys.insert(entry.key);
+                keys.insert(entry.key, entry.last_modified_ms);
             }
         }
     }

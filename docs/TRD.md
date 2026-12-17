@@ -58,8 +58,12 @@ Consequences:
 - No external row mapping may rely on doc order (#12). spock maps nothing outside the segment: DV positions come from Tantivy doc ids directly.
 - The crate's DV codec is private, so spock writes and reads the DV framing itself (#6, #8).
 - `FileIO` has no `list`, so gc and namespace listing go through opendal.
-- **Conditional writes in opendal 0.58** (checked in source, not yet against S3):
+- **Conditional writes in opendal 0.58** (checked in source and against MinIO; the run on real S3 waits for the P2.5 EC2 box):
   - The `s3` service supports `write_with_if_match` (it sends `If-Match` on PUT) and `write_with_if_not_exists`.
+  - The PUT's `Metadata` carries the new ETag, and a GET through `op.reader` carries the object's ETag in `Reader::metadata()`: root reads and swaps need no HEAD.
+  - A failed condition is `ConditionNotMatch` for 412 and 409 (S3 answers 409 while another write to the key is in flight); spock maps both to `Conflict` on a CAS and `AlreadyExists` on a create.
+  - `Store::writer` sets a chunk size of 8 MiB (`MULTIPART_CHUNK_BYTES`) on S3, so a segment goes up as a multipart upload; a smaller object is one PUT.
+  - With `default-features = false` opendal installs no HTTP client: `Store::open` calls `opendal::install_default()` for `s3://` roots. Region and credentials come from the standard AWS chain; `SPOCK_S3_ENDPOINT` overrides the endpoint (MinIO), and buckets are addressed path-style.
   - The `fs` service supports only `if_not_exists`, so spock adds its own local CAS (below).
 
 ## Repo layout (root of vrajat/spock)
@@ -207,7 +211,7 @@ docs/
 7. **On `Conflict` or `Stale`** (a merge removed a resolved segment): go back to step 2, at most `max_attempts` (32) times, then `Conflict`.
    - If its last batch id is now ≥ ours unless forced, exit with code 3 ("lost race").
    - Otherwise repeat steps 3, 5 (DVs only) and 6; the new segment is reused.
-8. **On any other commit error:** read the root again. If the head's metadata holds this attempt's snapshot id, the commit won (success). If the root did not move, the error stands. Otherwise go to the conflict step.
+8. **On any other commit error:** read the root again. If the head's metadata holds this attempt's snapshot id, the commit won (success). If the root did not move, wait `RECHECK_DELAY` (1 s) and read it once more, because a timed-out conditional PUT can land late; if it still has not moved, the error stands. Otherwise go to the conflict step. The merge's Replace commit settles the same way (`table/settle.rs`). Residual case: a PUT that lands after the second read. The writer then reports an error for an applied batch, and a rerun is refused as `Invalid` by the batch id (`--force` skips the check).
 9. Files of a failed or lost run are orphans for `gc`.
 
 Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the resolve view's block cache (`resolve_cache_mib`, default 32) and one line of at most `max_line_bytes`. It grows with the batch's distinct ids, not with document sizes or the index size. Test: a whole load peaks at ≤ `heap_mib` + 25% (G12).
@@ -273,7 +277,7 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 **Implementation notes:**
 - Merge: rounds of at most 10 within `heap_mib`; the merged doc count must equal the sum of `max_doc` minus deleted docs; with deletes, Tantivy estimates token totals from fieldnorms (see Reader). `Stale` deletes the uploaded merged segment first; at most 5 attempts and 32 commits per attempt; any other error leaves the upload to gc.
 - Expire: when nothing expires the commit has no updates; `SpockCatalog::update` checks the requirements and returns the base table without writing a metadata file or moving the root. The crate caps the metadata log at `write.metadata.previous-versions-max` (default 100); files that drop off the log leave `reach` and are deleted.
-- Gc: last-modified comes from a HEAD on each unreachable key; a key without one is kept. `grace` must exceed the longest time from any writer's or merge's upload to its commit.
+- Gc: last-modified comes from the LIST entry (`Store::list`) when the store returns it, else from a HEAD on the unreachable key; a key with neither is kept. On S3, Last-Modified of a multipart object is the time the upload completes, not when it started, and has one-second resolution. `grace` must exceed the longest time from any writer's or merge's upload to its commit: a segment uploaded but not yet committed looks unreachable.
 
 ## Concurrency
 

@@ -114,9 +114,10 @@ Every task is done when, besides its own checks:
 - **Done when:**
   - the P1.10 flow passes on a real S3 prefix with the same results as `file://` (AC9);
   - a two-writer race on S3 gives one `Conflict` (412).
-- **Deferred from P1.6:** a timed-out conditional PUT can land after the writer re-read the root; the writer then reports the original error for an applied batch (a rerun is refused as `Invalid`). Document it or poll the root once more.
-- **Deferred from P1.8:** settle an unclear merge commit error by reading the root for the Replace snapshot id, as the writer does.
-- **Deferred from P1.9:** gc takes last-modified from LIST entries where available instead of a HEAD per key; check S3 Last-Modified for multipart objects and that `grace` covers upload-to-commit.
+- **Real S3:** `tests/s3.rs` passes against MinIO; the run on real S3 is pending the P2.5 EC2 box.
+- **Deferred from P1.6 (done):** `settle` re-reads an unmoved root once more after 1 s; the residual case is in the TRD.
+- **Deferred from P1.8 (done):** the merge's Replace commit settles an unclear error through the shared `table::settle` (test: `a_lost_commit_response_is_settled_as_committed`).
+- **Deferred from P1.9 (done):** gc uses the LIST entry's last-modified and falls back to a HEAD; the TRD notes S3's multipart Last-Modified and that `grace` must exceed upload-to-commit.
 
 ### P2.2 OpenSearch query DSL in the library
 - **Does:** `query/opensearch.rs` (request parsing, translation, response types, error shapes); `query --dsl <file>`.
@@ -144,6 +145,7 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.4:** add standard summary totals (`added-data-files`, `total-records`, `total-delete-files`) if bench or external tools need them.
 - **Deferred from P1.7:** per-object coalescing of each round's range reads (merge ranges within 64 KiB, one GET per segment file per round), plus in-flight block dedupe, so GETs per round are bounded by the segments touched (G2 ≤ 20 GETs); choose `BLOCK` (64 KiB today, 16 KiB or 4 KiB-aligned exact ranges) from bytes per query (G2 ≤ 2 MiB).
 - **Deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
+- **Deferred from P2.1:** a multipart upload counts as one PUT, but it is at least 3 S3 requests (initiate, parts, complete); count the parts.
 - **Deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
 - **Deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact.
 

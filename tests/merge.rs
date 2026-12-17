@@ -371,3 +371,30 @@ async fn a_writer_whose_segment_is_merged_away_rebases() {
         assert_eq!(docs[&format!("a-{i}")]["fields"]["version"], want);
     }
 }
+
+/// Deferred from P1.8: a merge whose Replace commit landed but whose response was lost settles by
+/// reading the root, reports success and does not merge again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_commit_response_is_settled_as_committed() {
+    let (dir, index) = new_index().await;
+    load(&index, dir.path(), 1, &upserts("a", 20, "v1")).await;
+    load(&index, dir.path(), 2, &upserts("b", 20, "v1")).await;
+    let report = Merger::new(
+        &index,
+        MergeConfig {
+            failpoint: Some(Failpoint::fail(Step::MergeAfterCommit)),
+            ..merge_config()
+        },
+    )
+    .merge()
+    .await
+    .unwrap();
+    assert_eq!((report.merged.len(), report.live_docs), (2, 40));
+    assert_eq!(report.attempts, 1);
+    assert_eq!(live(&index).await.len(), 1);
+    assert_eq!(state(&index).await.len(), 40);
+
+    let again = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert!(again.merged.is_empty(), "the merge was not applied twice");
+    assert_eq!(live(&index).await.len(), 1);
+}

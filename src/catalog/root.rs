@@ -13,7 +13,7 @@ pub struct Pointer {
     pub metadata_location: String,
 }
 
-/// What a CAS compares against: the `version` on fs roots, the ETag on S3 (P2.1).
+/// What a CAS compares against: the `version` on fs roots, the ETag on S3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
     Version(u64),
@@ -49,14 +49,20 @@ impl RootFile {
 
     /// Reads the head (one GET), or `None` if the index does not exist.
     pub async fn read(&self) -> Result<Option<Head>> {
-        self.require_local()?;
-        let bytes = match self.store.read(&self.key).await {
-            Ok(b) => b,
+        let (bytes, etag) = match self.store.read_with_etag(&self.key).await {
+            Ok(r) => r,
             Err(Error::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
         let pointer: Pointer = serde_json::from_slice(&bytes)?;
-        let tag = Tag::Version(pointer.version);
+        let tag =
+            if self.is_local() {
+                Tag::Version(pointer.version)
+            } else {
+                Tag::ETag(etag.ok_or_else(|| {
+                    Error::Invalid(format!("{}: the GET returned no ETag", self.key))
+                })?)
+            };
         Ok(Some(Head { pointer, tag }))
     }
 
@@ -66,24 +72,62 @@ impl RootFile {
             version: 0,
             metadata_location,
         };
-        self.swap(None, pointer).await
+        if self.is_local() {
+            return self.swap_local(None, pointer).await;
+        }
+        let bytes = Bytes::from(serde_json::to_vec(&pointer)?);
+        let etag = self.store.write_if_not_exists(&self.key, bytes).await?;
+        self.head_after_put(pointer, etag).await
     }
 
     /// Moves the root from `base` to `metadata_location` (`If-Match`); `Conflict` on a lost race.
     pub async fn cas(&self, base: &Head, metadata_location: String) -> Result<Head> {
-        let Tag::Version(version) = base.tag else {
-            return Err(Error::Invalid("an ETag on a file:// root".into()));
-        };
         let pointer = Pointer {
             version: base.pointer.version + 1,
             metadata_location,
         };
-        self.swap(Some(version), pointer).await
+        match (&base.tag, self.is_local()) {
+            (Tag::Version(version), true) => self.swap_local(Some(*version), pointer).await,
+            (Tag::ETag(etag), false) => {
+                let bytes = Bytes::from(serde_json::to_vec(&pointer)?);
+                let new = self.store.write_if_match(&self.key, bytes, etag).await?;
+                self.head_after_put(pointer, new).await
+            }
+            _ => Err(Error::Invalid(format!(
+                "{:?} does not fit the root at {}",
+                base.tag,
+                self.store.url()
+            ))),
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        self.store.local_root().is_some()
+    }
+
+    /// The head after a PUT that won: the ETag of the PUT response, or if the store gave
+    /// none, of a GET of the root, used only if that GET returns this very pointer (its
+    /// metadata location is unique). Otherwise an error, which callers settle by snapshot id.
+    async fn head_after_put(&self, pointer: Pointer, etag: Option<String>) -> Result<Head> {
+        if let Some(etag) = etag {
+            return Ok(Head {
+                pointer,
+                tag: Tag::ETag(etag),
+            });
+        }
+        match self.read().await? {
+            Some(head) if head.pointer == pointer => Ok(head),
+            _ => Err(Error::Invalid(format!(
+                "{}: no ETag after the PUT",
+                self.key
+            ))),
+        }
     }
 
     /// Writes `pointer` through the local CAS, counting its root read and write.
-    async fn swap(&self, base: Option<u64>, pointer: Pointer) -> Result<Head> {
-        let dir = self.require_local()?.join(&self.key);
+    async fn swap_local(&self, base: Option<u64>, pointer: Pointer) -> Result<Head> {
+        let root = self.store.local_root().expect("a local store");
+        let dir = root.join(&self.key);
         let dir = dir.parent().expect("root key has a parent").to_path_buf();
         let bytes = Bytes::from(serde_json::to_vec(&pointer)?);
         let io = tokio::task::spawn_blocking(move || local_cas::swap(&dir, base, &bytes))
@@ -94,11 +138,5 @@ impl RootFile {
         counters.record(Kind::Put, io.written_bytes);
         let tag = Tag::Version(pointer.version);
         Ok(Head { pointer, tag })
-    }
-
-    fn require_local(&self) -> Result<&std::path::Path> {
-        self.store
-            .local_root()
-            .ok_or_else(|| Error::Unsupported("root CAS on object stores (P2.1)".into()))
     }
 }

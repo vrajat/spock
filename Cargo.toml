@@ -27,7 +27,7 @@ flate2 = "1"
 futures = "0.3"
 iceberg = "0.11.0"
 lru = "0.18"
-opendal = { version = "0.58", default-features = false, features = ["services-fs"] }
+opendal = { version = "0.58", default-features = false, features = ["services-fs", "services-s3", "http-transport-reqwest"] }
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,7 +35,7 @@ tantivy-common = "0.27.0"
 tantivy = { version = "0.27.0", features = ["quickwit"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", "io-util", "time"] }
 typetag = "0.2"
 uuid = { version = "1", features = ["v4"] }
 

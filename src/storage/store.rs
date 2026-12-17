@@ -124,12 +124,22 @@ pub struct ObjectMeta {
     pub last_modified_ms: Option<i64>,
 }
 
-/// One entry of a delimited LIST: a key, and whether it is a common prefix ("directory").
+/// One entry of a delimited LIST: a key, whether it is a common prefix ("directory"), and
+/// the last-modified time when the LIST returns it (S3 does for objects; a prefix has none).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListEntry {
     pub key: String,
     pub is_dir: bool,
+    pub last_modified_ms: Option<i64>,
 }
+
+/// Size of the parts of a multipart upload on S3: large segments go up in parts of this size
+/// (S3 needs at least 5 MiB per part, and allows 10,000 parts, so 8 MiB reaches 80 GB).
+pub const MULTIPART_CHUNK_BYTES: usize = 8 << 20;
+
+/// Environment variable that points the S3 client at another endpoint (MinIO, for example).
+/// The client addresses buckets path-style, as MinIO needs.
+pub const S3_ENDPOINT_ENV: &str = "SPOCK_S3_ENDPOINT";
 
 /// A counted opendal store for one root URL. Keys are relative to the root; cloning is cheap.
 #[derive(Clone, Debug)]
@@ -146,14 +156,17 @@ struct Inner {
 }
 
 impl Store {
-    /// Opens the store for a root URL. Only `file://` roots exist so far; `s3://` comes in P2.1.
+    /// Opens the store for a root URL: `file:///abs/path` or `s3://bucket/prefix`.
+    /// S3 takes its region and credentials from the environment (the standard AWS chain,
+    /// so an instance role works without configuration) and an optional endpoint from
+    /// [`S3_ENDPOINT_ENV`].
     pub fn open(url: &str) -> Result<Store> {
         let url = url.trim_end_matches('/');
         if let Some(path) = url.strip_prefix("file://") {
             return Self::open_fs(url, Path::new(path));
         }
-        if url.starts_with("s3://") {
-            return Err(Error::Unsupported(format!("s3 roots: {url}")));
+        if let Some(rest) = url.strip_prefix("s3://") {
+            return Self::open_s3(url, rest);
         }
         Err(Error::Invalid(format!(
             "root URL must be file:// or s3://: {url}"
@@ -176,6 +189,31 @@ impl Store {
                 op,
                 url: url.to_string(),
                 local_root: Some(path.to_path_buf()),
+                counters: Counters::default(),
+            }),
+        })
+    }
+
+    /// `rest` is `bucket` or `bucket/prefix`; opening makes no request.
+    fn open_s3(url: &str, rest: &str) -> Result<Store> {
+        // The HTTP client is not installed by default without opendal's auto-registration.
+        opendal::install_default();
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        if bucket.is_empty() {
+            return Err(Error::Invalid(format!("s3 root without a bucket: {url}")));
+        }
+        let mut builder = opendal::services::S3::default()
+            .bucket(bucket)
+            .root(&format!("/{prefix}"));
+        // opendal addresses buckets path-style unless told otherwise, as MinIO needs.
+        if let Ok(endpoint) = std::env::var(S3_ENDPOINT_ENV) {
+            builder = builder.endpoint(&endpoint);
+        }
+        Ok(Store {
+            inner: Arc::new(Inner {
+                op: Operator::new(builder)?,
+                url: url.to_string(),
+                local_root: None,
                 counters: Counters::default(),
             }),
         })
@@ -219,6 +257,20 @@ impl Store {
         Ok(res.map_err(|e| not_found(e, key))?.to_bytes())
     }
 
+    /// Reads a whole object and its ETag from the same GET (`None` where the store has no ETags).
+    pub async fn read_with_etag(&self, key: &str) -> Result<(Bytes, Option<String>)> {
+        let res = self.get_with_etag(key).await;
+        self.record(Kind::Get, res.as_ref().map_or(0, |(b, _)| b.len() as u64));
+        res.map_err(|e| not_found(e, key))
+    }
+
+    async fn get_with_etag(&self, key: &str) -> opendal::Result<(Bytes, Option<String>)> {
+        let reader = self.inner.op.reader(key).await?;
+        let bytes = reader.read(..).await?.to_bytes();
+        let etag = reader.metadata().and_then(|m| m.etag()).map(str::to_string);
+        Ok((bytes, etag))
+    }
+
     /// Reads a byte range of an object (range GET).
     pub async fn read_range(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
         let res = self.inner.op.read_with(key).range(range).await;
@@ -256,9 +308,11 @@ impl Store {
         Ok(())
     }
 
-    /// PUT with `If-None-Match: *`; `AlreadyExists` if the key exists.
+    /// PUT with `If-None-Match: *`; `AlreadyExists` if the key exists. Returns the new
+    /// object's ETag if the store gives one. S3 answers an existing object with 412, or 409
+    /// while another write to the key is in flight; both mean it exists.
     /// On fs roots this is an O_EXCL create written in place, so readers can see a partial file: create roots through `local_cas`.
-    pub async fn write_if_not_exists(&self, key: &str, bytes: Bytes) -> Result<()> {
+    pub async fn write_if_not_exists(&self, key: &str, bytes: Bytes) -> Result<Option<String>> {
         let n = bytes.len() as u64;
         let res = self
             .inner
@@ -268,7 +322,7 @@ impl Store {
             .await;
         self.record(Kind::Put, n);
         match res {
-            Ok(_) => Ok(()),
+            Ok(meta) => Ok(meta.etag().map(str::to_string)),
             Err(e) if e.kind() == ErrorKind::ConditionNotMatch => {
                 Err(Error::AlreadyExists(key.to_string()))
             }
@@ -276,23 +330,34 @@ impl Store {
         }
     }
 
-    /// PUT with `If-Match: <etag>`; `Conflict` if the object changed. Not supported on fs.
-    pub async fn write_if_match(&self, key: &str, bytes: Bytes, etag: &str) -> Result<()> {
+    /// PUT with `If-Match: <etag>`; `Conflict` if the object changed. Returns the new
+    /// object's ETag if the store gives one. Not supported on fs.
+    pub async fn write_if_match(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        etag: &str,
+    ) -> Result<Option<String>> {
         let n = bytes.len() as u64;
         let res = self.inner.op.write_with(key, bytes).if_match(etag).await;
         self.record(Kind::Put, n);
         match res {
-            Ok(_) => Ok(()),
+            Ok(meta) => Ok(meta.etag().map(str::to_string)),
             Err(e) if e.kind() == ErrorKind::ConditionNotMatch => Err(Error::Conflict),
             Err(e) => Err(e.into()),
         }
     }
 
-    /// A streaming writer; the whole upload counts as one PUT when it closes.
+    /// A streaming writer; the whole upload counts as one PUT when it closes. On S3 the
+    /// upload is multipart in parts of [`MULTIPART_CHUNK_BYTES`] (a small object is one PUT).
     pub async fn writer(&self, key: &str) -> Result<StoreWriter> {
+        let mut writer = self.inner.op.writer_with(key);
+        if self.local_root().is_none() {
+            writer = writer.chunk(MULTIPART_CHUNK_BYTES);
+        }
         Ok(StoreWriter {
             store: self.clone(),
-            writer: self.inner.op.writer(key).await?,
+            writer: writer.await?,
             written: 0,
         })
     }
@@ -311,6 +376,10 @@ impl Store {
             .filter(|e| e.path() != prefix && e.path() != "/")
             .map(|e| ListEntry {
                 is_dir: e.metadata().is_dir(),
+                last_modified_ms: e
+                    .metadata()
+                    .last_modified()
+                    .map(|t| t.into_inner().as_millisecond()),
                 key: e.path().to_string(),
             })
             .collect())

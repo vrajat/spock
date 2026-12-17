@@ -18,6 +18,7 @@ use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
 use crate::index::directory::{DELETE_OPSTAMP, alive_file};
+use crate::table::settle::settle;
 use crate::table::snapshot::{DvRef, LiveSegment, SnapshotBuilder};
 use crate::writer::{Failpoint, Step};
 use crate::{Error, Result};
@@ -142,9 +143,7 @@ impl Merger {
                 .map_err(join_error)?;
             let url = store.url_of(&key);
             let data_file = file.data_file(&url)?;
-            if let Some(fp) = &self.config.failpoint {
-                fp.hit(Step::MergeBeforeCommit).await?;
-            }
+            self.hit(Step::MergeBeforeCommit).await?;
             match self.commit(builder, &picked.map, Some(&data_file)).await {
                 Ok(snapshot_id) => {
                     return Ok(MergeReport {
@@ -167,7 +166,9 @@ impl Merger {
     }
 
     /// Commits the Replace on `builder`'s head; after `Conflict`, on each new head with the
-    /// same map. Returns the snapshot id.
+    /// same map. An unclear error is settled by reading the root for this snapshot id, as the
+    /// writer does: found means committed, an unmoved root means the error stands, another
+    /// commit means a rebase. Returns the snapshot id.
     async fn commit(
         &self,
         mut builder: SnapshotBuilder<'_>,
@@ -176,19 +177,38 @@ impl Merger {
     ) -> Result<i64> {
         for _ in 0..self.config.max_commit_attempts {
             let id = builder.snapshot_id();
+            let base_location = builder.table().metadata_location().map(String::from);
             let result = match file {
                 Some(f) => builder.replace(map, f.clone()).await,
                 None => builder.reclaim(map).await,
             };
+            let result = match result {
+                Ok(_) => self.hit(Step::MergeAfterCommit).await,
+                Err(e) => Err(e),
+            };
             match result {
-                Ok(_) => return Ok(id),
-                Err(Error::Conflict) => {
+                Ok(()) => return Ok(id),
+                Err(e @ Error::Stale(_)) => return Err(e),
+                Err(e) => {
+                    if settle(&self.catalog, &self.index, e, base_location.as_deref(), id)
+                        .await?
+                        .is_some()
+                    {
+                        return Ok(id);
+                    }
                     builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
                 }
-                Err(e) => return Err(e),
             }
         }
         Err(Error::Conflict)
+    }
+
+    /// Acts on the failpoint if it is set for `step` and has not fired.
+    async fn hit(&self, step: Step) -> Result<()> {
+        match &self.config.failpoint {
+            Some(fp) => fp.hit(step).await,
+            None => Ok(()),
+        }
     }
 
     /// Picks the segments to merge, or `None` when there is nothing to do: one

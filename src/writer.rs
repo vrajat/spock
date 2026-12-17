@@ -23,6 +23,7 @@ use crate::format::segment::{self, BuildConfig};
 use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
 use crate::ingest::plan::{OpKind, Plan};
 use crate::reader::{Reader, ReaderConfig, View};
+use crate::table::settle::settle;
 use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder};
 use crate::{Error, Result};
 
@@ -48,6 +49,8 @@ pub enum Step {
     AfterCommit,
     /// A merge, after its segment is uploaded and right before its Replace commit.
     MergeBeforeCommit,
+    /// After a merge's successful commit, as if the response was lost: the error is unclear.
+    MergeAfterCommit,
 }
 
 /// What a [`Failpoint`] does when its step is reached.
@@ -304,10 +307,15 @@ impl Writer {
                 Err(e) => Err(e),
             };
             if let Err(e) = result
-                && self
-                    .settle(e, base_location.as_deref(), snapshot_id)
-                    .await?
-                    .is_none()
+                && settle(
+                    &self.catalog,
+                    &self.index,
+                    e,
+                    base_location.as_deref(),
+                    snapshot_id,
+                )
+                .await?
+                .is_none()
             {
                 continue;
             }
@@ -418,32 +426,6 @@ impl Writer {
             file: file.data_file(&url)?,
             url,
         })
-    }
-
-    /// After a failed commit: `Conflict` and `Stale` mean redo. Any other error may hide a
-    /// commit that won, so the root is read again: the commit won if this commit's snapshot id is in
-    /// the head's metadata (`Some`), the root did not move (the error stands), or another commit
-    /// won (redo).
-    async fn settle(
-        &self,
-        error: Error,
-        base_location: Option<&str>,
-        snapshot_id: i64,
-    ) -> Result<Option<Table>> {
-        if matches!(error, Error::Conflict | Error::Stale(_)) {
-            return Ok(None);
-        }
-        let Ok(Some(head)) = self.index.root_file().read().await else {
-            return Err(error);
-        };
-        if Some(head.pointer.metadata_location.as_str()) == base_location {
-            return Err(error);
-        }
-        let Ok(table) = self.catalog.table_at(&self.index, &head).await else {
-            return Err(error);
-        };
-        let ours = table.metadata().snapshot_by_id(snapshot_id).is_some();
-        Ok(ours.then_some(table))
     }
 
     /// Acts on the failpoint if it is set for `step` and has not fired.
