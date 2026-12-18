@@ -6,7 +6,7 @@ spock makes the following assumptions:
 
 * Documents are ingested in batches, every 15 minutes or less often.
 * Readers are ephemeral and scale with the workload.
-* The index size is unbounded.
+* The index size is unbounded. The benchmarks test one size: 1M documents, about 1 GB.
 
 Benchmarks on a POC (1M documents, W1M, on S3) show that:
 
