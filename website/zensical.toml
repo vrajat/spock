@@ -1,6 +1,7 @@
 [project]
 site_name = "spock"
-site_description = "Full-text search on Apache Iceberg and Tantivy: each index is one Iceberg v3 table on S3 or local disk, with no catalog service. A proof of concept."
+site_url = "https://spock.vrajat.com"
+site_description = "A proof of concept that explores the cost of serving a slow-changing search index: full-text search where each index is one Apache Iceberg table of Tantivy segments on S3."
 docs_dir = "docs"
 site_dir = "site"
 repo_url = "https://github.com/vrajat/spock"
