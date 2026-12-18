@@ -1,0 +1,38 @@
+<div class="pct">
+<svg viewBox="0 0 760 348" role="img" aria-label="Queries per second by number of reader processes, every query reads from S3" xmlns="http://www.w3.org/2000/svg">
+<title>Queries per second by number of reader processes, every query reads from S3</title><desc>1 readers: 12.6 queries/s; 2 readers: 25.1 queries/s; 4 readers: 49.3 queries/s; 8 readers: 99.7 queries/s; 16 readers: 197.6 queries/s. Dashed line: perfect scaling from one reader.</desc>
+<line class="grid" x1="70" x2="690" y1="296.0" y2="296.0"/>
+<text class="tick" x="60" y="300.0" text-anchor="end">0</text>
+<line class="grid" x1="70" x2="690" y1="244.0" y2="244.0"/>
+<text class="tick" x="60" y="248.0" text-anchor="end">50</text>
+<line class="grid" x1="70" x2="690" y1="192.0" y2="192.0"/>
+<text class="tick" x="60" y="196.0" text-anchor="end">100</text>
+<line class="grid" x1="70" x2="690" y1="140.0" y2="140.0"/>
+<text class="tick" x="60" y="144.0" text-anchor="end">150</text>
+<line class="grid" x1="70" x2="690" y1="88.0" y2="88.0"/>
+<text class="tick" x="60" y="92.0" text-anchor="end">200</text>
+<line class="grid" x1="70" x2="690" y1="36.0" y2="36.0"/>
+<text class="tick" x="60" y="40.0" text-anchor="end">250</text>
+<text class="tick unit" x="60" y="22" text-anchor="end">queries/s</text>
+<text class="tick" x="70.0" y="314" text-anchor="middle">0</text>
+<text class="tick" x="108.8" y="314" text-anchor="middle">1</text>
+<text class="tick" x="147.5" y="314" text-anchor="middle">2</text>
+<text class="tick" x="225.0" y="314" text-anchor="middle">4</text>
+<text class="tick" x="380.0" y="314" text-anchor="middle">8</text>
+<text class="tick" x="690.0" y="314" text-anchor="middle">16</text>
+<text class="tick unit" x="380.0" y="332" text-anchor="middle">reader processes</text>
+<polyline class="ideal" points="108.8,282.9 147.5,269.9 225.0,243.7 380.0,191.4 690.0,86.9"/>
+<polyline class="measured" points="108.8,282.9 147.5,269.9 225.0,244.7 380.0,192.3 690.0,90.5"/>
+<circle class="dot p50" cx="108.8" cy="282.9" r="5.5"><title>1 readers · 12.6 queries/s (1.00x), p50 78.1 ms, CPU 1%</title></circle>
+<text class="val" x="108.8" y="270.9" text-anchor="middle">13</text>
+<circle class="dot p50" cx="147.5" cy="269.9" r="5.5"><title>2 readers · 25.1 queries/s (2.00x), p50 80.4 ms, CPU 4%</title></circle>
+<text class="val" x="147.5" y="257.9" text-anchor="middle">25</text>
+<circle class="dot p50" cx="225.0" cy="244.7" r="5.5"><title>4 readers · 49.3 queries/s (3.92x), p50 82.2 ms, CPU 9%</title></circle>
+<text class="val" x="225.0" y="232.7" text-anchor="middle">49</text>
+<circle class="dot p50" cx="380.0" cy="192.3" r="5.5"><title>8 readers · 99.7 queries/s (7.93x), p50 82.1 ms, CPU 18%</title></circle>
+<text class="val" x="380.0" y="180.3" text-anchor="middle">100</text>
+<circle class="dot p50" cx="690.0" cy="90.5" r="5.5"><title>16 readers · 197.6 queries/s (15.72x), p50 82.8 ms, CPU 39%</title></circle>
+<text class="val" x="690.0" y="78.5" text-anchor="middle">198</text>
+<circle class="dot p50" cx="70" cy="338" r="5"/><text class="legend" x="81" y="342">measured</text>
+<line class="ideal" x1="170" x2="198" y1="338" y2="338"/><text class="legend" x="204" y="342">perfect scaling (readers x one reader)</text>
+</svg></div>

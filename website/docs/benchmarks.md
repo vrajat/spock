@@ -1,8 +1,10 @@
 # Benchmarks
 
-> On S3, a fresh process opens a 1M-document index and answers its first query in 326 ms (p50). A warm reader with a disk cache answers in 2.0 ms (p50) with no S3 requests. The initial load and the change batches finish inside their targets. 15 of the 17 goals are met or measured on S3. The two that are not are G5 (warm queries on local disk) and G12 (writer memory on PMC).
+All results are from one W1M run (1M documents) on S3, from one m6gd.xlarge box (arm64, 4 vCPU) in the same region as the bucket. They show where the design stands, not what production would do.
 
-These numbers come from one run on one small machine (m6gd.xlarge, arm64, on-demand, same region as the bucket) with dataset W1M. They show where the design stands, not what production would do. The real-S3 tests in `tests/s3.rs` passed 4 of 4 on the box. PMC and the concurrent-readers experiment have not run.
+* 16 of the 18 goals are met or measured. G5 (warm queries on local disk) and G12 (writer memory on PMC) are pending.
+* The real-S3 tests in `tests/s3.rs` passed 4 of 4 on the box.
+* The second dataset, PMC, has not run.
 
 The charts show p50, p90 and p99 per row. Each dot is labelled with its value. Hover a dot for its row and value. The axis is logarithmic when the values span more than 10x.
 
@@ -72,6 +74,7 @@ All results are on S3 (EC2).
 | G15 | Latency vs segments (1, 2, 5, 10) | measured | cold p50 370–381 ms; warm p50 2.0–4.5 ms; GETs 16.9–68.9 | <span class="badge">MEASURED</span> |
 | G16 | Parity with one Tantivy index | 100% / ≥ 0.9 / 100% | 1.000 / 0.979 / 1.000, 0 count mismatches | <span class="badge good">MET</span> |
 | G17 | Readers during loads and merges | 0 errors, 0 mixed | 0, 0 ([Do reads scale?](scale.md)) | <span class="badge good">MET</span> |
+| G18 | Reader processes against one index (1 to 16) | measured | S3: 197.6 queries/s at 16 (15.7×), p50 78–83 ms, 0 errors; warm: about 1,300 queries/s, CPU bound ([Do reads scale?](scale.md)) | <span class="badge">MEASURED</span> |
 
 Status: <span class="badge good">MET</span> within target, <span class="badge warn">PENDING</span> no result yet or only partly run, <span class="badge">MEASURED</span> no target, the value is the result.
 
@@ -108,7 +111,7 @@ Status: <span class="badge good">MET</span> within target, <span class="badge wa
     ### Goal table
 
     !!! abstract "Status: run in progress"
-        Of 17 goals, 15 are met or measured on S3 (all but G5 and G12). G12 waits for PMC (it is met on W1M), and G5 has a cold result on local disk only (warm not run).
+        Of 18 goals, 16 are met or measured on S3 (all but G5 and G12). G12 waits for PMC (it is met on W1M), and G5 has a cold result on local disk only (warm not run).
 
     Status badges: <span class="badge good">MET</span> within target, <span class="badge warn">PENDING</span> no result yet or being rerun, <span class="badge">MEASURED</span> no target, the value is the result.
 

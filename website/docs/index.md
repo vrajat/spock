@@ -30,7 +30,7 @@ Benchmarks on a POC (1M documents, W1M, on S3) show that:
 
 </div>
 
-I have not yet measured how throughput changes as readers are added.
+Adding readers scales: 16 reader processes on S3 answered 15.7 times as many queries per second as one, with the same latency. See [Do reads scale?](scale.md).
 
 ## Architecture
 

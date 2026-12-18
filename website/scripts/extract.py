@@ -4,7 +4,7 @@
 Usage: python3 scripts/extract.py <bench-out-dir> [<out.json>]
 
 <bench-out-dir> holds cold.json, warm.json and segments.json from one spock-bench
-run. Only the percentiles and counts the site draws are kept.
+run, and scale.json if the scale phase ran. Only the percentiles and counts the site draws are kept.
 """
 import json, sys, pathlib
 
@@ -49,6 +49,29 @@ def main():
             for c in seg["counts"]
         ],
     }
+    if (d / "scale.json").exists():
+        sc = load(d, "scale")
+        data["scale"] = {
+            "cpus": sc["cpus"],
+            "window_secs": sc["window_secs"],
+            "modes": {
+                mode: [
+                    {
+                        "readers": st["readers"],
+                        "qps": st["qps"],
+                        "speedup": st["speedup_vs_1_reader"],
+                        "ms": pct(st["latency_ms"]),
+                        "gets_per_s": st["gets_per_s"],
+                        "mb_per_s": st["bytes_per_s"] / 1e6,
+                        "cpu_busy": st["box_cpu_busy_fraction"],
+                        "errors": st["errors"],
+                        "throttles": st["throttles"],
+                    }
+                    for st in v["steps"]
+                ]
+                for mode, v in sc["modes"].items()
+            },
+        }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=1) + "\n")
     print("wrote", out.name)

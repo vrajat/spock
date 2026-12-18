@@ -96,3 +96,7 @@
 .md-typeset .grid.cards > ul > li { padding: 0.7em 0.9em; }
 .md-typeset .grid.cards > ul > li > p { margin: 0; line-height: 1.45; }
 .stat { font-size: 1.9em; line-height: 1.1; margin-bottom: 0.15em; }
+
+/* Throughput charts (scripts/charts.py throughput) */
+.pct .measured { fill: none; stroke: var(--p50); stroke-width: 2.5; }
+.pct .ideal { fill: none; stroke: currentColor; stroke-opacity: 0.45; stroke-width: 1.5; stroke-dasharray: 5 4; }
