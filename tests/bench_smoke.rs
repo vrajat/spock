@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_spock-bench");
 const DOCS: usize = 2_000;
-const PHASES: [&str; 12] = [
+const PHASES: [&str; 13] = [
     "load",
     "change-1",
     "change-10",
@@ -23,6 +23,7 @@ const PHASES: [&str; 12] = [
     "race",
     "storage",
     "scale",
+    "inflight",
 ];
 
 fn bench(data: &Path, root: &Path, out: &Path, run: &str, phases: &str) -> Output {
@@ -69,6 +70,7 @@ fn bench(data: &Path, root: &Path, out: &Path, run: &str, phases: &str) -> Outpu
             "--scale-modes",
             "s3,warm",
         ])
+        .args(["--inflight", "1,4"])
         .output()
         .unwrap()
 }
@@ -220,6 +222,35 @@ fn every_phase_writes_a_file_and_a_rerun_skips_them() {
                 > 0.0
         );
         assert!(goal(&scale, &format!("G18.{mode}.n2.p50_ms"))["met"].is_null());
+    }
+
+    let inflight = read(&dir.join("inflight.json"));
+    assert_eq!(inflight["metrics"]["sweep"], "list", "{inflight}");
+    for mode in ["s3", "warm"] {
+        let m = &inflight["metrics"]["modes"][mode];
+        assert_eq!(m["stop_reason"], "list", "{inflight}");
+        assert!(m["saturation_at_stop"]["looks_saturated"].is_array());
+        let steps = m["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2, "{inflight}");
+        for (step, c) in steps.iter().zip([1u64, 4]) {
+            assert_eq!(step["readers"], 1);
+            assert_eq!(step["concurrency"], c);
+            assert!(step["qps"].as_f64().unwrap() > 0.0, "{mode} c{c}: {step}");
+            assert_eq!(step["errors"], 0, "{mode} c{c}: {step}");
+            assert_eq!(step["children"].as_array().unwrap().len(), 1);
+            assert!(step["latency_ms"]["p99"].as_f64().unwrap() > 0.0);
+            assert!(step["gets_per_s"].is_number() && step["bytes_per_s"].is_number());
+            assert!(step["cache"]["memory_hits"].is_number());
+            assert!(step["saturation"].is_object());
+        }
+        assert!(steps[1]["speedup_vs_c1"].is_number());
+        assert!(
+            goal(&inflight, &format!("G18.inflight.{mode}.c4.qps"))["value"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(goal(&inflight, &format!("G18.inflight.{mode}.c4.errors"))["met"].is_null());
     }
 
     // The rerun skips every phase and changes no file.

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use spock::bench::{self, Options, probe, scale};
+use spock::bench::{self, Options, inflight, probe, scale};
 
 #[derive(Parser)]
 #[command(name = "spock-bench", version, subcommand_negates_reqs = true)]
@@ -41,7 +41,7 @@ struct RunArgs {
     #[arg(long)]
     queries: Option<PathBuf>,
     /// Comma list of phases or `all`: load, change-1, change-10, merge, cold, warm, get,
-    /// segments, parity, race, storage, scale.
+    /// segments, parity, race, storage, scale, inflight.
     #[arg(long, default_value = "all")]
     phases: String,
     /// Output directory; phase files go to `<out>/<run>/`.
@@ -101,6 +101,17 @@ struct RunArgs {
     /// Modes of the scale phase: s3 (16 MiB cache, no disk tier), warm (own pre-warmed disk tier).
     #[arg(long, value_delimiter = ',', default_value = "s3,warm")]
     scale_modes: Vec<String>,
+    /// Queries in flight per reader in the inflight phase: `auto` doubles from 1 until a limit
+    /// is reached; a comma list (`1,4,16`) runs exactly those levels.
+    #[arg(long, default_value = "auto")]
+    inflight: String,
+    /// Highest in-flight count of `--inflight auto`.
+    #[arg(long, default_value_t = 4096)]
+    inflight_max: usize,
+    /// Cost guard of `--inflight auto`: stop before a step whose projected GETs (the previous
+    /// step's GETs/s x seconds x 2) exceed this.
+    #[arg(long, default_value_t = 3_000_000)]
+    inflight_max_gets: u64,
     /// Runs one phase in this process (the runner uses it for its child processes).
     #[arg(long, hide = true)]
     only: Option<String>,
@@ -152,6 +163,8 @@ enum Command {
         cache_mib: usize,
         #[arg(long)]
         disk_cache: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
         #[arg(long)]
         secs: u64,
         #[arg(long)]
@@ -163,8 +176,22 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Built by hand so the blocking pool has room for thousands of queries in flight.
+    match tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(bench::MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(run_main()),
+        Err(e) => {
+            eprintln!("spock-bench: runtime: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(Command::Fixture { out, docs }) = &cli.command {
         return match bench::fixture::make_data(out, *docs) {
@@ -205,6 +232,7 @@ async fn main() -> ExitCode {
         readers,
         cache_mib,
         disk_cache,
+        concurrency,
         secs,
         ready,
         go,
@@ -220,13 +248,16 @@ async fn main() -> ExitCode {
             readers,
             cache_mib,
             disk_cache,
+            concurrency,
             secs,
             ready,
             go,
             out,
         };
         return match scale::run_reader(&args).await {
-            Ok(()) => ExitCode::SUCCESS,
+            // The result file is written; do not wait for queries or blocking tasks that are
+            // still running past the window end.
+            Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("spock-bench scale-reader: {e}");
                 ExitCode::FAILURE
@@ -234,6 +265,13 @@ async fn main() -> ExitCode {
         };
     }
     let a = cli.run;
+    let inflight_levels = match inflight::parse_levels(&a.inflight) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("spock-bench: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = Options {
         root: a.root.expect("required"),
         namespace: a.namespace,
@@ -259,6 +297,9 @@ async fn main() -> ExitCode {
         scale_readers: a.scale_readers,
         scale_secs: a.scale_secs,
         scale_modes: a.scale_modes,
+        inflight: inflight_levels,
+        inflight_max: a.inflight_max,
+        inflight_max_gets: a.inflight_max_gets,
         exe: std::env::current_exe().unwrap_or_else(|_| "spock-bench".into()),
     };
     match bench::run(&opts, &a.phases, a.only.as_deref()).await {

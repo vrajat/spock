@@ -4,9 +4,13 @@
 //! tier; `warm`: its own pre-warmed disk tier) and per reader count N, the runner spawns N
 //! `scale-reader` children, releases them together at an absolute start time, lets each run its
 //! queries in a closed loop for the window, and merges their results.
+//!
+//! The same child and runner machinery serves the `inflight` phase (see `inflight.rs`): one
+//! child process with `--concurrency` C tasks, all sharing one `Reader`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -39,6 +43,9 @@ pub struct ReaderArgs {
     pub readers: usize,
     pub cache_mib: usize,
     pub disk_cache: Option<PathBuf>,
+    /// Queries in flight inside this process: that many tasks share the one `Reader`. Task `i`
+    /// starts at this reader's offset plus `i * len / concurrency`.
+    pub concurrency: usize,
     pub secs: u64,
     /// Written once the reader is open.
     pub ready: PathBuf,
@@ -68,6 +75,13 @@ pub struct ChildResult {
     pub peak_rss_bytes: u64,
     pub peak_held_bytes: u64,
     pub cache: String,
+    /// Block cache lookups during the window: memory hits, disk hits, blocks fetched.
+    #[serde(default)]
+    pub cache_memory_hits: u64,
+    #[serde(default)]
+    pub cache_disk_hits: u64,
+    #[serde(default)]
+    pub cache_fetched: u64,
 }
 
 fn now_ms() -> u64 {
@@ -81,13 +95,102 @@ fn is_throttle(msg: &str) -> bool {
     m.contains("slowdown") || m.contains("ratelimited") || m.contains("status: 503")
 }
 
-async fn sleep_until_ms(t: u64) {
+pub(crate) async fn sleep_until_ms(t: u64) {
     loop {
         let now = now_ms();
         if now >= t {
             return;
         }
         tokio::time::sleep(Duration::from_millis((t - now).min(20))).await;
+    }
+}
+
+/// What one query task of a reader measured.
+#[derive(Default)]
+struct Worker {
+    queries: u64,
+    skipped: u64,
+    errors: u64,
+    throttles: u64,
+    error_samples: Vec<String>,
+    lat_us: Vec<u32>,
+}
+
+impl Worker {
+    fn merge(&mut self, o: Worker) {
+        self.queries += o.queries;
+        self.skipped += o.skipped;
+        self.errors += o.errors;
+        self.throttles += o.throttles;
+        for m in o.error_samples {
+            if self.error_samples.len() < ERROR_SAMPLES {
+                self.error_samples.push(m);
+            }
+        }
+        self.lat_us.extend(o.lat_us);
+    }
+}
+
+/// One closed loop: queries one at a time from offset `at` until the window end `end` (unix
+/// ms). A query that completes after the end is not counted.
+async fn worker(reader: &Reader, queries: &[Query], mut at: usize, end: u64) -> Result<Worker> {
+    let len = queries.len();
+    let mut r = Worker::default();
+    while now_ms() < end {
+        let q = &queries[at % len];
+        at += 1;
+        let t = Instant::now();
+        // A query still running at the window end is dropped, not waited for.
+        let req = SearchRequest::new(&q.q, q.top_k);
+        let res = tokio::select! {
+            r = reader.search(&req) => r,
+            () = sleep_until_ms(end) => break,
+        };
+        if now_ms() >= end {
+            break;
+        }
+        match res {
+            Ok(_) => {
+                r.queries += 1;
+                r.lat_us
+                    .push(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+            }
+            Err(Error::Invalid(m)) if m.starts_with("query ") => {
+                r.skipped += 1;
+                if r.queries == 0 && r.skipped >= len as u64 {
+                    return Err(Error::Invalid(
+                        "scale-reader: every query is rejected".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                let m = e.to_string();
+                r.errors += 1;
+                if is_throttle(&m) {
+                    r.throttles += 1;
+                }
+                if r.error_samples.len() < ERROR_SAMPLES {
+                    r.error_samples.push(m);
+                }
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// Raises the soft limit on open files to the hard limit: thousands of queries in flight hold
+/// thousands of connections.
+fn raise_fd_limit() {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid rlimit; setrlimit only reads it.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            lim.rlim_cur = lim.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
     }
 }
 
@@ -126,50 +229,64 @@ pub async fn run_reader(a: &ReaderArgs) -> Result<()> {
     let end = start + a.secs * 1000;
     let counters = index.store().counters();
     let len = queries.len();
-    let mut at = a.reader * len / a.readers.max(1);
-    let mut r = ChildResult {
-        reader: a.reader,
-        ..ChildResult::default()
-    };
+    let base = a.reader * len / a.readers.max(1);
+    let c = a.concurrency.max(1);
+    if c > 64 {
+        raise_fd_limit();
+    }
+    let reader = Arc::new(reader);
+    let queries = Arc::new(queries);
     sleep_until_ms(start).await;
     let before = counters.snapshot();
-    while now_ms() < end {
-        let q = &queries[at % len];
-        at += 1;
-        let t = Instant::now();
-        match reader.search(&SearchRequest::new(&q.q, q.top_k)).await {
-            Ok(_) => {
-                r.queries += 1;
-                r.lat_us
-                    .push(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
-            }
-            Err(Error::Invalid(m)) if m.starts_with("query ") => {
-                r.skipped += 1;
-                if r.queries == 0 && r.skipped >= len as u64 {
-                    return Err(Error::Invalid(
-                        "scale-reader: every query is rejected".into(),
-                    ));
-                }
-            }
-            Err(e) => {
-                let m = e.to_string();
-                r.errors += 1;
-                if is_throttle(&m) {
-                    r.throttles += 1;
-                }
-                if r.error_samples.len() < ERROR_SAMPLES {
-                    r.error_samples.push(m);
-                }
+    let cache_before = reader.cache_stats();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..c {
+        let (reader, queries) = (reader.clone(), queries.clone());
+        let at = base + i * len / c;
+        tasks.spawn(async move { worker(&reader, &queries, at, end).await });
+    }
+    // The store counters and cache stats are read at the window end, while queries that are
+    // still in flight finish unmeasured.
+    let at_end = async {
+        sleep_until_ms(end).await;
+        (counters.snapshot(), reader.cache_stats())
+    };
+    let collect = async {
+        let mut merged = Worker::default();
+        let mut failed = None;
+        while let Some(done) = tasks.join_next().await {
+            match done {
+                Ok(Ok(w)) => merged.merge(w),
+                Ok(Err(e)) => failed = Some(e),
+                Err(e) => failed = Some(Error::Invalid(format!("scale-reader task: {e}"))),
             }
         }
+        (merged, failed)
+    };
+    let ((io_end, cache_end), (w, failed)) = tokio::join!(at_end, collect);
+    if let Some(e) = failed {
+        return Err(e);
     }
-    let io = counters.snapshot().since(&before);
+    let mut r = ChildResult {
+        reader: a.reader,
+        queries: w.queries,
+        skipped: w.skipped,
+        errors: w.errors,
+        throttles: w.throttles,
+        error_samples: w.error_samples,
+        lat_us: w.lat_us,
+        ..ChildResult::default()
+    };
+    let io = io_end.since(&before);
     r.gets = report::gets(&io);
     r.bytes_read = report::bytes_read(&io);
     r.io = io_json(&io);
+    r.cache_memory_hits = cache_end.memory_hits - cache_before.memory_hits;
+    r.cache_disk_hits = cache_end.disk_hits - cache_before.disk_hits;
+    r.cache_fetched = cache_end.fetched - cache_before.fetched;
     r.peak_rss_bytes = report::peak_rss_bytes();
     r.peak_held_bytes = report::peak_held_bytes();
-    r.cache = format!("{:?}", reader.cache_stats());
+    r.cache = format!("{cache_end:?}");
     report::write_atomic(&a.out, &serde_json::to_value(&r)?)?;
     Ok(())
 }
@@ -192,6 +309,9 @@ pub struct Step {
     pub skipped: u64,
     pub peak_rss_bytes_max: u64,
     pub peak_held_bytes_max: u64,
+    pub cache_memory_hits: u64,
+    pub cache_disk_hits: u64,
+    pub cache_fetched: u64,
 }
 
 /// Merges the children of a step: latencies over all queries of all readers.
@@ -233,6 +353,9 @@ pub fn aggregate(children: &[ChildResult], secs: f64) -> Step {
             .map(|c| c.peak_held_bytes)
             .max()
             .unwrap_or(0),
+        cache_memory_hits: children.iter().map(|c| c.cache_memory_hits).sum(),
+        cache_disk_hits: children.iter().map(|c| c.cache_disk_hits).sum(),
+        cache_fetched: children.iter().map(|c| c.cache_fetched).sum(),
     }
 }
 
@@ -293,24 +416,27 @@ fn kill_all(children: &mut [Child]) {
     }
 }
 
-/// One step: N children, one start barrier, one window.
-async fn step(
+/// One step: `n` children of `concurrency` queries in flight each, one start barrier, one
+/// window. `tag` names the scratch directory (`scale` or `inflight`).
+pub(crate) async fn step(
     opts: &Options,
+    tag: &str,
     mode: &str,
     n: usize,
+    concurrency: usize,
     qfile: &Path,
     warm_base: Option<&Path>,
 ) -> Result<(Step, Value)> {
-    let dir = scratch(opts, &format!("scale-{mode}-{n}"))?;
-    let res = step_in(opts, mode, n, qfile, warm_base, &dir).await;
+    let dir = scratch(opts, &format!("{tag}-{mode}-{n}-{concurrency}"))?;
+    let res = step_in(opts, n, concurrency, qfile, warm_base, &dir).await;
     super::clean(&dir);
     res
 }
 
 async fn step_in(
     opts: &Options,
-    mode: &str,
     n: usize,
+    concurrency: usize,
     qfile: &Path,
     warm_base: Option<&Path>,
     dir: &Path,
@@ -325,7 +451,7 @@ async fn step_in(
                 link_dir(base, &d)?;
                 (opts.warm_cache_mib, Some(d))
             }
-            None => (S3_CACHE_MIB, None),
+            None => (S3_CACHE_MIB + concurrency.saturating_sub(1), None),
         });
     }
     let mut children: Vec<Child> = vec![];
@@ -337,6 +463,7 @@ async fn step_in(
             .arg(qfile)
             .args(["--reader", &i.to_string(), "--readers", &n.to_string()])
             .args(["--cache-mib", &cache_mib.to_string()])
+            .args(["--concurrency", &concurrency.to_string()])
             .args(["--secs", &secs.to_string()])
             .arg("--ready")
             .arg(dir.join(format!("ready-{i}")))
@@ -380,6 +507,7 @@ async fn step_in(
         .collect();
     let json = json!({
         "readers": n,
+        "concurrency": concurrency,
         "window_secs": secs,
         "queries": s.queries,
         "qps": s.qps,
@@ -400,6 +528,10 @@ async fn step_in(
         "child_peak_rss_bytes_max": s.peak_rss_bytes_max,
         "child_peak_held_bytes_max": s.peak_held_bytes_max,
         "box_cpu_busy_fraction": cpu,
+        "cache": {
+            "memory_hits": s.cache_memory_hits, "disk_hits": s.cache_disk_hits,
+            "fetched": s.cache_fetched,
+        },
         "children": results.iter().map(|r| json!({
             "reader": r.reader, "queries": r.queries, "errors": r.errors,
             "throttles": r.throttles, "gets": r.gets, "bytes_read": r.bytes_read,
@@ -407,10 +539,6 @@ async fn step_in(
             "cache": r.cache,
         })).collect::<Vec<_>>(),
     });
-    println!(
-        "scale {mode} n={n}: {:.1} q/s, p50 {:.2} ms, p99 {:.2} ms, {:.1} GET/s, {} errors",
-        s.qps, s.latency_ms.p50, s.latency_ms.p99, s.gets_per_s, s.errors
-    );
     Ok((s, json))
 }
 
@@ -481,8 +609,8 @@ async fn drive(opts: &Options, n: usize, dir: &Path, children: &mut [Child]) -> 
 
 /// One unmeasured pass over the queries by one reader with its own disk tier: the base that
 /// each warm reader's cache dir is hard-linked from.
-async fn warm_base(opts: &Options, queries: &[Query]) -> Result<PathBuf> {
-    let base = scratch(opts, "scale-warm-base")?;
+pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> Result<PathBuf> {
+    let base = scratch(opts, &format!("{tag}-warm-base"))?;
     let index = opts.index(MAIN)?;
     let config = ReaderConfig {
         cache_bytes: opts.warm_cache_mib << 20,
@@ -522,14 +650,18 @@ pub async fn run(opts: &Options) -> Result<Value> {
     let mut modes = serde_json::Map::new();
     for mode in &opts.scale_modes {
         let base = if mode == "warm" {
-            Some(warm_base(opts, &queries).await?)
+            Some(warm_base(opts, "scale", &queries).await?)
         } else {
             None
         };
         let mut steps = vec![];
         let mut qps1: Option<f64> = None;
         for &n in &opts.scale_readers {
-            let (s, mut json) = step(opts, mode, n, &qfile, base.as_deref()).await?;
+            let (s, mut json) = step(opts, "scale", mode, n, 1, &qfile, base.as_deref()).await?;
+            println!(
+                "scale {mode} n={n}: {:.1} q/s, p50 {:.2} ms, p99 {:.2} ms, {:.1} GET/s, {} errors",
+                s.qps, s.latency_ms.p50, s.latency_ms.p99, s.gets_per_s, s.errors
+            );
             if n == 1 {
                 qps1 = Some(s.qps);
             }

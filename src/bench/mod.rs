@@ -6,6 +6,7 @@
 
 pub mod data;
 pub mod fixture;
+pub mod inflight;
 pub mod ingest;
 pub mod parity;
 pub mod probe;
@@ -26,8 +27,12 @@ use crate::catalog::{IndexRef, Root};
 use crate::writer::{Writer, WriterConfig};
 use crate::{Error, Result};
 
+/// Blocking-pool size of the bench binary's runtime: room for 4096 queries in flight plus the
+/// runner's own blocking work.
+pub const MAX_BLOCKING_THREADS: usize = 4096 + 64;
+
 /// The phases, in the order they run.
-pub const PHASES: [&str; 12] = [
+pub const PHASES: [&str; 13] = [
     "load",
     "change-1",
     "change-10",
@@ -40,6 +45,7 @@ pub const PHASES: [&str; 12] = [
     "race",
     "storage",
     "scale",
+    "inflight",
 ];
 
 /// The phases whose files must exist before a phase runs.
@@ -48,7 +54,7 @@ fn prerequisite(phase: &str) -> Option<&'static str> {
         "change-1" => Some("load"),
         "change-10" => Some("change-1"),
         "merge" => Some("change-10"),
-        "cold" | "warm" | "get" | "scale" => Some("load"),
+        "cold" | "warm" | "get" | "scale" | "inflight" => Some("load"),
         _ => None,
     }
 }
@@ -98,6 +104,13 @@ pub struct Options {
     pub scale_secs: u64,
     /// Modes of the `scale` phase: `s3` (small cache, no disk tier) and `warm` (own disk tier).
     pub scale_modes: Vec<String>,
+    /// In-flight query counts of the `inflight` phase (one reader process each); `None` is
+    /// `auto`: double from 1 until a limit is reached.
+    pub inflight: Option<Vec<usize>>,
+    /// Highest in-flight count of `auto`.
+    pub inflight_max: usize,
+    /// `auto` stops before a step whose projected GETs exceed this.
+    pub inflight_max_gets: u64,
     /// This binary, for the child processes.
     #[serde(skip)]
     pub exe: PathBuf,
@@ -223,6 +236,7 @@ async fn run_one(opts: &Options, phase: &str) -> Result<()> {
         "race" => race::run(opts).await?,
         "storage" => ingest::storage(opts).await?,
         "scale" => scale::run(opts).await?,
+        "inflight" => inflight::run(opts).await?,
         other => return Err(Error::Invalid(format!("unknown phase {other:?}"))),
     };
     let obj = body
