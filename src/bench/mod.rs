@@ -67,6 +67,11 @@ pub struct Options {
     pub warm_iterations: usize,
     /// Most queries a `warm` pass runs.
     pub warm_queries: usize,
+    /// Memory budget (MiB) of the `warm` reader's block cache.
+    pub warm_cache_mib: usize,
+    /// Disk tier of the `warm` reader's block cache, if any (a long-lived reader on a box with
+    /// local disk; G3).
+    pub warm_disk_cache: Option<PathBuf>,
     /// Fresh child processes in the `get` phase.
     pub get_samples: usize,
     /// Segment counts of the `segments` phase.

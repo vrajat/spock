@@ -186,7 +186,12 @@ pub async fn warm_run(
     iterations: usize,
 ) -> Result<WarmRun> {
     let index = opts.index(index)?;
-    let reader = Reader::open(&index, ReaderConfig::default()).await?;
+    let config = ReaderConfig {
+        cache_bytes: opts.warm_cache_mib << 20,
+        disk_cache: opts.warm_disk_cache.clone(),
+        ..ReaderConfig::default()
+    };
+    let reader = Reader::open(&index, config).await?;
     let picked = spread(queries, opts.warm_queries.min(queries.len().max(1)));
     let mut usable = vec![];
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();

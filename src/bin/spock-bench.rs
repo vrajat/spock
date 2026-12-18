@@ -59,6 +59,12 @@ struct RunArgs {
     /// Most queries per warm pass.
     #[arg(long, default_value_t = 2000)]
     warm_queries: usize,
+    /// Memory budget (MiB) of the warm reader's block cache.
+    #[arg(long, default_value_t = 256)]
+    warm_cache_mib: usize,
+    /// Directory for the warm reader's disk cache tier (none by default).
+    #[arg(long)]
+    warm_disk_cache: Option<PathBuf>,
     /// Fresh child processes in the get phase.
     #[arg(long, default_value_t = 50)]
     get_samples: usize,
@@ -164,6 +170,8 @@ async fn main() -> ExitCode {
         cold_samples: a.cold_samples,
         warm_iterations: a.warm_iterations,
         warm_queries: a.warm_queries,
+        warm_cache_mib: a.warm_cache_mib,
+        warm_disk_cache: a.warm_disk_cache,
         get_samples: a.get_samples,
         segment_counts: a.segment_counts,
         segment_samples: a.segment_samples,
