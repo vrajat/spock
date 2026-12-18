@@ -1,0 +1,23 @@
+[package]
+name = "spock-data"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own workspace root: never part of the engine build.
+[workspace]
+
+[dependencies]
+anyhow = "1.0.105"
+bzip2 = "0.6.1"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+globset = "0.4.22"
+regex = "1.13.2"
+scraper = "0.29.0"
+serde_json = "1.0.157"
+walkdir = "3.1.1"
+xz2 = "0.1.7"
+
+[dev-dependencies]
+tempfile = "3.27.0"

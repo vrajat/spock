@@ -1,0 +1,56 @@
+# Bench dataset sources. Tab-separated; '#' lines and blank lines are ignored. Read by box-run.sh.
+# Update the sha256 values whenever tools/datasets changes its output.
+#
+# src   <file>   <size bytes>   <sha256>   <url>
+#         one raw download; the file name is its name under the downloads dir
+# use   <dataset>   <file>
+#         the downloads a dataset needs
+# cmd   <dataset>   <spock-data arguments>
+#         converter commands, run in this order with SPOCK_DATA=<scratch dir>; {DL} is the downloads dir
+#         (arguments are split on spaces; no quoting)
+# out   <dataset>   <path under SPOCK_DATA>   <sha256>
+#         every file the dataset stages: batches/<dataset>/*.jsonl.gz and the query files it needs
+#         (queries/ is flat and shared by name: a bench over several datasets sees all of their
+#         query files, so box-run.sh passes the dataset's bench query file with --queries)
+# bench-queries   <dataset>   <file under queries/>
+#         the query file the bench runs for the dataset (box-run.sh adds --queries <data>/queries/<file>
+#         unless SPOCK_BENCH_ARGS already has --queries); it must be one of the dataset's out rows
+#
+# Converter output is byte-reproducible (seeded), so these hashes are those of the files the
+# bench was developed on. The converter writes queries/skipped.json too; it is not staged.
+
+src	enwiki-20120502-lines-1k-fixed-utf8-with-random-label.txt.lzma	6299260005	f3c18abca52f479ad29b427b6e7f7d453867dfc3e25546922fae855868d2936f	https://pub-6de3254d7180436684278e0ec33ada22.r2.dev/enwiki-20120502-lines-1k-fixed-utf8-with-random-label.txt.lzma
+src	pmc-documents.json.bz2	5931724449	4ae1a62ccc322a0c233662774ad4a11efeceafcc7b981a1b9c7e0fb74b8ba997	https://rally-tracks.elastic.co/pmc/documents.json.bz2
+src	wikimedium.1M.nostopwords.tasks	487768	236a040e645e422ed1f210bac0abf7e0f7a7c7ee39fd3151c3c3b92b527a3c32	https://raw.githubusercontent.com/mikemccand/luceneutil/main/tasks/wikimedium.1M.nostopwords.tasks
+src	sbg-queries.txt	82954	a8e8f2c1a4bede53063de22fb13be83b585683da1c28208da4921de73ce254bd	https://raw.githubusercontent.com/quickwit-oss/search-benchmark-game/master/queries.txt
+
+use	w1m	enwiki-20120502-lines-1k-fixed-utf8-with-random-label.txt.lzma
+use	w1m	wikimedium.1M.nostopwords.tasks
+use	w1m	sbg-queries.txt
+use	pmc	pmc-documents.json.bz2
+
+cmd	w1m	wiki --lines {DL}/enwiki-20120502-lines-1k-fixed-utf8-with-random-label.txt.lzma --docs 1000000 --name w1m
+cmd	w1m	changes --base w1m --pct 1
+cmd	w1m	changes --base w1m --pct 10
+cmd	w1m	lucene-tasks {DL}/wikimedium.1M.nostopwords.tasks --slice w1m
+cmd	w1m	sbg-queries {DL}/sbg-queries.txt
+cmd	pmc	pmc --docs-file {DL}/pmc-documents.json.bz2 --docs 564199 --tail 10000
+cmd	pmc	changes --base pmc --pct 1
+cmd	pmc	changes --base pmc --pct 10
+cmd	pmc	term-bands --corpus pmc
+
+bench-queries	w1m	lq-w1m.jsonl
+bench-queries	pmc	pq.jsonl
+
+out	w1m	batches/w1m/load.jsonl.gz	5179bc2f0a93bca5bc72ce0eeb028e737eaa99b0f3730ee778a377379ddef934
+out	w1m	batches/w1m/change-1.jsonl.gz	4bffa00f39a75251fa96e8eaf47f4a72913a6c189bbd80cdd5f4245d616f03d5
+out	w1m	batches/w1m/change-10.jsonl.gz	78d265b80a88de2faf8ef550de8cfd6e6c2e6188a28b6e5fcb845a2e9b1e3436
+out	w1m	batches/w1m/tail.jsonl.gz	c01a4ecb6627af8ccb221a82b84ba57dca042fae14f3e04c35ff0e6d12a34d77
+out	w1m	queries/lq-w1m.jsonl	be4c725cc2de174b2412fa665cbd486027eb4308d5c7b2ebef373159592c714c
+out	w1m	queries/sbg.jsonl	b4b84deceb5d9cdb429144ece9c41a9d21577ce2772acecd31c9e450500112f3
+
+out	pmc	batches/pmc/load.jsonl.gz	1f2a506d118c56dae9ff8d307679d86b527a9b0f48f3a9cd7eddd4fa24575cd1
+out	pmc	batches/pmc/change-1.jsonl.gz	4eaf2e8ff6dac744c4e34b095229355dd1dbb9977f04697efadf1f8b4a29fe16
+out	pmc	batches/pmc/change-10.jsonl.gz	f9de06c1d9dc9f6f1fda841ef43400541092e18bfeccc9e5de8977b05dc3e846
+out	pmc	batches/pmc/tail.jsonl.gz	f2ea9d7ea9a1194fff870a9c67cc670c07a043e93ce92fec40d2a20b09c2b95e
+out	pmc	queries/pq.jsonl	53d86035a0eee4a8388769481dfd70ed77fd6ed89511168595e32adc078df137

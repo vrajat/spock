@@ -1,0 +1,3 @@
+{"op": "upsert", "id": "/x/", "title": "t", "body": "b", "fields": {"Section": "a"}}
+{"op": "upsert", "id": "/ok/0/", "title": "Good 0", "body": "good body 0"}
+{"op": "upsert", "id": "/ok/1/", "title": "Good 1", "body": "good body 1"}

@@ -1,0 +1,18 @@
+HighTerm: ref # freq=541190
+MedTerm: second # freq=54014
+LowTerm: siege # freq=4501
+AndHighHigh: +state +south # freq=77492 freq=55802 1.4
+AndHighLow: +2008 +park.jpg # freq=93308 freq=226
+OrHighMed: york projectile # freq=60893 freq=484
+HighPhrase: "ref name" # freq=238640|541190|301735
+LowPhrase: "every 100" # freq=3113|24888|26224
+HighSloppyPhrase: "ref name"~4 # freq=238640
+Wildcard: re*f
+Wildcard: ht*p
+Prefix3: stat*
+Fuzzy1: lincoln~1
+Respell: abrahm
+IntNRQ: nrq//timesecnum 6207 55832
+HighTermMonthSort: ref
+range:dayOfYear:0-50,50-100
+BM25MSM2: ref also url +minShouldMatch=2

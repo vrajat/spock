@@ -1,0 +1,6 @@
+{"op": "upsert", "id": "/ok/0/", "title": "Good 0", "body": "good body 0"}
+{"op": "upsert", "id": "/ok/1/", "title": "Good 1", "body": "good body 1"}
+{"op": "upsert", "id": "/ok/2/", "title": "Good 2", "body": "good body 2"}
+{"op": "upsert", "id": "/x/", "title": "t", "body": "b", "fields": {"_x": "a"}}
+{"op": "upsert", "id": "/ok/3/", "title": "Good 3", "body": "good body 3"}
+{"op": "upsert", "id": "/ok/4/", "title": "Good 4", "body": "good body 4"}

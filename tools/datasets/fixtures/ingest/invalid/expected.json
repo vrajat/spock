@@ -1,0 +1,131 @@
+{
+  "files": {
+    "not-json.jsonl": {
+      "line": 1,
+      "rule": "line is not valid JSON"
+    },
+    "not-object.jsonl": {
+      "line": 2,
+      "rule": "line is not a JSON object"
+    },
+    "missing-op.jsonl": {
+      "line": 3,
+      "rule": "op is required"
+    },
+    "unknown-op.jsonl": {
+      "line": 4,
+      "rule": "op must be upsert or delete"
+    },
+    "missing-id.jsonl": {
+      "line": 5,
+      "rule": "id is required"
+    },
+    "id-not-string.jsonl": {
+      "line": 1,
+      "rule": "id must be a string"
+    },
+    "id-empty.jsonl": {
+      "line": 2,
+      "rule": "id must be 1-512 bytes"
+    },
+    "id-too-long.jsonl": {
+      "line": 3,
+      "rule": "id must be 1-512 bytes"
+    },
+    "id-control-char.jsonl": {
+      "line": 4,
+      "rule": "id must not contain control characters"
+    },
+    "missing-title.jsonl": {
+      "line": 5,
+      "rule": "title is required for upsert"
+    },
+    "title-not-string.jsonl": {
+      "line": 1,
+      "rule": "title must be a string"
+    },
+    "title-too-long.jsonl": {
+      "line": 2,
+      "rule": "title must be at most 1 KiB"
+    },
+    "missing-body.jsonl": {
+      "line": 3,
+      "rule": "body is required for upsert"
+    },
+    "body-not-string.jsonl": {
+      "line": 4,
+      "rule": "body must be a string"
+    },
+    "body-format-unknown.jsonl": {
+      "line": 1,
+      "rule": "body_format must be text or markdown"
+    },
+    "url-not-string.jsonl": {
+      "line": 2,
+      "rule": "url must be a string"
+    },
+    "url-too-long.jsonl": {
+      "line": 3,
+      "rule": "url must be at most 2 KiB"
+    },
+    "fields-not-object.jsonl": {
+      "line": 4,
+      "rule": "fields must be an object"
+    },
+    "fields-too-many.jsonl": {
+      "line": 5,
+      "rule": "fields must have at most 32 keys"
+    },
+    "field-key-chars.jsonl": {
+      "line": 1,
+      "rule": "field keys must match [a-z0-9_]{1,64}"
+    },
+    "field-key-too-long.jsonl": {
+      "line": 2,
+      "rule": "field keys must match [a-z0-9_]{1,64}"
+    },
+    "field-key-reserved.jsonl": {
+      "line": 3,
+      "rule": "field key is reserved"
+    },
+    "field-key-underscore.jsonl": {
+      "line": 4,
+      "rule": "field keys starting with _ are reserved"
+    },
+    "field-value-object.jsonl": {
+      "line": 5,
+      "rule": "field values must be string, number or boolean"
+    },
+    "field-value-array.jsonl": {
+      "line": 1,
+      "rule": "field values must be string, number or boolean"
+    },
+    "field-value-null.jsonl": {
+      "line": 2,
+      "rule": "field values must be string, number or boolean"
+    },
+    "field-value-too-long.jsonl": {
+      "line": 3,
+      "rule": "string field values must be at most 256 bytes"
+    },
+    "invalid-utf8.jsonl": {
+      "line": 4,
+      "rule": "file must be UTF-8"
+    },
+    "unknown-key-upsert.jsonl": {
+      "line": 5,
+      "rule": "unknown keys are rejected"
+    },
+    "unknown-key-delete.jsonl": {
+      "line": 1,
+      "rule": "unknown keys are rejected"
+    }
+  },
+  "generated_at_test_time": {
+    "body-too-long": {
+      "line": 1,
+      "rule": "body must be at most 1 MiB",
+      "body_bytes": 1048577
+    }
+  }
+}

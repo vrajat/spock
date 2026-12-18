@@ -1,0 +1,10 @@
+{"op": "upsert", "id": "/lww/a/", "title": "Version one", "body": "alpha first"}
+{"op": "upsert", "id": "/lww/b/", "title": "Deleted later", "body": "bravo only"}
+{"op": "delete", "id": "/lww/c/"}
+{"op": "upsert", "id": "/lww/a/", "title": "Version two", "body": "alpha second"}
+{"op": "upsert", "id": "/lww/c/", "title": "Deleted first", "body": "charlie lives"}
+{"op": "upsert", "id": "/lww/d/", "title": "Up down up one", "body": "delta first"}
+{"op": "delete", "id": "/lww/b/"}
+{"op": "delete", "id": "/lww/d/"}
+{"op": "upsert", "id": "/lww/a/", "title": "Version three", "body": "alpha third", "fields": {"rev": 3}}
+{"op": "upsert", "id": "/lww/d/", "title": "Up down up three", "body": "delta third"}

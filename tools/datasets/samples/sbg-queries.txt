@@ -1,0 +1,8 @@
+{"query": "the", "tags": ["term"]}
+{"query": "+griffith +observatory", "tags": ["intersection", "global", "intersection:num_tokens_2"]}
+{"query": "\"griffith observatory\"", "tags": ["phrase", "phrase:num_tokens_2"]}
+{"query": "griffith observatory", "tags": ["union", "global", "union:num_tokens_2"]}
+{"query": "+climate policy", "tags": ["intersection_union", "global"]}
+{"query": "+the -who", "tags": ["negated"]}
+{"query": "+\"the who\" +uk", "tags": ["two-phase-critic"]}
+{"query": "\"unbalanced phrase", "tags": ["phrase"]}
