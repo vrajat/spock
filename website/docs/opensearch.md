@@ -1,6 +1,6 @@
 # OpenSearch API
 
-**spock answers a small, read-only subset of the OpenSearch REST API, not full compatibility, so that familiar examples work.**
+spock answers a small, read-only subset of the OpenSearch REST API so that familiar examples work. It is not a compatible implementation.
 
 !!! warning "Proof of concept"
     The query translation is in the library (`query --dsl` on the CLI, `Reader::search_dsl` in Rust). The HTTP server is `spock serve`, built with the `server` feature. Anything outside the subset is refused rather than approximated.

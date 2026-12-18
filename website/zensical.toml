@@ -7,10 +7,12 @@ repo_url = "https://github.com/vrajat/spock"
 repo_name = "vrajat/spock"
 extra_css = ["stylesheets/extra.css"]
 nav = [
-  {"What is spock?" = "index.md"},
+  {"Home" = "index.md"},
+  {"What it costs to serve" = "cost.md"},
+  {"Do reads scale?" = "scale.md"},
   {"How it works" = "how-it-works.md"},
-  {"OpenSearch API" = "opensearch.md"},
   {"Benchmarks" = "benchmarks.md"},
+  {"OpenSearch API" = "opensearch.md"},
 ]
 
 [project.theme]
@@ -33,3 +35,36 @@ media = "(prefers-color-scheme: dark)"
 scheme = "slate"
 toggle.icon = "lucide/moon"
 toggle.name = "Switch to light mode"
+
+# The Zensical defaults, plus snippets (used to include the generated charts).
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true

@@ -1,30 +1,85 @@
-# What is spock?
+# spock: full-text search on object storage
 
-**spock is full-text search that lives only on object storage: each index is one Apache Iceberg table of Tantivy segments, loaded in batches and queried by processes that start cold, answer and exit.**
+This project explores the cost of serving a slow-changing search index.
 
-!!! warning "Proof of concept"
-    spock is a proof of concept. It exists to answer two questions with measurements: is Iceberg a good publish, version and maintenance layer for Tantivy indexes on S3, and do cold, ephemeral readers get low enough latency and cost from it? See the [benchmarks](benchmarks.md) for the answers so far.
+spock makes the following assumptions:
 
-## The idea
+* Documents are ingested in batches, every 15 minutes or less often.
+* Readers are ephemeral and scale with the workload.
+* The index size is unbounded.
 
-- An index is a prefix on S3 (or a directory on local disk). Its only durable state is under that prefix.
-- The prefix holds an Iceberg v3 table. There is no catalog service: a small file, `metadata/root.json`, names the current metadata.
-- Each batch of documents becomes one Tantivy segment, stored as one Iceberg data file. Updates and deletes are Iceberg deletion vectors.
-- A batch is published as one snapshot, atomically. A reader sees all of it or none of it.
-- A fresh process with empty caches opens the index and runs its first query in a few rounds of parallel range GETs.
+Benchmarks on a POC (1M documents, W1M, on S3) show that:
 
-| Property | Value |
-|---|---|
-| Storage | `s3://` or `file://`, one prefix per index |
-| Table format | Apache Iceberg v3, unpartitioned, no catalog service |
-| Search library | Tantivy 0.27, BM25 over `title` and `body`, phrase queries |
-| Writes | Batches of upserts and deletes, one snapshot per batch, last line wins per id |
-| Atomic publish | Conditional write of `root.json` (`If-Match` on S3, lock and rename on local disk) |
-| Cold start | 5 open rounds, then 3 query rounds |
-| Compute state | Caches only. Everything durable is on object storage |
-| Interfaces | CLI, Rust library, and a read-only OpenSearch-style server |
+<div class="grid cards" markdown>
 
-## Load and query
+-   <span class="stat">326 ms</span>
+
+    for the first query from a fresh process (p50), reading the index straight from S3.
+
+-   <span class="stat">$0.0069</span>
+
+    in S3 GET requests per 1,000 cold queries.
+
+-   <span class="stat">2.0 ms</span>
+
+    per query (p50) once a reader has a warm disk cache, with no S3 requests.
+
+-   <span class="stat">0.2 s</span>
+
+    for a committed batch to become visible to readers, with no errors or mixed versions while 4 readers queried through 20 loads and 10 merges.
+
+</div>
+
+I have not yet measured how throughput changes as readers are added.
+
+## Architecture
+
+Each index is one Apache Iceberg table of Tantivy segments under one prefix on object storage. The writer and the readers share only immutable files and one small pointer file, `root.json`.
+
+```mermaid
+flowchart LR
+    W["Batch writer<br/>short-lived job"] -->|"PUT segment, DV and<br/>metadata files, then<br/>swap root.json"| S
+    subgraph S["Object storage: one Iceberg table per index"]
+        direction TB
+        R["root.json<br/>(pointer)"]
+        M["metadata and manifests"]
+        D["segment and DV files<br/>(immutable)"]
+    end
+    S -->|"range GETs"| R1["Reader: CLI"]
+    S -->|"range GETs"| R2["Reader: library"]
+    S -->|"range GETs"| R3["Reader: spock serve"]
+```
+
+The design decisions:
+
+* There is no coordinator, cluster or catalog service. `root.json` names the current Iceberg metadata, and winning a conditional write of that file is the commit.
+* A batch becomes one Tantivy segment, stored as one Iceberg data file, published as one snapshot. A reader sees all of a batch or none of it.
+* Updates and deletes are Iceberg deletion vectors, so segments are never rewritten. `merge` rewrites them later.
+* A reader opens an index in 5 rounds of parallel range GETs and answers a first query in 3 more. After that it caches blocks in memory and, optionally, on disk.
+* Readers never write. They are the CLI, the Rust library, and `spock serve`, which speaks a subset of the OpenSearch API.
+* Segments are Puffin files, not Parquet, so other Iceberg engines cannot read the documents.
+
+More in [How it works](how-it-works.md).
+
+## Ingestion
+
+```mermaid
+flowchart LR
+    A["Batch file ready"] --> B["Writer builds a segment<br/>seconds to minutes"] --> C["Commit: swap root.json"] --> D["Readers see the batch<br/>about 0.2 s later"]
+```
+
+* A 1% batch (10,001 ops) took 2.1 s on S3, a 10% batch took 19.0 s, and the initial load of 1M documents took 95 s.
+* After a commit, a fresh reader sees the batch's last operation about 0.2 s later (213 ms for the 1% batch, 224 ms for the 10% batch).
+
+## Cold and warm queries
+
+A cold query runs in a fresh process with empty caches: open the index, then query. A warm query runs in a long-lived reader that has filled its cache.
+
+--8<-- "snippets/charts/cold-vs-warm.html"
+
+Cold, the p50 is 326 ms and the p99 is 459 ms. Warm, the p50 is 2.0 ms and the p99 is 14.1 ms, from 10,000 measured queries with 0 S3 requests. The axis is logarithmic. Details are on the [benchmarks](benchmarks.md) page.
+
+## Try it
 
 A name (a namespace and an index) is a path under a root: `<root>/<namespace>/<index>/`. Names match `[a-z0-9_-]{1,64}`.
 
@@ -81,7 +136,7 @@ A name (a namespace and an index) is a path under a root: `<root>/<namespace>/<i
 
 `spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works.md).
 
-## Batch format
+### Batch format
 
 A batch is one file: `.jsonl`, `.jsonl.gz`, or standard input. The first line decides the format.
 
@@ -109,40 +164,3 @@ A batch is one file: `.jsonl`, `.jsonl.gz`, or standard input. The first line de
     - `update` is rejected.
 
 The whole batch is validated before anything is written, and the first bad line is reported by number. For one `id`, the last line wins. An upsert replaces the whole document, and deleting a missing `id` is not an error.
-
-## What happens to a write
-
-```mermaid
-flowchart LR
-    B[/"Batch file"/] --> P["Plan: validate,<br/>last line wins"]
-    P --> R["Resolve ids<br/>in current segments"]
-    R --> S["Build one segment<br/>(Puffin file)"]
-    R --> D["Write deletion vectors<br/>for replaced and deleted docs"]
-    S --> M["Write metadata:<br/>manifests, snapshot"]
-    D --> M
-    M --> C{"CAS root.json"}
-    C -->|"won"| OK(["Published"])
-    C -->|"lost"| R
-```
-
-- Nothing is visible until the compare-and-swap of `root.json` wins. A writer that dies earlier leaves files nobody references, and `gc` removes them.
-- A writer that loses the swap re-reads the root and resolves its ids again, or exits with "lost race" if its batch id is no longer greater.
-
-## What happens to a cold query
-
-```mermaid
-flowchart LR
-    subgraph open["Open: 5 rounds"]
-        direction LR
-        o1["1. root.json"] --> o2["2. metadata"] --> o3["3. manifest list"] --> o4["4. manifests"] --> o5["5. segment suffixes<br/>and DVs"]
-    end
-    subgraph query["Query: 3 rounds"]
-        direction LR
-        q1["1. term blocks"] --> q2["2. postings"] --> q3["3. top-k docs"]
-    end
-    open --> query
-```
-
-- Each round is a set of parallel GETs. Open reads each segment's footer and hotcache with one range GET.
-- The search itself runs on cached blocks and makes no requests.
-- A warm reader keeps its blocks and re-checks `root.json` on a timer (the server: at most once per refresh interval), so its queries do no other metadata reads.
