@@ -327,8 +327,13 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | `term` on `_id` | `TermQuery` on `_id` |
 | `bool` | `BooleanQuery`: `must` → `Must`, `should` → `Should`, `must_not` → `MustNot`, `filter` → `Must(ConstScore(…, 0))` |
 
-- Unknown clauses or keys → 400 `parsing_exception`.
-- `hits.total` is exact (a `Count` pass when the top `from + size` is full).
+- Request: `{"query", "from", "size" (default 10), "_source" (bool)}`; no `query` is `match_all`. `from + size` ≤ 1,000 (else 400 `illegal_argument_exception`, as for a negative value).
+  - `match`: one field (`title` or `body`), a string or `{query, operator}`; a repeated word counts once, as in `QueryParser`. `match_phrase`: `{query}` only. `term`: `attrs.<key>` (a string, number or bool, typed like the stored value) or `_id` (a string), bare or as `{value}`. `bool`: each of the four is an object or an array; `minimum_should_match` is accepted only at its default (1 with only `should` clauses, else 0). A `bool` with only `must_not` clauses matches every other doc with score 0; an empty `bool` matches all with score 1. With `size: 0`, `max_score` is null.
+  - Every `filter` child is wrapped in `ConstScoreQuery(…, 0)`, so filters never change a score.
+- Unknown clauses, unknown keys (top level or inside a clause), unsupported fields and wrong types → 400 `parsing_exception`. Errors serialize as `{"error": {"root_cause": [{type, reason}], "type", "reason"}, "status"}` (`OsError`, which also maps library errors to a status).
+- Response (`Response`, `CountResponse`): `took`, `timed_out`, `_shards`, `hits {total {value, relation: "eq"}, max_score, hits[{_index, _id, _score, _source}]}`. `_source` is flattened to `{title, body, url?, ...fields}`, which `_bulk` accepts, and left out with `_source: false`. `max_score` is the best score of the whole ranking, not of the page.
+- `hits.total` is exact. The sync step counts every match while it collects the top `from + size` (`Count` next to `TopDocs`, one pass), so a full top needs no second pass. Only the `size` docs after `from` are loaded (round 3).
+- `Reader::search_dsl(&Request)` and `search_dsl_with_counts` (also on `View`) run the three rounds of any search: the terms of the translated query, with positions for phrases, are warmed before the sync step.
 - **`server/`** (feature `server`):
   - `spock serve --root <url> --namespace <ns>` binds the server to one namespace, and `/{index}` resolves inside it. Indexes open lazily on first use.
   - Routes: `GET /`, `_search`, `_count`, `_doc/{id}`, and 400 errors in the OpenSearch shape.
@@ -351,13 +356,13 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | `ls [--namespace <ns>]` | `Root::namespaces()`, `Namespace::indexes()` |
 | `create` | `Writer::create_index(&IndexRef)` |
 | `load --batch <file> --batch-id <n> [--force]` | `Writer::new(&IndexRef, WriterConfig).load(batch)` |
-| `query <q> [--filter k=v]… [--k n] [--dsl <file>] [--snapshot <id>]` | `Reader::open(&IndexRef, ReaderConfig)?.search(req)` |
+| `query (<q> [--filter k=v]… [--k n] \| --dsl <file>) [--snapshot <id>]` | `Reader::open(&IndexRef, ReaderConfig)?.search(req)`, or `.search_dsl(&Request)` |
 | `get <id>` | `Reader::get(id)` |
 | `merge`, `expire`, `gc` | `Merger::new(&IndexRef, MergeConfig).merge()`, `maintainer::expire(&IndexRef, &ExpireConfig)`, `maintainer::gc(&IndexRef, &GcConfig)` |
 | `info` | `maintainer::info(&IndexRef)`: snapshots, segments, deleted ratio, bytes by kind over `reach` |
 | `serve` (feature `server`) | `server::router(Namespace)` |
 
-Every command takes `--root`, `--namespace` and `--index`, or `--index-url`. `--index` and `--index-url` exclude each other. `ls` lists the namespaces when no namespace is given, else the namespace's indexes. Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race. `query --dsl` arrives with P2.2.
+Every command takes `--root`, `--namespace` and `--index`, or `--index-url`. `--index` and `--index-url` exclude each other. `ls` lists the namespaces when no namespace is given, else the namespace's indexes. Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race. `query --dsl` (`-` is stdin) excludes the positional query, `--filter` and `--k`, prints the `_search` response JSON, and exits 2 when the file is not a valid request (`parsing_exception`, or a bad `from`/`size`).
 
 ## IO and bench
 

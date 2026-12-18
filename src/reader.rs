@@ -26,6 +26,7 @@ use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::query::get;
+use crate::query::opensearch::{self, OsError, Request, Response};
 use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
 use crate::storage::{Counters, Counts};
 use crate::table::snapshot::{LiveSegment, live_segments_at};
@@ -75,6 +76,7 @@ struct Shared {
 
 /// One immutable snapshot of an index, ready to query. A request pins the view it starts on.
 pub struct View {
+    index_name: String,
     snapshot_id: Option<i64>,
     metadata_location: String,
     segments: Vec<SegmentInput>,
@@ -117,6 +119,20 @@ impl View {
     /// [`View::search`] with the rounds, requests and bytes of this call alone.
     pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
         scoped(self.search(req)).await
+    }
+
+    /// Runs an OpenSearch `_search` request (see [`crate::query::opensearch`]) on this view.
+    pub async fn search_dsl(&self, req: &Request) -> Result<Response, OsError> {
+        opensearch::search(&self.index_name, self.searcher.as_ref(), req).await
+    }
+
+    /// [`View::search_dsl`] with the rounds, requests and bytes of this call alone.
+    pub async fn search_dsl_with_counts(
+        &self,
+        req: &Request,
+    ) -> Result<(Response, Counts), OsError> {
+        let (out, counts) = Counters::scope(self.search_dsl(req)).await;
+        Ok((out?, counts))
     }
 
     /// The live docs with each of `ids`: segment URL → doc ids. A segment with none is absent.
@@ -223,6 +239,19 @@ impl Reader {
     /// runs on the reader at the same time.
     pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
         self.view().search_with_counts(req).await
+    }
+
+    /// Runs an OpenSearch `_search` request on the current view.
+    pub async fn search_dsl(&self, req: &Request) -> Result<Response, OsError> {
+        self.view().search_dsl(req).await
+    }
+
+    /// [`Reader::search_dsl`] with the rounds, requests and bytes of this call alone.
+    pub async fn search_dsl_with_counts(
+        &self,
+        req: &Request,
+    ) -> Result<(Response, Counts), OsError> {
+        self.view().search_dsl_with_counts(req).await
     }
 
     /// Gets a live doc from the current view.
@@ -338,6 +367,7 @@ impl Shared {
         };
         let Some(snapshot) = snapshot else {
             return Ok(View {
+                index_name: self.index.name().to_string(),
                 snapshot_id: None,
                 metadata_location: location,
                 segments: vec![],
@@ -430,6 +460,7 @@ impl Shared {
         inputs.sort_by(|a, b| a.segment.url.cmp(&b.segment.url));
         let searcher = self.build_searcher(&inputs).await?;
         Ok(View {
+            index_name: self.index.name().to_string(),
             snapshot_id: Some(snapshot_id),
             metadata_location: location,
             segments: inputs,

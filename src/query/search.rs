@@ -92,6 +92,13 @@ pub struct Collected {
     top: Vec<(Score, DocAddress)>,
 }
 
+impl Collected {
+    /// The score of the best match, if any.
+    pub fn max_score(&self) -> Option<Score> {
+        self.top.first().map(|(score, _)| *score)
+    }
+}
+
 /// A query whose terms are warmed: its synchronous step reads nothing.
 pub struct Warmed {
     searcher: SnapshotSearcher,
@@ -116,6 +123,10 @@ impl SnapshotSearcher {
 
     pub(crate) fn fields(&self) -> &SpockSchema {
         &self.fields
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
     }
 
     /// The Tantivy query of a request.
@@ -290,11 +301,23 @@ impl Warmed {
 
     /// Round 3: loads the stored documents of the top hits.
     pub async fn hits(&self, collected: Collected) -> Result<SearchResult> {
+        self.hits_page(collected, 0, usize::MAX).await
+    }
+
+    /// Round 3 for the `size` hits after the first `from` of the top: only those are loaded.
+    pub async fn hits_page(
+        &self,
+        collected: Collected,
+        from: usize,
+        size: usize,
+    ) -> Result<SearchResult> {
         let s = &self.searcher;
-        let fetch = try_join_all(collected.top.iter().map(|(score, addr)| async move {
-            let doc: TantivyDocument = s.searcher.doc_async(*addr).await?;
-            Ok::<_, Error>((*score, doc))
-        }));
+        let fetch = try_join_all(collected.top.iter().skip(from).take(size).map(
+            |(score, addr)| async move {
+                let doc: TantivyDocument = s.searcher.doc_async(*addr).await?;
+                Ok::<_, Error>((*score, doc))
+            },
+        ));
         let docs = s.store.counters().count_rounds(1, fetch).await?;
         let hits = docs
             .into_iter()
@@ -308,7 +331,7 @@ impl Warmed {
 }
 
 /// The term of an attribute filter, typed like the stored value.
-fn filter_term(fields: &SpockSchema, f: &Filter) -> Result<Term> {
+pub(crate) fn filter_term(fields: &SpockSchema, f: &Filter) -> Result<Term> {
     if f.key.is_empty() || f.key.contains('.') {
         return Err(Error::Invalid(format!(
             "filter key {:?} must be non-empty and have no '.'",

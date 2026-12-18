@@ -123,6 +123,8 @@ Every task is done when, besides its own checks:
 - **Does:** `query/opensearch.rs` (request parsing, translation, response types, error shapes); `query --dsl <file>`.
 - **Files:** `src/query/opensearch.rs`, `src/bin/spock.rs`, `tests/opensearch.rs`.
 - **Done when** every clause in the TRD table is covered, and unknown clauses give `parsing_exception`.
+- **Deferred from P1.2 (done):** `_search` responses flatten `_source` back to `{title, body, url, ...fields}` so `_bulk` input round-trips; the library type is `query::opensearch::Response` (and `CountResponse`, `OsError`) for P2.3 to serve.
+- **Deferred to phase 3 (attribute typing):** a `term` (or `--filter`) value is typed like the stored value, so `3.0` does not match an attribute stored as the integer `3`. Fix in `filter_term` for both paths: for an integral number, match a `Should` of the i64 and f64 terms.
 
 ### P2.3 Server
 - **Does:** `spock serve --root <url> --namespace <ns>` (feature `server`): axum routes for the OpenSearch subset, `/{index}` resolved inside the namespace, indexes opened lazily and following their roots.
@@ -131,7 +133,7 @@ Every task is done when, besides its own checks:
   - the fixture requests return the expected shapes and status codes (AC10);
   - an index outside the namespace returns 404;
   - `cargo build` without the feature pulls in no axum.
-- **Deferred from P1.2:** `_doc` and `_search` responses flatten `_source` back to `{title, body, url, ...fields}` so `_bulk` input round-trips.
+- **Deferred from P1.2:** `_doc` responses flatten `_source` the same way (`query::opensearch::flatten_source`; `_search` is done in P2.2).
 - **Deferred from P1.7:** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
 - **Deferred from P2.4a:** a read whose future is polled once and then parked (neither polled nor dropped) stalls other requests waiting on its coalesced blocks; make sure request handling never parks futures, or flush on a timer.
 - **Deferred from P2.4a:** old-format disk-cache files (`hash-N.blk`, from before `BLOCK` was in the name) are never cleaned; add cache-dir housekeeping with the server's cache config.

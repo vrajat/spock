@@ -1,6 +1,7 @@
 //! spock CLI: one library call per command; output is human-readable, or JSON with `--json`.
 //!
-//! Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race.
+//! Exit codes: 0 success, 1 error, 2 bad arguments (including a `--dsl` body that is not a valid
+//! request), 3 lost race.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,6 +14,7 @@ use spock::format::schema::Attr;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
 };
+use spock::query::opensearch::{OsError, Request as DslRequest};
 use spock::query::search::{Filter, Hit, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
 use spock::writer::{Writer, WriterConfig};
@@ -71,13 +73,17 @@ enum Command {
     /// Search the index.
     Query {
         /// Query in Tantivy syntax over title and body.
-        q: String,
+        #[arg(required_unless_present = "dsl")]
+        q: Option<String>,
         /// Exact match on an attribute: `key=value`; a number, `true`/`false` or a quoted
         /// string is typed, anything else is text.
-        #[arg(long = "filter", value_name = "K=V")]
+        #[arg(long = "filter", value_name = "K=V", conflicts_with = "dsl")]
         filters: Vec<String>,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, conflicts_with = "dsl")]
         k: usize,
+        /// An OpenSearch `_search` body (`-` for stdin); prints the response JSON.
+        #[arg(long, value_name = "FILE", conflicts_with = "q")]
+        dsl: Option<String>,
         /// Query this snapshot instead of the latest one.
         #[arg(long)]
         snapshot: Option<i64>,
@@ -117,11 +123,26 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(Failure(code, e)) => {
             eprintln!("spock: {e}");
-            ExitCode::from(exit_code(&e))
+            ExitCode::from(code)
         }
     }
+}
+
+/// An error and the exit code it ends the process with.
+struct Failure(u8, Error);
+
+impl<E: Into<Error>> From<E> for Failure {
+    fn from(e: E) -> Failure {
+        let e = e.into();
+        Failure(exit_code(&e), e)
+    }
+}
+
+/// A DSL file that is not a valid request: bad arguments, exit code 2.
+fn bad_dsl(e: OsError) -> Failure {
+    Failure(2, Error::Invalid(format!("--dsl: {e}")))
 }
 
 /// 3 for a lost race, 1 for everything else.
@@ -132,7 +153,7 @@ fn exit_code(e: &Error) -> u8 {
     }
 }
 
-async fn run(cli: Cli) -> Result<()> {
+async fn run(cli: Cli) -> std::result::Result<(), Failure> {
     let json = cli.json;
     let a = &cli.address;
     match cli.command {
@@ -188,8 +209,31 @@ async fn run(cli: Cli) -> Result<()> {
             q,
             filters,
             k,
+            dsl,
             snapshot,
         } => {
+            if let Some(file) = dsl {
+                let body = if file == "-" {
+                    let mut buf = vec![];
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                } else {
+                    std::fs::read(&file)?
+                };
+                let req = DslRequest::from_slice(&body).map_err(bad_dsl)?;
+                let reader = Reader::open(&a.index()?, ReaderConfig::default()).await?;
+                let view = match snapshot {
+                    Some(id) => reader.view_at(id).await?,
+                    None => reader.view(),
+                };
+                let response = view
+                    .search_dsl(&req)
+                    .await
+                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                println!("{}", serde_json::to_string(&response)?);
+                return Ok(());
+            }
+            let q = q.expect("clap requires q without --dsl");
             let mut req = SearchRequest::new(&q, k);
             req.filters = filters
                 .iter()
