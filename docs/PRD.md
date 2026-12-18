@@ -101,6 +101,7 @@ Note on G2: a query reads every segment in each of its 3 rounds, so GETs grow wi
 | G15 | Cold and warm query latency vs segment count (1, 2, 5, 10) | measured |
 | G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs and 100% up to ties, also when merged segments had DVs (the merge makes their token totals exact; Tantivy would estimate them from quantized fieldnorms) |
 | G17 | Readers during 20 loads and merges: errors, mixed-version results | 0, 0 |
+| G18 | Reads vs concurrent independent readers (1–16 processes, from S3 and warm): queries/s, latency, storage request rate | measured. A POC check on one box, so warm throughput is bounded by the box's CPUs |
 
 Targets are what we expect to reach. The bench report records the real values. A missed target is a finding, not a failure of the POC.
 

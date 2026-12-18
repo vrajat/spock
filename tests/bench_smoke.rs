@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_spock-bench");
 const DOCS: usize = 2_000;
-const PHASES: [&str; 11] = [
+const PHASES: [&str; 12] = [
     "load",
     "change-1",
     "change-10",
@@ -22,6 +22,7 @@ const PHASES: [&str; 11] = [
     "parity",
     "race",
     "storage",
+    "scale",
 ];
 
 fn bench(data: &Path, root: &Path, out: &Path, run: &str, phases: &str) -> Output {
@@ -59,6 +60,14 @@ fn bench(data: &Path, root: &Path, out: &Path, run: &str, phases: &str) -> Outpu
             "100",
             "--heap-mib",
             "64",
+        ])
+        .args([
+            "--scale-readers",
+            "1,2",
+            "--scale-secs",
+            "2",
+            "--scale-modes",
+            "s3,warm",
         ])
         .output()
         .unwrap()
@@ -190,6 +199,28 @@ fn every_phase_writes_a_file_and_a_rerun_skips_them() {
             .unwrap()
             > 0
     );
+
+    let scale = read(&dir.join("scale.json"));
+    for mode in ["s3", "warm"] {
+        let steps = scale["metrics"]["modes"][mode]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2, "{scale}");
+        for (step, n) in steps.iter().zip([1u64, 2]) {
+            assert_eq!(step["readers"], n);
+            assert!(step["qps"].as_f64().unwrap() > 0.0, "{mode} n{n}: {step}");
+            assert_eq!(step["errors"], 0, "{mode} n{n}: {step}");
+            assert_eq!(step["children"].as_array().unwrap().len(), n as usize);
+            assert!(step["latency_ms"]["p99"].as_f64().unwrap() > 0.0);
+            assert!(step["gets_per_s"].is_number() && step["bytes_per_s"].is_number());
+            assert!(step.get("box_cpu_busy_fraction").is_some());
+        }
+        assert!(
+            goal(&scale, &format!("G18.{mode}.n2.qps"))["value"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(goal(&scale, &format!("G18.{mode}.n2.p50_ms"))["met"].is_null());
+    }
 
     // The rerun skips every phase and changes no file.
     let again = bench(&data, &root, &out, "r1", "all");

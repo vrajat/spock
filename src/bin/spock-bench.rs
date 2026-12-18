@@ -1,4 +1,4 @@
-//! spock-bench: the measurement harness for goals G1 to G17.
+//! spock-bench: the measurement harness for goals G1 to G18.
 //!
 //! ```text
 //! spock-bench --root file:///tmp/r --namespace bench --data $SPOCK_DATA --dataset <name> \
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use spock::bench::{self, Options, probe};
+use spock::bench::{self, Options, probe, scale};
 
 #[derive(Parser)]
 #[command(name = "spock-bench", version, subcommand_negates_reqs = true)]
@@ -41,7 +41,7 @@ struct RunArgs {
     #[arg(long)]
     queries: Option<PathBuf>,
     /// Comma list of phases or `all`: load, change-1, change-10, merge, cold, warm, get,
-    /// segments, parity, race, storage.
+    /// segments, parity, race, storage, scale.
     #[arg(long, default_value = "all")]
     phases: String,
     /// Output directory; phase files go to `<out>/<run>/`.
@@ -92,6 +92,15 @@ struct RunArgs {
     /// Tantivy heap of loads and merges in MiB.
     #[arg(long, default_value_t = 256)]
     heap_mib: usize,
+    /// Reader process counts of the scale phase.
+    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8,16")]
+    scale_readers: Vec<usize>,
+    /// Seconds of the measured window of each scale step.
+    #[arg(long, default_value_t = 60)]
+    scale_secs: u64,
+    /// Modes of the scale phase: s3 (16 MiB cache, no disk tier), warm (own pre-warmed disk tier).
+    #[arg(long, value_delimiter = ',', default_value = "s3,warm")]
+    scale_modes: Vec<String>,
     /// Runs one phase in this process (the runner uses it for its child processes).
     #[arg(long, hide = true)]
     only: Option<String>,
@@ -122,6 +131,35 @@ enum Command {
         top_k: usize,
         #[arg(long)]
         get: Option<String>,
+    },
+    /// One reader process of the scale phase: open, report ready, run queries in a closed loop
+    /// from the start time on, write a result file.
+    #[command(hide = true)]
+    ScaleReader {
+        #[arg(long)]
+        root: String,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        index: String,
+        #[arg(long)]
+        queries: PathBuf,
+        #[arg(long)]
+        reader: usize,
+        #[arg(long)]
+        readers: usize,
+        #[arg(long)]
+        cache_mib: usize,
+        #[arg(long)]
+        disk_cache: Option<PathBuf>,
+        #[arg(long)]
+        secs: u64,
+        #[arg(long)]
+        ready: PathBuf,
+        #[arg(long)]
+        go: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -158,6 +196,43 @@ async fn main() -> ExitCode {
         println!("{report}");
         return ExitCode::SUCCESS;
     }
+    if let Some(Command::ScaleReader {
+        root,
+        namespace,
+        index,
+        queries,
+        reader,
+        readers,
+        cache_mib,
+        disk_cache,
+        secs,
+        ready,
+        go,
+        out,
+    }) = cli.command
+    {
+        let args = scale::ReaderArgs {
+            root,
+            namespace,
+            index,
+            queries,
+            reader,
+            readers,
+            cache_mib,
+            disk_cache,
+            secs,
+            ready,
+            go,
+            out,
+        };
+        return match scale::run_reader(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("spock-bench scale-reader: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let a = cli.run;
     let opts = Options {
         root: a.root.expect("required"),
@@ -181,6 +256,9 @@ async fn main() -> ExitCode {
         race_readers: a.race_readers,
         race_seed_docs: a.race_seed_docs,
         heap_mib: a.heap_mib,
+        scale_readers: a.scale_readers,
+        scale_secs: a.scale_secs,
+        scale_modes: a.scale_modes,
         exe: std::env::current_exe().unwrap_or_else(|_| "spock-bench".into()),
     };
     match bench::run(&opts, &a.phases, a.only.as_deref()).await {

@@ -1,4 +1,4 @@
-//! `spock-bench`: the measurement harness behind goals G1 to G17.
+//! `spock-bench`: the measurement harness behind goals G1 to G18.
 //!
 //! The binary runs the phases in order, each in a child process of itself (so peak RSS is
 //! per phase and a crash stays in the phase), and writes `<out>/<run>/<phase>.json` for each.
@@ -12,6 +12,7 @@ pub mod probe;
 pub mod race;
 pub mod read;
 pub mod report;
+pub mod scale;
 pub mod stats;
 
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use crate::writer::{Writer, WriterConfig};
 use crate::{Error, Result};
 
 /// The phases, in the order they run.
-pub const PHASES: [&str; 11] = [
+pub const PHASES: [&str; 12] = [
     "load",
     "change-1",
     "change-10",
@@ -38,6 +39,7 @@ pub const PHASES: [&str; 11] = [
     "parity",
     "race",
     "storage",
+    "scale",
 ];
 
 /// The phases whose files must exist before a phase runs.
@@ -46,7 +48,7 @@ fn prerequisite(phase: &str) -> Option<&'static str> {
         "change-1" => Some("load"),
         "change-10" => Some("change-1"),
         "merge" => Some("change-10"),
-        "cold" | "warm" | "get" => Some("load"),
+        "cold" | "warm" | "get" | "scale" => Some("load"),
         _ => None,
     }
 }
@@ -90,6 +92,12 @@ pub struct Options {
     pub race_seed_docs: usize,
     /// Tantivy heap of loads and merges in MiB.
     pub heap_mib: usize,
+    /// Reader process counts of the `scale` phase.
+    pub scale_readers: Vec<usize>,
+    /// Seconds of the measured window of each `scale` step.
+    pub scale_secs: u64,
+    /// Modes of the `scale` phase: `s3` (small cache, no disk tier) and `warm` (own disk tier).
+    pub scale_modes: Vec<String>,
     /// This binary, for the child processes.
     #[serde(skip)]
     pub exe: PathBuf,
@@ -214,6 +222,7 @@ async fn run_one(opts: &Options, phase: &str) -> Result<()> {
         "parity" => parity::run(opts).await?,
         "race" => race::run(opts).await?,
         "storage" => ingest::storage(opts).await?,
+        "scale" => scale::run(opts).await?,
         other => return Err(Error::Invalid(format!("unknown phase {other:?}"))),
     };
     let obj = body

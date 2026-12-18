@@ -17,7 +17,7 @@
 #   SPOCK_DATASET          dataset name(s), comma or space separated (required). With more than
 #                          one dataset the run id of each is "<run>-<dataset>".
 #   SPOCK_PHASES           comma list of phases or "all" (default all): load, change-1, change-10,
-#                          merge, cold, warm, get, segments, parity, race, storage
+#                          merge, cold, warm, get, segments, parity, race, storage, scale
 #   SPOCK_BENCH_SYNC       "s3" (default) or "dir:/path" (local mode: sync target is that dir)
 #   SPOCK_S3_BASE          S3 base (default: the bench bucket prefix, DEFAULT_S3_BASE below);
 #                          layout below it: data/<dataset>/, results/<run>/, bench/<run>/, p2-1-test/<run>/
@@ -62,7 +62,7 @@ SPOCK_RUN_S3_TESTS="${SPOCK_RUN_S3_TESTS:-0}"
 SPOCK_NAMESPACE="${SPOCK_NAMESPACE:-bench}"
 export AWS_REGION="$SPOCK_REGION" AWS_DEFAULT_REGION="$SPOCK_REGION"
 
-ALL_PHASES="load change-1 change-10 merge cold warm get segments parity race storage"
+ALL_PHASES="load change-1 change-10 merge cold warm get segments parity race storage scale"
 
 log() { printf '[box-run %s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { log "error: $*" >&2; exit 1; }
