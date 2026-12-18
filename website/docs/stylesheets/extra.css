@@ -1,0 +1,33 @@
+/* Status badges: the word carries the meaning; the dot and tint only reinforce it. */
+.badge {
+  --badge-color: #888;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.1em 0.55em;
+  border: 1px solid color-mix(in srgb, var(--badge-color) 45%, transparent);
+  border-radius: 0.25rem;
+  background: color-mix(in srgb, var(--badge-color) 8%, transparent);
+  color: var(--md-typeset-color);
+  /* Material scales rem with the viewport (root 20–24px), so size the badge from the surrounding text. */
+  font-size: 0.85em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+.badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--badge-color);
+  flex: none;
+}
+.badge.good { --badge-color: #0aac23; }
+.badge.warn { --badge-color: #fbb315; }
+.badge.bad  { --badge-color: #dc3c3d; }
+[data-md-color-scheme]:not([data-md-color-scheme="default"]) .badge {
+  background: color-mix(in srgb, var(--badge-color) 14%, transparent);
+  border-color: color-mix(in srgb, var(--badge-color) 60%, transparent);
+}
