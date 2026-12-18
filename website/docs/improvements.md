@@ -92,7 +92,7 @@ flowchart LR
 
 ## Spread keys across S3 prefixes
 
-**Problem.** S3 serves about 5,500 GET requests per second per prefix. At about 11 GETs per cold query, that is about 500 cold queries per second on one index. The scale run reached 2,200 GETs per second with no throttling, so the limit was not hit, but a busy index would hit it.
+**Problem.** S3 documents about 5,500 GET requests per second per prefix partition. At about 11 GETs per cold query that is about 500 cold queries per second on one index. The runs here reached 5,930 GETs per second from one process with no throttling, so the limit was not hit, but a busy index would reach it.
 
 **Change.** Put segment files under several prefixes, for example a short hash of the segment id at the start of the key.
 

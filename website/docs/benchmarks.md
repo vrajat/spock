@@ -2,9 +2,9 @@
 
 All results are from one W1M run (1M documents) on S3, from one m6gd.xlarge box (arm64, 4 vCPU) in the same region as the bucket. They show where the design stands, not what production would do.
 
-* 16 of the 18 goals are met or measured. G5 (warm queries on local disk) and G12 (writer memory on PMC) are pending.
+* 16 of the 18 goals are met or measured. G5 (warm queries on local disk) and G12 (writer memory on PMC) were not run.
 * The real-S3 tests in `tests/s3.rs` passed 4 of 4 on the box.
-* The second dataset, PMC, has not run.
+* The second dataset, PMC, was not run in this POC.
 
 The charts show p50, p90 and p99 per row. Each dot is labelled with its value. Hover a dot for its row and value. The axis is logarithmic when the values span more than 10x.
 
@@ -68,13 +68,13 @@ All results are on S3 (EC2).
 | G9 | 10% batch | < 5 min | 19.0 s | <span class="badge good">MET</span> |
 | G10 | Requests per batch | measured | 130 load, 25 (1%), 69 (10%) | <span class="badge">MEASURED</span> |
 | G11 | Freshness beyond the batch wall time | ≤ 1 s | 213 ms (1%), 224 ms (10%) | <span class="badge good">MET</span> |
-| G12 | Writer memory | ≤ 360 MiB | 250 MiB on W1M; PMC not run | <span class="badge warn">PENDING</span> |
+| G12 | Writer memory | ≤ 360 MiB | 250 MiB on W1M; PMC not run in this POC | <span class="badge warn">PENDING</span> |
 | G13 | Storage | measured | 1.086 GB before, 0.996 GB after maintenance | <span class="badge">MEASURED</span> |
 | G14 | Merge to one segment | measured | 81.9 s; 1.02 GiB read, 0.93 GiB written | <span class="badge">MEASURED</span> |
 | G15 | Latency vs segments (1, 2, 5, 10) | measured | cold p50 370–381 ms; warm p50 2.0–4.5 ms; GETs 16.9–68.9 | <span class="badge">MEASURED</span> |
 | G16 | Parity with one Tantivy index | 100% / ≥ 0.9 / 100% | 1.000 / 0.979 / 1.000, 0 count mismatches | <span class="badge good">MET</span> |
 | G17 | Readers during loads and merges | 0 errors, 0 mixed | 0, 0 ([Do reads scale?](scale.md)) | <span class="badge good">MET</span> |
-| G18 | Reader processes against one index (1 to 16) | measured | S3: 197.6 queries/s at 16 (15.7×), p50 78–83 ms, 0 errors; warm: about 1,300 queries/s, CPU bound ([Do reads scale?](scale.md)) | <span class="badge">MEASURED</span> |
+| G18 | Reader processes (1 to 16) and queries in flight per process | measured | S3: 197.6 queries/s at 16 (15.7×), p50 78–83 ms, 0 errors; one process with 64 in flight: about 640 queries/s from S3; warm: about 1,400 queries/s; CPU bound ([Do reads scale?](scale.md)) | <span class="badge">MEASURED</span> |
 
 Status: <span class="badge good">MET</span> within target, <span class="badge warn">PENDING</span> no result yet or only partly run, <span class="badge">MEASURED</span> no target, the value is the result.
 

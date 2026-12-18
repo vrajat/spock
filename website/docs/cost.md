@@ -95,7 +95,7 @@ A merge keeps the old segments until `expire` runs, so run `expire` after `merge
 ## Not measured
 
 * Compute for the reader and writer machines.
-* The same numbers on the second dataset, PMC.
+* The same numbers on a second, larger dataset (PMC). It was not run in this POC.
 
 ??? note "Arithmetic"
     Prices are S3 Standard list prices from the PRD: $0.0004 per 1,000 GETs and $0.005 per 1,000 PUTs. A GET here means GET, ranged GET and HEAD requests.

@@ -72,6 +72,29 @@ def main():
                 for mode, v in sc["modes"].items()
             },
         }
+    if (d / "inflight.json").exists():
+        inf = load(d, "inflight")
+        data["inflight"] = {
+            mode: {
+                "stop_reason": v.get("stop_reason"),
+                "steps": [
+                    {
+                        "readers": st["concurrency"],
+                        "qps": st["qps"],
+                        "speedup": st["qps"] / v["steps"][0]["qps"],
+                        "ms": pct(st["latency_ms"]),
+                        "gets_per_s": st["gets_per_s"],
+                        "mb_per_s": st["bytes_per_s"] / 1e6,
+                        "cpu_busy": st["box_cpu_busy_fraction"],
+                        "gets_per_query_vs_c1": st.get("gets_per_query_vs_c1"),
+                        "errors": st["errors"],
+                        "throttles": st["throttles"],
+                    }
+                    for st in v["steps"]
+                ],
+            }
+            for mode, v in inf["modes"].items()
+        }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=1) + "\n")
     print("wrote", out.name)

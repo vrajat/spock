@@ -1,0 +1,45 @@
+<div class="pct">
+<svg viewBox="0 0 760 360" role="img" aria-label="One reader process: queries per second by queries in flight, every query reading from S3" xmlns="http://www.w3.org/2000/svg">
+<title>One reader process: queries per second by queries in flight, every query reading from S3</title><desc>1 readers: 12.9 queries/s; 2 readers: 25.6 queries/s; 4 readers: 49.6 queries/s; 8 readers: 100.0 queries/s; 16 readers: 206.3 queries/s; 32 readers: 429.0 queries/s; 64 readers: 641.0 queries/s. Dashed line: perfect scaling from one reader.</desc>
+<line class="grid" x1="70" x2="690" y1="296.0" y2="296.0"/>
+<text class="tick" x="60" y="300.0" text-anchor="end">10</text>
+<line class="grid" x1="70" x2="690" y1="256.9" y2="256.9"/>
+<text class="tick" x="60" y="260.9" text-anchor="end">20</text>
+<line class="grid" x1="70" x2="690" y1="205.1" y2="205.1"/>
+<text class="tick" x="60" y="209.1" text-anchor="end">50</text>
+<line class="grid" x1="70" x2="690" y1="166.0" y2="166.0"/>
+<text class="tick" x="60" y="170.0" text-anchor="end">100</text>
+<line class="grid" x1="70" x2="690" y1="126.9" y2="126.9"/>
+<text class="tick" x="60" y="130.9" text-anchor="end">200</text>
+<line class="grid" x1="70" x2="690" y1="75.1" y2="75.1"/>
+<text class="tick" x="60" y="79.1" text-anchor="end">500</text>
+<line class="grid" x1="70" x2="690" y1="36.0" y2="36.0"/>
+<text class="tick" x="60" y="40.0" text-anchor="end">1,000</text>
+<text class="tick unit" x="40" y="22" text-anchor="start">queries/s (log)</text>
+<text class="tick" x="82.0" y="314" text-anchor="middle">1</text>
+<text class="tick" x="183.3" y="314" text-anchor="middle">2</text>
+<text class="tick" x="284.7" y="314" text-anchor="middle">4</text>
+<text class="tick" x="386.0" y="314" text-anchor="middle">8</text>
+<text class="tick" x="487.3" y="314" text-anchor="middle">16</text>
+<text class="tick" x="588.7" y="314" text-anchor="middle">32</text>
+<text class="tick" x="690.0" y="314" text-anchor="middle">64</text>
+<text class="tick unit" x="380.0" y="332" text-anchor="middle">queries in flight (one process) (log)</text>
+<polyline class="ideal" points="82.0,281.6 183.3,242.4 284.7,203.3 386.0,164.1 487.3,125.0 588.7,85.9 690.0,46.7"/>
+<polyline class="measured" points="82.0,281.6 183.3,242.9 284.7,205.6 386.0,166.0 487.3,125.1 588.7,83.8 690.0,61.1"/>
+<circle class="dot p50" cx="82.0" cy="281.6" r="5.5"><title>1 in flight · 12.9 queries/s (1.00x), p50 77.5 ms, CPU 1%</title></circle>
+<text class="val" x="82.0" y="269.6" text-anchor="middle">13</text>
+<circle class="dot p50" cx="183.3" cy="242.9" r="5.5"><title>2 in flight · 25.6 queries/s (1.98x), p50 79.3 ms, CPU 4%</title></circle>
+<text class="val" x="183.3" y="230.9" text-anchor="middle">26</text>
+<circle class="dot p50" cx="284.7" cy="205.6" r="5.5"><title>4 in flight · 49.6 queries/s (3.84x), p50 82.2 ms, CPU 9%</title></circle>
+<text class="val" x="284.7" y="193.6" text-anchor="middle">50</text>
+<circle class="dot p50" cx="386.0" cy="166.0" r="5.5"><title>8 in flight · 100.0 queries/s (7.74x), p50 82.1 ms, CPU 18%</title></circle>
+<text class="val" x="386.0" y="154.0" text-anchor="middle">100</text>
+<circle class="dot p50" cx="487.3" cy="125.1" r="5.5"><title>16 in flight · 206.3 queries/s (15.97x), p50 80.5 ms, CPU 35%</title></circle>
+<text class="val" x="487.3" y="113.1" text-anchor="middle">206</text>
+<circle class="dot p50" cx="588.7" cy="83.8" r="5.5"><title>32 in flight · 429.0 queries/s (33.21x), p50 78.6 ms, CPU 65%</title></circle>
+<text class="val" x="588.7" y="71.8" text-anchor="middle">429</text>
+<circle class="dot p50" cx="690.0" cy="61.1" r="5.5"><title>64 in flight · 641.0 queries/s (49.63x), p50 101 ms, CPU 87%</title></circle>
+<text class="val" x="690.0" y="49.1" text-anchor="middle">641</text>
+<circle class="dot p50" cx="70" cy="350" r="5"/><text class="legend" x="81" y="354">measured</text>
+<line class="ideal" x1="170" x2="198" y1="350" y2="350"/><text class="legend" x="204" y="354">perfect scaling (in flight x the rate at 1)</text>
+</svg></div>

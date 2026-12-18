@@ -108,18 +108,30 @@ def chart(name, title, rows, unit, dec="auto"):
     (OUT / f"{name}.html").write_text("\n".join(o) + "\n")
 
 
-def throughput(name, title, steps):
+def throughput(name, title, steps, xlog=False, xlabel="reader processes", what="readers"):
     """Queries/s against reader count (linear x axis from 0), with the ideal line N x qps(1)."""
     L = 70
     plot_w = W - L - RIGHT
     ns = [st["readers"] for st in steps]
     q1 = steps[0]["qps"] / steps[0]["readers"]
     ideal = [q1 * n for n in ns]
-    hi, ticks = nice_linear(max(ideal + [st["qps"] for st in steps]) * 1.05)
+    top = max(ideal + [st["qps"] for st in steps])
+    if xlog:
+        lo_y = 10 ** math.floor(math.log10(min(st["qps"] for st in steps) * 0.8))
+        hi = 10 ** math.ceil(math.log10(top * 1.1))
+        ticks = log_ticks(lo_y, hi)
+    else:
+        hi, ticks = nice_linear(top * 1.05)
     PH = 260
-    x = lambda n: L + n / ns[-1] * plot_w
-    y = lambda v: TOP + PH - v / hi * PH
-    H = TOP + PH + 52
+    if xlog:
+        x = lambda n: L + 12 + math.log2(n / ns[0]) / math.log2(ns[-1] / ns[0]) * (plot_w - 12)
+    else:
+        x = lambda n: L + n / ns[-1] * plot_w
+    if xlog:
+        y = lambda v: TOP + PH - (math.log10(v) - math.log10(lo_y)) / (math.log10(hi) - math.log10(lo_y)) * PH
+    else:
+        y = lambda v: TOP + PH - v / hi * PH
+    H = TOP + PH + 64
     desc = "; ".join(f"{st['readers']} readers: {st['qps']:,.1f} queries/s" for st in steps)
     o = ['<div class="pct">',
          f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, {chr(34): "&quot;"})}" xmlns="http://www.w3.org/2000/svg">',
@@ -127,22 +139,22 @@ def throughput(name, title, steps):
     for t in ticks:
         o.append(f'<line class="grid" x1="{L}" x2="{W - RIGHT}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>')
         o.append(f'<text class="tick" x="{L - 10}" y="{y(t) + 4:.1f}" text-anchor="end">{t:,.0f}</text>')
-    o.append(f'<text class="tick unit" x="{L - 10}" y="{TOP - 14}" text-anchor="end">queries/s</text>')
-    for n in [0] + ns:
+    o.append(f'<text class="tick unit" x="{L - 30}" y="{TOP - 14}" text-anchor="start">queries/s{" (log)" if xlog else ""}</text>')
+    for n in (ns if xlog else [0] + ns):
         o.append(f'<text class="tick" x="{x(n):.1f}" y="{TOP + PH + 18}" text-anchor="middle">{n}</text>')
-    o.append(f'<text class="tick unit" x="{L + plot_w / 2:.1f}" y="{TOP + PH + 36}" text-anchor="middle">reader processes</text>')
+    o.append(f'<text class="tick unit" x="{L + plot_w / 2:.1f}" y="{TOP + PH + 36}" text-anchor="middle">{xlabel}{" (log)" if xlog else ""}</text>')
     pts = " ".join(f"{x(n):.1f},{y(v):.1f}" for n, v in zip(ns, ideal) if v <= hi)
     o.append(f'<polyline class="ideal" points="{pts}"/>')
     pts = " ".join(f"{x(st['readers']):.1f},{y(st['qps']):.1f}" for st in steps)
     o.append(f'<polyline class="measured" points="{pts}"/>')
     for st in steps:
         cx, cy = x(st["readers"]), y(st["qps"])
-        tip = f"{st['readers']} readers · {st['qps']:,.1f} queries/s ({st['speedup']:.2f}x), p50 {fmt(st['ms']['p50'], 'auto')} ms, CPU {st['cpu_busy'] * 100:.0f}%"
+        tip = f"{st['readers']} {what} · {st['qps']:,.1f} queries/s ({st['speedup']:.2f}x), p50 {fmt(st['ms']['p50'], 'auto')} ms, CPU {st['cpu_busy'] * 100:.0f}%"
         o.append(f'<circle class="dot p50" cx="{cx:.1f}" cy="{cy:.1f}" r="5.5"><title>{escape(tip)}</title></circle>')
         o.append(f'<text class="val" x="{cx:.1f}" y="{cy - 12:.1f}" text-anchor="middle">{st["qps"]:,.0f}</text>')
     lx, ly = L, H - 6
     o.append(f'<circle class="dot p50" cx="{lx}" cy="{ly - 4}" r="5"/><text class="legend" x="{lx + 11}" y="{ly}">measured</text>')
-    o.append(f'<line class="ideal" x1="{lx + 100}" x2="{lx + 128}" y1="{ly - 4}" y2="{ly - 4}"/><text class="legend" x="{lx + 134}" y="{ly}">perfect scaling (readers x one reader)</text>')
+    o.append(f'<line class="ideal" x1="{lx + 100}" x2="{lx + 128}" y1="{ly - 4}" y2="{ly - 4}"/><text class="legend" x="{lx + 134}" y="{ly}">perfect scaling ({what} x the rate at 1)</text>')
     o.append("</svg></div>")
     (OUT / f"{name}.html").write_text("\n".join(o) + "\n")
 
@@ -172,6 +184,16 @@ def main():
             throughput(f"scale-{mode}-qps", f"Queries per second by number of reader processes, {label}", steps)
             chart(f"scale-{mode}-latency", f"Query latency by number of reader processes, {label}",
                   [(f"{st['readers']} reader{'s' if st['readers'] > 1 else ''}", st["ms"]) for st in steps], "ms")
+    inf = DATA.get("inflight")
+    if inf:
+        s3 = [st for st in inf["s3"]["steps"] if st["readers"] <= 64]
+        throughput("inflight-s3-qps", "One reader process: queries per second by queries in flight, every query reading from S3",
+                   s3, xlog=True, xlabel="queries in flight (one process)", what="in flight")
+        chart("inflight-s3-latency", "One reader process: latency by queries in flight, reading from S3",
+              [(f"{st['readers']} in flight", st["ms"]) for st in s3], "ms")
+        w = inf["warm"]["steps"]
+        throughput("inflight-warm-qps", "One reader process: queries per second by queries in flight, warm disk cache",
+                   w, xlog=True, xlabel="queries in flight (one process)", what="in flight")
     print("wrote", len(list(OUT.glob("*.html"))), "charts")
 
 

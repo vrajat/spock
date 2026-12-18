@@ -16,9 +16,9 @@ Readers share nothing but immutable files on S3, so more readers should add capa
 
     errors or S3 throttles at 2,200 GETs per second.
 
--   <span class="stat">1,300</span>
+-   <span class="stat">640</span>
 
-    queries per second from warm readers on one 4-CPU box, where the CPUs run out.
+    queries per second from one reader process reading from S3, with 64 queries in flight, until the 4 CPUs run out.
 
 </div>
 
@@ -54,7 +54,30 @@ Past 4 readers the extra queries wait for a CPU, so latency grows: p99 goes from
 
 ## How much one reader can do
 
-Each reader above runs one query at a time, so one reader's rate is just 1 ÷ latency. A separate run will give one reader more and more queries in flight until it hits a limit, and show what saturates. Not run yet.
+The runs above give each reader one query at a time, so one reader's rate there is just 1 ÷ latency. A separate run gave one reader process more and more queries in flight, doubling from 1, until a limit.
+
+Reading from S3, one process scales with queries in flight up to 32, then the box's 4 CPUs run out. At 64 in flight it answers about 640 queries per second, with CPU at 87% and p50 at 101 ms.
+
+--8<-- "snippets/charts/inflight-s3-qps.html"
+
+--8<-- "snippets/charts/inflight-s3-latency.html"
+
+| In flight | Queries/s | p50 | p99 | S3 GETs/s | Network | Box CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 13 | 78 ms | 113 ms | 117 | 4 MB/s | 1% |
+| 8 | 100 | 82 ms | 111 ms | 1,111 | 48 MB/s | 18% |
+| 32 | 429 | 79 ms | 109 ms | 4,382 | 176 MB/s | 65% |
+| 64 | 641 | 101 ms | 170 ms | 5,930 | 248 MB/s | 87% |
+
+There were no errors and no S3 throttles, including at 5,930 GETs per second. At 64 in flight the network ran at about 2 Gbps, above the box's 1.25 Gbps baseline, on burst credits.
+
+Past 64 in flight, the reader's cache (sized with the number in flight) starts to hold the working set, so queries stop reading from S3 and the run turns into a warm-cache test. It peaked at about 1,420 queries per second at 1,024 in flight, CPU bound, with p50 near 600 ms. Those steps are left out of the charts.
+
+With a warm disk cache, one process reaches about 1,400 queries per second at 16 to 32 in flight, with the CPUs at 97 to 98%. About the same ceiling 8 to 16 separate warm readers reached (1,320 to 1,350).
+
+--8<-- "snippets/charts/inflight-warm-qps.html"
+
+So one reader process can use the whole box. On this 4-vCPU box the limit is CPU in both cases: about 640 queries per second when every query reads from S3, and about 1,400 with a warm cache.
 
 ## The design argument
 
