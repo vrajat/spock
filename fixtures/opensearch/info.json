@@ -1,0 +1,16 @@
+{
+  "description": "info",
+  "request": {
+    "method": "GET",
+    "path": "/"
+  },
+  "status": 200,
+  "expect": {
+    "name": "spock",
+    "cluster_name": "spock",
+    "version": {
+      "number": "<string>"
+    },
+    "tagline": "<string>"
+  }
+}

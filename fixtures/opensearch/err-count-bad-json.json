@@ -1,0 +1,22 @@
+{
+  "description": "err-count-bad-json",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_count",
+    "body": "["
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "parsing_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "parsing_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}

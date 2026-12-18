@@ -40,6 +40,8 @@ type Fetched = Option<std::result::Result<OwnedBytes, String>>;
 
 /// Blocks registered for the next flush of one object, for one counter scope.
 struct Pending {
+    /// Tells a timer flush which registration it was armed for.
+    generation: u64,
     store: Store,
     key: String,
     size: u64,
@@ -49,8 +51,8 @@ struct Pending {
 
 type Slot = (Arc<str>, usize);
 
-/// A run of blocks to fetch with one GET, and the blocks of it that someone waits for.
-type Run = (Range<u64>, Vec<(u64, watch::Sender<Fetched>)>);
+/// What a registration returns: waits, the slot, and the generation if it needs a timer.
+type Registered = (Vec<(usize, watch::Receiver<Fetched>)>, Slot, Option<u64>);
 
 #[derive(Default)]
 struct Fetches {
@@ -72,6 +74,86 @@ impl Drop for Landed {
         for k in &self.keys {
             f.inflight.remove(k);
         }
+    }
+}
+
+/// What a flush of one slot needs to fetch its blocks.
+struct FlushJob {
+    cache: Arc<BlockCache>,
+    url: Arc<str>,
+    store: Store,
+    key: String,
+    size: u64,
+    scope: Option<Arc<Counters>>,
+}
+
+impl FlushJob {
+    /// Plans runs over `blocks` (sorted by id) and spawns one fetch per run.
+    fn fetch_runs(&self, blocks: Vec<(u64, watch::Sender<Fetched>)>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = blocks.iter().map(|(id, _)| *id).collect();
+        let mut txs = blocks.into_iter();
+        for r in plan_runs(&ids) {
+            let wanted: Vec<_> = txs.by_ref().take(r.len()).collect();
+            self.fetch_run(ids[r.start]..ids[r.end - 1] + 1, wanted);
+        }
+    }
+
+    fn fetch_run(&self, run: Range<u64>, wanted: Vec<(u64, watch::Sender<Fetched>)>) {
+        let cache = self.cache.clone();
+        let (store, key, url, size) = (
+            self.store.clone(),
+            self.key.clone(),
+            self.url.clone(),
+            self.size,
+        );
+        let guard = Landed {
+            cache: self.cache.clone(),
+            keys: wanted.iter().map(|(id, _)| (url.clone(), *id)).collect(),
+        };
+        let fetch = async move {
+            let _guard = guard;
+            let from = run.start * BLOCK;
+            let to = (run.end * BLOCK).min(size);
+            let bytes = match store.read_range(&key, from..to).await {
+                Ok(b) => b,
+                Err(e) => {
+                    for (_, tx) in &wanted {
+                        tx.send_replace(Some(Err(e.to_string())));
+                    }
+                    return;
+                }
+            };
+            let slice = |id: u64| {
+                let start = ((id - run.start) * BLOCK) as usize;
+                let end = (start + BLOCK as usize).min(bytes.len());
+                OwnedBytes::new(bytes[start..end].to_vec())
+            };
+            // Gap blocks are cached too: they were paid for. Memory first, then the disk
+            // files on a blocking thread, then the waiters are told.
+            let blocks: Vec<(u64, OwnedBytes)> = run.clone().map(|id| (id, slice(id))).collect();
+            for (id, b) in &blocks {
+                cache.insert((url.clone(), *id), b.clone());
+            }
+            if cache.disk.is_some() {
+                let (c, u) = (cache.clone(), url.clone());
+                let _ = crate::storage::spawn_blocking(move || {
+                    for (id, b) in &blocks {
+                        c.write_disk(&u, *id, b);
+                    }
+                })
+                .await;
+            }
+            cache
+                .fetched
+                .fetch_add(run.end - run.start, Ordering::Relaxed);
+            for (id, tx) in &wanted {
+                tx.send_replace(Some(Ok(slice(*id))));
+            }
+        };
+        tokio::spawn(in_scope(self.scope.clone(), fetch));
     }
 }
 
@@ -111,6 +193,7 @@ pub struct BlockCache {
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
     fetched: AtomicU64,
+    generation: AtomicU64,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -140,6 +223,7 @@ impl BlockCache {
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         }))
     }
 
@@ -191,10 +275,13 @@ impl BlockCache {
         }
         let first = range.start / BLOCK;
         let mut blocks: Vec<Option<OwnedBytes>> = blocks_of(&range)
-            .map(|b| self.block(url, size, b))
+            .map(|b| self.block_in_memory(url, b))
             .collect();
         if blocks.iter().any(Option::is_none) {
-            let (waits, slot) = self.register(store, url, key, size, first, &blocks);
+            let (waits, slot, armed) = self.register(store, url, key, size, first, &blocks);
+            if let Some(generation) = armed {
+                self.arm_timer(slot.clone(), generation);
+            }
             let flush = FlushOnDrop {
                 cache: self.clone(),
                 slot,
@@ -218,7 +305,8 @@ impl BlockCache {
     }
 
     /// Registers the missing blocks: waits on those in flight, queues the rest. Returns what to
-    /// wait for (index into the read's blocks, receiver) and the pending slot used.
+    /// wait for (index into the read's blocks, receiver), the pending slot used, and the
+    /// generation of the pending entry if this call created it (it needs a timer).
     fn register(
         &self,
         store: &Store,
@@ -227,8 +315,9 @@ impl BlockCache {
         size: u64,
         first: u64,
         blocks: &[Option<OwnedBytes>],
-    ) -> (Vec<(usize, watch::Receiver<Fetched>)>, Slot) {
+    ) -> Registered {
         let scope = capture_scope();
+        let mut armed = None;
         let slot = (
             url.clone(),
             scope.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize),
@@ -252,18 +341,54 @@ impl BlockCache {
             f.inflight.insert(bk, rx.clone());
             f.pending
                 .entry(slot.clone())
-                .or_insert_with(|| Pending {
-                    store: store.clone(),
-                    key: key.to_string(),
-                    size,
-                    scope: scope.clone(),
-                    blocks: BTreeMap::new(),
+                .or_insert_with(|| {
+                    let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+                    armed = Some(generation);
+                    Pending {
+                        generation,
+                        store: store.clone(),
+                        key: key.to_string(),
+                        size,
+                        scope: scope.clone(),
+                        blocks: BTreeMap::new(),
+                    }
                 })
                 .blocks
                 .insert(id, tx);
             waits.push((i, rx));
         }
-        (waits, slot)
+        (waits, slot, armed)
+    }
+
+    /// A backstop for a read that registered blocks and is then neither polled nor dropped
+    /// (a parked future): after [`FLUSH_AFTER`] the blocks are fetched anyway, so the reads that
+    /// wait on them (in-flight dedupe) are not stalled. The normal flush, one task yield after
+    /// the registration, finds the slot empty or of a newer generation and the timer does
+    /// nothing.
+    fn arm_timer(self: &Arc<Self>, slot: Slot, generation: u64) {
+        let Ok(rt) = Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        rt.spawn(async move {
+            tokio::time::sleep(FLUSH_AFTER).await;
+            if let Some(cache) = weak.upgrade() {
+                cache.flush_generation(&slot, generation);
+            }
+        });
+    }
+
+    fn flush_generation(self: &Arc<Self>, slot: &Slot, generation: u64) {
+        let due = self
+            .fetches
+            .lock()
+            .unwrap()
+            .pending
+            .get(slot)
+            .is_some_and(|p| p.generation == generation);
+        if due {
+            self.flush(slot);
+        }
     }
 
     /// Takes the blocks pending in `slot` and starts one fetch per merged run.
@@ -278,68 +403,75 @@ impl BlockCache {
             }
             return;
         };
-        let url = &slot.0;
+        let url = slot.0.clone();
         let Pending {
+            generation: _,
             store,
             key,
             size,
             scope,
             blocks,
         } = pending;
-        let ids: Vec<u64> = blocks.keys().copied().collect();
-        let mut runs: Vec<Run> = vec![];
-        let mut txs = blocks.into_iter();
-        for r in plan_runs(&ids) {
-            let wanted: Vec<_> = txs.by_ref().take(r.len()).collect();
-            runs.push((ids[r.start]..ids[r.end - 1] + 1, wanted));
-        }
-        for (run, wanted) in runs {
-            let cache = self.clone();
-            let (store, key, url) = (store.clone(), key.clone(), url.clone());
-            let guard = Landed {
-                cache: self.clone(),
-                keys: wanted.iter().map(|(id, _)| (url.clone(), *id)).collect(),
-            };
-            let fetch = async move {
-                let _guard = guard;
-                let from = run.start * BLOCK;
-                let to = (run.end * BLOCK).min(size);
-                let bytes = match store.read_range(&key, from..to).await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        for (_, tx) in &wanted {
-                            tx.send_replace(Some(Err(e.to_string())));
+        let job = FlushJob {
+            cache: self.clone(),
+            url,
+            store,
+            key,
+            size,
+            scope: scope.clone(),
+        };
+        let blocks: Vec<(u64, watch::Sender<Fetched>)> = blocks.into_iter().collect();
+        if self.disk.is_some() {
+            // The disk lookup happens here, after the whole round has registered, so it cannot
+            // split the round. It never runs on an async worker.
+            rt.spawn(in_scope(scope, async move {
+                let (cache, url) = (job.cache.clone(), job.url.clone());
+                let ids: Vec<u64> = blocks.iter().map(|(id, _)| *id).collect();
+                let size = job.size;
+                let found = crate::storage::spawn_blocking(move || {
+                    ids.iter()
+                        .map(|&id| cache.block_on_disk(&url, size, id))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                let mut missing = vec![];
+                for (i, (id, tx)) in blocks.into_iter().enumerate() {
+                    match found.get(i).cloned().flatten() {
+                        Some(b) => {
+                            tx.send_replace(Some(Ok(b)));
+                            let _landed = Landed {
+                                cache: job.cache.clone(),
+                                keys: vec![(job.url.clone(), id)],
+                            };
                         }
-                        return;
+                        None => missing.push((id, tx)),
                     }
-                };
-                let slice = |id: u64| {
-                    let start = ((id - run.start) * BLOCK) as usize;
-                    let end = (start + BLOCK as usize).min(bytes.len());
-                    OwnedBytes::new(bytes[start..end].to_vec())
-                };
-                // Gap blocks are cached too: they were paid for.
-                for id in run.clone() {
-                    cache.put(&url, id, &slice(id));
                 }
-                cache
-                    .fetched
-                    .fetch_add(run.end - run.start, Ordering::Relaxed);
-                for (id, tx) in &wanted {
-                    tx.send_replace(Some(Ok(slice(*id))));
-                }
-            };
-            rt.spawn(in_scope(scope.clone(), fetch));
+                job.fetch_runs(missing);
+            }));
+        } else {
+            job.fetch_runs(blocks);
         }
     }
 
-    /// A block from memory, else from disk (then promoted to memory).
+    /// A block from memory, else from disk (then promoted to memory). Blocks on the disk read:
+    /// async code uses [`BlockCache::read`].
     fn block(&self, url: &Arc<str>, size: u64, block: u64) -> Option<OwnedBytes> {
+        self.block_in_memory(url, block)
+            .or_else(|| self.block_on_disk(url, size, block))
+    }
+
+    fn block_in_memory(&self, url: &Arc<str>, block: u64) -> Option<OwnedBytes> {
         let key = (url.clone(), block);
-        if let Some(b) = self.memory.lock().unwrap().lru.get(&key) {
-            self.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(b.clone());
-        }
+        let b = self.memory.lock().unwrap().lru.get(&key).cloned()?;
+        self.memory_hits.fetch_add(1, Ordering::Relaxed);
+        Some(b)
+    }
+
+    /// A block from the disk tier, promoted to memory. Blocking I/O.
+    fn block_on_disk(&self, url: &Arc<str>, size: u64, block: u64) -> Option<OwnedBytes> {
+        let key = (url.clone(), block);
         let expected = BLOCK.min(size - block * BLOCK) as usize;
         let bytes = std::fs::read(self.disk_path(url, block)?).ok()?;
         if bytes.len() != expected {
@@ -351,9 +483,9 @@ impl BlockCache {
         Some(b)
     }
 
-    /// Stores a fetched block in memory and, if there is a disk directory, on disk.
-    /// A failed disk write is ignored: the cache is an optimization.
-    fn put(&self, url: &Arc<str>, block: u64, bytes: &OwnedBytes) {
+    /// Writes a block to the disk directory, if there is one. Blocking I/O. A failed write is
+    /// ignored: the cache is an optimization.
+    fn write_disk(&self, url: &Arc<str>, block: u64, bytes: &OwnedBytes) {
         if let Some(path) = self.disk_path(url, block) {
             let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
             if std::fs::write(&tmp, bytes.as_slice()).is_ok() {
@@ -361,7 +493,38 @@ impl BlockCache {
             }
             let _ = std::fs::remove_file(&tmp);
         }
-        self.insert((url.clone(), block), bytes.clone());
+    }
+
+    /// Removes the files in `dir` that are cache files of an older layout or leftovers of a
+    /// crashed write: `<hash>-<N>.blk` (before the block size was in the name),
+    /// `<hash>-<size>-<N>.blk` with another block size, and `*.tmp-*` files older than an hour. Files of the
+    /// current layout and files that are not cache files at all stay. Returns the number
+    /// removed. Blocking I/O; call it before the cache is used, from a blocking thread.
+    pub fn housekeeping(dir: &std::path::Path) -> io::Result<usize> {
+        let mut removed = 0;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // A temporary file may belong to a write that is running in another process.
+            let old_enough = || {
+                !name.contains(".tmp-")
+                    || entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > TMP_GRACE)
+            };
+            if entry.file_type()?.is_file()
+                && is_stale_cache_file(name)
+                && old_enough()
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn insert(&self, key: BlockKey, bytes: OwnedBytes) {
@@ -381,6 +544,34 @@ impl BlockCache {
     fn disk_path(&self, url: &str, block: u64) -> Option<PathBuf> {
         let dir = self.disk.as_ref()?;
         Some(dir.join(format!("{:016x}-{BLOCK}-{block}.blk", fnv1a(url))))
+    }
+}
+
+/// How long a registered block waits for its read to flush it before the timer does.
+pub const FLUSH_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Age after which a temporary cache file is a leftover.
+const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A file name that an older layout wrote, or a temporary file of a write that did not finish.
+fn is_stale_cache_file(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_hash = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some((stem, tmp)) = name.split_once(".tmp-") {
+        let mut parts = stem.split('-');
+        let (hash, a, b) = (parts.next(), parts.next(), parts.next());
+        return !tmp.is_empty() && hash.is_some_and(is_hash) && a.is_some_and(digits) && {
+            b.is_none_or(digits) && parts.next().is_none()
+        };
+    }
+    let Some(stem) = name.strip_suffix(".blk") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    match parts.as_slice() {
+        [hash, n] => is_hash(hash) && digits(n),
+        [hash, size, n] => is_hash(hash) && digits(size) && digits(n) && *size != BLOCK.to_string(),
+        _ => false,
     }
 }
 

@@ -1,0 +1,32 @@
+{
+  "description": "search-match-all-size-0",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "query": {
+        "match_all": {}
+      },
+      "size": 0
+    }
+  },
+  "status": 200,
+  "expect": {
+    "took": "<number>",
+    "timed_out": false,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    },
+    "hits": {
+      "total": {
+        "value": 5,
+        "relation": "eq"
+      },
+      "max_score": "<any>",
+      "hits": []
+    }
+  }
+}

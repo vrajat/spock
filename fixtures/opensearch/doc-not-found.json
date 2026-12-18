@@ -1,0 +1,13 @@
+{
+  "description": "doc-not-found",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_doc/nope"
+  },
+  "status": 404,
+  "expect": {
+    "_index": "docs",
+    "_id": "nope",
+    "found": false
+  }
+}

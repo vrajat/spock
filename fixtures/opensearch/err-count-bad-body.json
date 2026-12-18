@@ -1,0 +1,24 @@
+{
+  "description": "err-count-bad-body",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_count",
+    "body": {
+      "size": 1
+    }
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "parsing_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "parsing_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}

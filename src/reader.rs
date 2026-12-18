@@ -188,7 +188,10 @@ impl Reader {
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
         let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
-        let cache = BlockCache::new(config.cache_bytes, config.disk_cache.clone())?;
+        let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
+        let cache = crate::storage::spawn_blocking(move || BlockCache::new(bytes, disk))
+            .await
+            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
         let shared = Arc::new(Shared {
             catalog,
             index: index.clone(),

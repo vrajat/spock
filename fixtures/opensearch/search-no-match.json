@@ -1,0 +1,33 @@
+{
+  "description": "search-no-match",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "query": {
+        "match": {
+          "body": "zzzznomatch"
+        }
+      }
+    }
+  },
+  "status": 200,
+  "expect": {
+    "took": "<number>",
+    "timed_out": false,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    },
+    "hits": {
+      "total": {
+        "value": 0,
+        "relation": "eq"
+      },
+      "max_score": "<any>",
+      "hits": []
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "description": "err-unknown-key",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "aggs": {}
+    }
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "parsing_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "parsing_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}

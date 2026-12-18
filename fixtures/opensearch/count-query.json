@@ -1,0 +1,24 @@
+{
+  "description": "count-query",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_count",
+    "body": {
+      "query": {
+        "term": {
+          "attrs.lang": "en"
+        }
+      }
+    }
+  },
+  "status": 200,
+  "expect": {
+    "count": 3,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    }
+  }
+}

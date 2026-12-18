@@ -1,0 +1,26 @@
+{
+  "description": "no body is match_all",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_search"
+  },
+  "status": 200,
+  "expect": {
+    "took": "<number>",
+    "timed_out": false,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    },
+    "hits": {
+      "total": {
+        "value": 5,
+        "relation": "eq"
+      },
+      "max_score": "<any>",
+      "hits": "<array>"
+    }
+  }
+}

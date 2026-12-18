@@ -1,0 +1,17 @@
+{
+  "description": "count-empty-body",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_count"
+  },
+  "status": 200,
+  "expect": {
+    "count": 5,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    }
+  }
+}

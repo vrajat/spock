@@ -1,0 +1,46 @@
+{
+  "description": "search-match",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "query": {
+        "match": {
+          "body": "tantivy"
+        }
+      }
+    }
+  },
+  "status": 200,
+  "expect": {
+    "took": "<number>",
+    "timed_out": false,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    },
+    "hits": {
+      "total": {
+        "value": 1,
+        "relation": "eq"
+      },
+      "max_score": "<number>",
+      "hits": [
+        {
+          "_index": "docs",
+          "_id": "d2",
+          "_score": "<number>",
+          "_source": {
+            "title": "Tantivy",
+            "body": "Tantivy is a full-text search engine library written in Rust.",
+            "url": "https://example.org/tantivy",
+            "lang": "en",
+            "year": 2016
+          }
+        }
+      ]
+    }
+  }
+}

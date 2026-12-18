@@ -9,6 +9,8 @@ pub mod ingest;
 pub mod maintainer;
 pub mod query;
 pub mod reader;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod storage;
 pub mod table;
 pub mod writer;

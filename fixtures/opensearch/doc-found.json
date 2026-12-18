@@ -1,0 +1,21 @@
+{
+  "description": "doc-found",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_doc/d1"
+  },
+  "status": 200,
+  "expect": {
+    "_index": "docs",
+    "_id": "d1",
+    "found": true,
+    "_source": {
+      "title": "Apache Iceberg",
+      "body": "Iceberg is a table format for large analytic datasets.",
+      "url": "https://example.org/iceberg",
+      "lang": "en",
+      "year": 2017,
+      "stub": false
+    }
+  }
+}

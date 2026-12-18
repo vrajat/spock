@@ -1,0 +1,28 @@
+{
+  "description": "err-unknown-query",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "query": {
+        "fuzzy": {
+          "title": "x"
+        }
+      }
+    }
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "parsing_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "parsing_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "description": "err-unknown-route",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_mapping"
+  },
+  "status": 404,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "no_handler_found_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "no_handler_found_exception",
+      "reason": "<string>"
+    },
+    "status": 404
+  }
+}

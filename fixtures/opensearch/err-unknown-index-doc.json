@@ -1,0 +1,21 @@
+{
+  "description": "err-unknown-index-doc",
+  "request": {
+    "method": "GET",
+    "path": "/nothere/_doc/d1"
+  },
+  "status": 404,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "index_not_found_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "index_not_found_exception",
+      "reason": "<string>"
+    },
+    "status": 404
+  }
+}

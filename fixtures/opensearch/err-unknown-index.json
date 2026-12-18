@@ -1,0 +1,22 @@
+{
+  "description": "err-unknown-index",
+  "request": {
+    "method": "POST",
+    "path": "/nothere/_search",
+    "body": {}
+  },
+  "status": 404,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "index_not_found_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "index_not_found_exception",
+      "reason": "<string>"
+    },
+    "status": 404
+  }
+}

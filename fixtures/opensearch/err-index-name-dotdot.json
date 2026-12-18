@@ -1,0 +1,9 @@
+{
+  "description": "err-index-name-dotdot",
+  "request": {
+    "method": "GET",
+    "path": "/../_search"
+  },
+  "status": 404,
+  "expect": "<any>"
+}

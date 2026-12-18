@@ -1,0 +1,22 @@
+{
+  "description": "err-bad-json",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": "{not json"
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "parsing_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "parsing_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}

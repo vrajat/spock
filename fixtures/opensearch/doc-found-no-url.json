@@ -1,0 +1,18 @@
+{
+  "description": "doc-found-no-url",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_doc/d5"
+  },
+  "status": 200,
+  "expect": {
+    "_index": "docs",
+    "_id": "d5",
+    "found": true,
+    "_source": {
+      "title": "Recherche",
+      "body": "La recherche plein texte sur le stockage objet.",
+      "lang": "fr"
+    }
+  }
+}

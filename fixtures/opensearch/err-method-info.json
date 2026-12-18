@@ -1,0 +1,22 @@
+{
+  "description": "err-method-info",
+  "request": {
+    "method": "POST",
+    "path": "/",
+    "body": {}
+  },
+  "status": 405,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "method_not_allowed_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "method_not_allowed_exception",
+      "reason": "<string>"
+    },
+    "status": 405
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "description": "err-method-search",
+  "request": {
+    "method": "DELETE",
+    "path": "/docs/_search"
+  },
+  "status": 405,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "method_not_allowed_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "method_not_allowed_exception",
+      "reason": "<string>"
+    },
+    "status": 405
+  }
+}

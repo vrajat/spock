@@ -1,0 +1,21 @@
+{
+  "description": "err-index-name-traversal",
+  "request": {
+    "method": "GET",
+    "path": "/..%2Fother%2Fdocs/_search"
+  },
+  "status": 404,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "index_not_found_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "index_not_found_exception",
+      "reason": "<string>"
+    },
+    "status": 404
+  }
+}

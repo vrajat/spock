@@ -1,0 +1,40 @@
+{
+  "description": "search-no-source",
+  "request": {
+    "method": "POST",
+    "path": "/docs/_search",
+    "body": {
+      "query": {
+        "term": {
+          "_id": "d5"
+        }
+      },
+      "_source": false
+    }
+  },
+  "status": 200,
+  "expect": {
+    "took": "<number>",
+    "timed_out": false,
+    "_shards": {
+      "total": 1,
+      "successful": 1,
+      "skipped": 0,
+      "failed": 0
+    },
+    "hits": {
+      "total": {
+        "value": 1,
+        "relation": "eq"
+      },
+      "max_score": "<number>",
+      "hits": [
+        {
+          "_index": "docs",
+          "_id": "d5",
+          "_score": "<number>"
+        }
+      ]
+    }
+  }
+}

@@ -4,7 +4,7 @@
 //! A query runs as round 1 (term blocks), round 2 (postings), one sync step that reads
 //! nothing, then round 3 (stored docs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -14,8 +14,11 @@ use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery,
 };
+use tantivy::schema::Field;
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
-use tantivy::{DocAddress, DocSet, Index, Score, Searcher, TERMINATED, TantivyDocument};
+use tantivy::{
+    DocAddress, DocSet, Index, InvertedIndexReader, Score, Searcher, TERMINATED, TantivyDocument,
+};
 
 use crate::format::schema::{Attr, SpockSchema};
 use crate::storage::Store;
@@ -167,10 +170,17 @@ impl SnapshotSearcher {
         let terms: Vec<_> = wanted.into_iter().collect();
         let counters = self.store.counters();
         if !terms.is_empty() {
+            let fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
+            let segments = self.searcher.segment_readers().len();
+            let mut wanted = vec![];
+            for n in 0..segments {
+                wanted.extend(fields.iter().map(|f| (n, *f)));
+            }
+            let opened = self.open_inverted(wanted).await?;
             let mut lookups = vec![];
-            for seg in self.searcher.segment_readers() {
+            for n in 0..segments {
                 for (term, positions) in &terms {
-                    let inverted = seg.inverted_index(term.field())?;
+                    let inverted = opened[&(n, term.field())].clone();
                     lookups.push(async move {
                         let found = inverted
                             .terms()
@@ -205,8 +215,11 @@ impl SnapshotSearcher {
         const CHUNK: usize = 4_096;
         let counters = self.store.counters();
         let mut found: BTreeMap<String, RoaringTreemap> = BTreeMap::new();
+        let segments = self.searcher.segment_readers().len();
+        let wanted: Vec<_> = (0..segments).map(|n| (n, self.fields.id)).collect();
+        let opened = self.open_inverted(wanted).await?;
         for (n, seg) in self.searcher.segment_readers().iter().enumerate() {
-            let inverted = seg.inverted_index(self.fields.id)?;
+            let inverted = opened[&(n, self.fields.id)].clone();
             for chunk in ids.chunks(CHUNK) {
                 let terms: Vec<Term> = chunk
                     .iter()
@@ -234,7 +247,9 @@ impl SnapshotSearcher {
                 }
                 let postings = hits.iter().map(|t| inverted.warm_postings(t, false));
                 counters.count_rounds(1, try_join_all(postings)).await?;
-                let docs = self.read_docs(n, &hits)?;
+                let docs = self
+                    .read_docs(n, hits.iter().map(|t| (*t).clone()).collect())
+                    .await?;
                 found
                     .entry(seg.segment_id().uuid_string())
                     .or_default()
@@ -244,23 +259,47 @@ impl SnapshotSearcher {
         Ok(found)
     }
 
+    /// The inverted index of each (segment, field), opened on a blocking thread: opening reads
+    /// the term dictionary's footer synchronously, which may go to the disk tier or fetch.
+    async fn open_inverted(
+        &self,
+        wanted: Vec<(usize, Field)>,
+    ) -> Result<HashMap<(usize, Field), Arc<InvertedIndexReader>>> {
+        let searcher = self.searcher.clone();
+        crate::storage::spawn_blocking(move || {
+            wanted
+                .into_iter()
+                .map(|(n, f)| Ok(((n, f), searcher.segment_readers()[n].inverted_index(f)?)))
+                .collect::<Result<HashMap<_, _>>>()
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
+    }
+
     /// Doc ids of the live docs of segment `n` that have one of `terms` (postings are warm).
-    fn read_docs(&self, n: usize, terms: &[&Term]) -> Result<Vec<u64>> {
-        let seg = &self.searcher.segment_readers()[n];
-        let inverted = seg.inverted_index(self.fields.id)?;
-        let mut docs = vec![];
-        for term in terms {
-            let Some(mut postings) = inverted.read_postings(term, IndexRecordOption::Basic)? else {
-                continue;
-            };
-            while postings.doc() != TERMINATED {
-                if !seg.is_deleted(postings.doc()) {
-                    docs.push(u64::from(postings.doc()));
+    /// Runs on a blocking thread: reading postings may touch the disk tier.
+    async fn read_docs(&self, n: usize, terms: Vec<Term>) -> Result<Vec<u64>> {
+        let (searcher, id) = (self.searcher.clone(), self.fields.id);
+        crate::storage::spawn_blocking(move || -> Result<Vec<u64>> {
+            let seg = &searcher.segment_readers()[n];
+            let inverted = seg.inverted_index(id)?;
+            let mut docs = vec![];
+            for term in &terms {
+                let Some(mut postings) = inverted.read_postings(term, IndexRecordOption::Basic)?
+                else {
+                    continue;
+                };
+                while postings.doc() != TERMINATED {
+                    if !seg.is_deleted(postings.doc()) {
+                        docs.push(u64::from(postings.doc()));
+                    }
+                    postings.advance();
                 }
-                postings.advance();
             }
-        }
-        Ok(docs)
+            Ok(docs)
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))?
     }
 
     /// Runs a whole search: both warm-up rounds, the sync step, then the docs.

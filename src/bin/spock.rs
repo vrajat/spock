@@ -116,6 +116,26 @@ enum Command {
     },
     /// Report snapshots, segments, the deleted ratio and bytes by kind.
     Info,
+    /// Serve the namespace over HTTP: `_search`, `_count` and `_doc` of the OpenSearch subset.
+    #[cfg(feature = "server")]
+    Serve {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:9200")]
+        listen: std::net::SocketAddr,
+        /// Minimum milliseconds between root checks of an open index (0 checks on every request).
+        #[arg(long, default_value_t = 1000)]
+        refresh_ms: u64,
+        /// Memory budget of each index's block cache in MiB.
+        #[arg(long, default_value_t = 256)]
+        cache_mib: usize,
+        /// Directory of the block caches' disk tier; files of older layouts in it are removed
+        /// at startup.
+        #[arg(long)]
+        disk_cache: Option<PathBuf>,
+        /// Bytes of the first suffix read of a segment file.
+        #[arg(long)]
+        first_read: Option<u64>,
+    },
 }
 
 #[tokio::main]
@@ -330,6 +350,35 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                     r.young
                 )
             });
+        }
+        #[cfg(feature = "server")]
+        Command::Serve {
+            listen,
+            refresh_ms,
+            cache_mib,
+            disk_cache,
+            first_read,
+        } => {
+            let (root, ns, _) = a.parts()?;
+            let ns = ns.ok_or_else(|| {
+                Error::Invalid("give --namespace (or SPOCK_NAMESPACE)".to_string())
+            })?;
+            let namespace = root.namespace(&ns)?;
+            let mut config = spock::server::ServerConfig {
+                refresh: Duration::from_millis(refresh_ms),
+                ..Default::default()
+            };
+            config.reader.cache_bytes = cache_mib << 20;
+            config.reader.disk_cache = disk_cache;
+            if let Some(n) = first_read {
+                config.reader.first_read = n;
+            }
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            eprintln!("spock: serving {ns} on http://{}", listener.local_addr()?);
+            let stop = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            spock::server::serve(namespace, config, listener, stop).await?;
         }
         Command::Info => {
             let info = index_info(&a.index()?).await?;

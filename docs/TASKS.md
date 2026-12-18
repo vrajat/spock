@@ -127,16 +127,21 @@ Every task is done when, besides its own checks:
 - **Deferred to phase 3 (attribute typing):** a `term` (or `--filter`) value is typed like the stored value, so `3.0` does not match an attribute stored as the integer `3`. Fix in `filter_term` for both paths: for an integral number, match a `Should` of the i64 and f64 terms.
 
 ### P2.3 Server
+- **Status:** done in `src/server/*.rs` (feature `server`), `fixtures/opensearch/*.json` (34 request/response-shape cases), `tests/server.rs`, plus `tests/cache.rs` (parked read, housekeeping). All four deferred items below are handled.
 - **Does:** `spock serve --root <url> --namespace <ns>` (feature `server`): axum routes for the OpenSearch subset, `/{index}` resolved inside the namespace, indexes opened lazily and following their roots.
 - **Files:** `src/server/*.rs`, `src/bin/spock.rs`, `fixtures/opensearch/*`, `tests/server.rs`.
 - **Done when:**
   - the fixture requests return the expected shapes and status codes (AC10);
   - an index outside the namespace returns 404;
   - `cargo build` without the feature pulls in no axum.
-- **Deferred from P1.2:** `_doc` responses flatten `_source` the same way (`query::opensearch::flatten_source`; `_search` is done in P2.2).
-- **Deferred from P1.7:** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
-- **Deferred from P2.4a:** a read whose future is polled once and then parked (neither polled nor dropped) stalls other requests waiting on its coalesced blocks; make sure request handling never parks futures, or flush on a timer.
-- **Deferred from P2.4a:** old-format disk-cache files (`hash-N.blk`, from before `BLOCK` was in the name) are never cleaned; add cache-dir housekeeping with the server's cache config.
+- **Deferred from P1.2 (done):** `_doc` responses flatten `_source` the same way (`query::opensearch::flatten_source`; `_search` is done in P2.2).
+- **Deferred from P1.7 (done):** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
+- **Deferred from P2.4a (done, timer flush in the cache plus no parking in the server):** a read whose future is polled once and then parked (neither polled nor dropped) stalls other requests waiting on its coalesced blocks; make sure request handling never parks futures, or flush on a timer.
+- **Deferred from P2.4a (done, `BlockCache::housekeeping` at `serve` startup):** old-format disk-cache files (`hash-N.blk`, from before `BLOCK` was in the name) are never cleaned; add cache-dir housekeeping with the server's cache config.
+- **Deferred from P2.3 review:**
+  - Client compatibility, query parameters: accept `track_total_hits=true` (totals are always exact); reject `rest_total_hits_as_int`, `filter_path`, `scroll`, and `_source`, `_source_includes`, `_source_excludes` on `GET _doc` with 400 instead of ignoring them.
+  - Server memory: each opened index has its own block cache of `--cache-mib` and open indexes are never evicted; add a shared budget or LRU eviction of idle handles.
+  - Hardening: a request for a valid but missing index name costs one root GET each time; cache 404s for the refresh interval.
 
 ### P2.4 Bench harness
 - **Does:**

@@ -1,0 +1,21 @@
+{
+  "description": "err-query-param",
+  "request": {
+    "method": "GET",
+    "path": "/docs/_search?q=tantivy"
+  },
+  "status": 400,
+  "expect": {
+    "error": {
+      "root_cause": [
+        {
+          "type": "illegal_argument_exception",
+          "reason": "<string>"
+        }
+      ],
+      "type": "illegal_argument_exception",
+      "reason": "<string>"
+    },
+    "status": 400
+  }
+}
