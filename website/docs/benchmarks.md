@@ -152,6 +152,29 @@ Status: <span class="badge good">MET</span> within target, <span class="badge wa
     | GETs in the query | 13 | 16 | 18 | 18 |
     | Bytes read by the query | 480 KiB | 768 KiB | 1.20 MiB | 2.38 MiB |
 
+    ### Local MinIO: whole-segment SSD cache
+
+    A separate experiment compared the small-segment SSD cache with range reads using
+    `spock-bench` on local MinIO. It used a 3 MB segment, 24 fresh-process samples per
+    configuration and a reverse proxy that added 0, 15 or 35 ms to each storage request.
+    The cache held segment chunks on SSD and 8 MiB in memory. “Fill” started with an empty
+    cache. “Reuse” reopened the disk cache after a probe had populated it. The table shows
+    p50 open-plus-first-query latency.
+
+    | Artificial request delay | Range reads | Cache fill | Cache reused |
+    |---|---:|---:|---:|
+    | 0 ms | 23 ms | 90 ms | 72 ms |
+    | 15 ms | 139 ms | 177 ms | 141 ms |
+    | 35 ms | 291 ms | 292 ms | 226 ms |
+
+    The first fill reduced mean requests from 11.1 to 5, while median bytes transferred
+    rose from 0.65 MB to 3.03 MB. Once populated, the cache saved about 66 ms at the
+    35 ms delay. At 15 ms its p50 was effectively equal to range reads. The 19 MB
+    segment used range reads because it exceeded the 4 MiB cache admission limit. In that
+    case the cache added about 62 ms of fresh-process startup overhead and saved no requests.
+    These results use local MinIO and simulated per-request delay. They do not measure
+    S3 latency or establish a production cache policy.
+
     ### Source of the numbers
 
     Each row of the table comes from the `goals` array of one phase file: S3 from `load`, `change-1`, `change-10`, `merge`, `cold`, `get`, `warm`, `segments`, `parity`, `race` and `storage`; local disk from `load`, `change-1`, `change-10`, `merge`, `cold`, `parity` and `segments`. To update a row, replace its value and status from the new phase file. The percentile charts come from `data/w1m-s3.json`: rerun `scripts/extract.py` and `scripts/charts.py` after a new run.
