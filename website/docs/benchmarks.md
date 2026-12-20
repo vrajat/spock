@@ -8,6 +8,8 @@ All results are from one W1M run (1M documents) on S3, from one m6gd.xlarge box 
 
 The charts show p50, p90 and p99 per row. Each dot is labelled with its value. Hover a dot for its row and value. The axis is logarithmic when the values span more than 10x.
 
+For the local MinIO experiment, see [When does a segment cache pay off?](segment-cache.md)
+
 ## A cold query
 
 100 fresh processes, one query each, W1M merged to one segment. Opening the index takes 193 ms at p50 and the query 135 ms, for 326 ms in total (goal G1, under 500 ms).
@@ -155,33 +157,3 @@ Status: <span class="badge good">MET</span> within target, <span class="badge wa
     ### Source of the numbers
 
     Each row of the table comes from the `goals` array of one phase file: S3 from `load`, `change-1`, `change-10`, `merge`, `cold`, `get`, `warm`, `segments`, `parity`, `race` and `storage`; local disk from `load`, `change-1`, `change-10`, `merge`, `cold`, `parity` and `segments`. To update a row, replace its value and status from the new phase file. The percentile charts come from `data/w1m-s3.json`: rerun `scripts/extract.py` and `scripts/charts.py` after a new run.
-
-## Local MinIO: segment SSD cache
-
-We compared range reads with the SSD segment cache using `spock-bench` against local
-MinIO. Each configuration used 24 fresh processes on a 3 MB segment. A reverse proxy
-added the listed delay to each storage request. “Fill” starts with an empty cache.
-“Reuse” starts with a populated disk cache. Values are p50 open plus first query.
-
-| Added delay per request | Range reads | Cache fill | Cache reused |
-|---|---:|---:|---:|
-| 0 ms | 23 ms | 90 ms | 72 ms |
-| 15 ms | 139 ms | 177 ms | 141 ms |
-| 35 ms | 291 ms | 292 ms | 226 ms |
-
-Cache fill reduced mean requests from 11.1 to 5, while median bytes read rose from
-0.65 MB to 3.03 MB. That is the main tradeoff. The first query pays to copy the whole
-segment into the local cache, so it saves round trips on later queries but transfers more
-data up front.
-
-At 0 ms, range reads are 49 ms faster than filling the cache and 49 ms faster than reusing
-it. At 15 ms per request, filling costs 38 ms more than range reads, while reuse is within
-2 ms of range reads. At 35 ms, filling and range reads are effectively tied, then each
-reused-cache query is about 66 ms faster. In this test, reuse becomes worthwhile around
-15 ms per object-store request, provided the same segments are queried again.
-
-The 19 MB segment used range reads because it exceeded the 4 MiB admission limit. Cache
-startup added about 62 ms there without reducing requests. This shows why size matters:
-prefetching the whole segment can waste bandwidth when a query only touches a few ranges.
-These local MinIO results include simulated request delays and do not measure S3 latency.
-

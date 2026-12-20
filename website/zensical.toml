@@ -13,6 +13,7 @@ nav = [
   {"Do reads scale?" = "scale.md"},
   {"How it works" = "how-it-works.md"},
   {"Benchmarks" = "benchmarks.md"},
+  {"Segment cache experiment" = "segment-cache.md"},
   {"What could be better" = "improvements.md"},
   {"OpenSearch API" = "opensearch.md"},
 ]
