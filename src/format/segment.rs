@@ -531,8 +531,33 @@ impl SegmentHead {
             .clone();
         tail.extend_to(store, key, meta.offset.min(hot.offset))
             .await?;
-        let meta: SegmentMeta = serde_json::from_slice(&tail.blob(&meta)?)?;
-        let hotcache = Hotcache::decode(tail.blob(&hot)?)?;
+        Self::decode(key, &tail, &meta, &hot, false)
+    }
+
+    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<Self> {
+        let tail = Tail::from_suffix(key, size, bytes)?;
+        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
+        let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?;
+        let hot = tail.find(HOTCACHE_BLOB).ok_or_else(|| bad(HOTCACHE_BLOB))?;
+        Self::decode(key, &tail, meta, hot, true)
+    }
+
+    fn decode(
+        key: &str,
+        tail: &Tail,
+        meta: &BlobMeta,
+        hot: &BlobMeta,
+        whole: bool,
+    ) -> Result<Self> {
+        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
+        let meta: SegmentMeta = serde_json::from_slice(&tail.blob(meta)?)?;
+        let hot = tail.blob(hot)?;
+        // A view keeps the hotcache, so copy its bytes to let the whole object be evicted.
+        let hotcache = Hotcache::decode(if whole {
+            Bytes::copy_from_slice(&hot)
+        } else {
+            hot
+        })?;
         let files = tail
             .blobs
             .iter()

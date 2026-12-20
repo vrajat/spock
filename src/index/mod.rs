@@ -2,3 +2,6 @@
 
 pub mod cache;
 pub mod directory;
+mod segment_cache;
+
+pub use segment_cache::SegmentCache;

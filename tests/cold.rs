@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{Fixture, batch, doc, scored, write_segment};
 use spock::format::schema::Doc;
+use spock::index::SegmentCache;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind, Store};
@@ -333,6 +334,132 @@ async fn the_disk_cache_serves_a_new_reader() {
 
 fn bytes_of(c: &Counts) -> u64 {
     Kind::ALL.iter().map(|k| c.bytes(*k)).sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_segment_cache_trades_open_bytes_for_fewer_first_query_reads() {
+    let f = wide_fixture().await;
+    let query = SearchRequest::new("u59990 u59995 u100 title:u30000", 10);
+    let (baseline, baseline_open) = Reader::open_with_counts(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let (expected, baseline_query) = baseline.search_with_counts(&query).await.unwrap();
+    let disk = TempDir::new().unwrap();
+    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 4 << 20)
+        .await
+        .unwrap();
+    let config = ReaderConfig {
+        segment_cache: Some(cache.clone()),
+        ..ReaderConfig::default()
+    };
+    let (reader, cached_open) = Reader::open_with_counts(&f.index, config).await.unwrap();
+    let (actual, cached_query) = reader.search_with_counts(&query).await.unwrap();
+    println!(
+        "range reads: open {}, query {}",
+        describe(&baseline_open),
+        describe(&baseline_query)
+    );
+    println!(
+        "whole reads: open {}, query {}",
+        describe(&cached_open),
+        describe(&cached_query)
+    );
+    assert_eq!(scored(&actual), scored(&expected));
+    assert_eq!(actual.total, expected.total);
+    assert_eq!(cached_open.total_requests(), baseline_open.total_requests());
+    assert!(bytes_of(&cached_open) > bytes_of(&baseline_open));
+    assert!(baseline_query.total_requests() > 0);
+    assert_eq!(cached_query.total_requests(), 0);
+
+    let segments = reader.view().segment_count() as u64;
+    drop(reader);
+    cache.close().await.unwrap();
+    drop(cache);
+    let reopened_cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 4 << 20)
+        .await
+        .unwrap();
+    let config = ReaderConfig {
+        segment_cache: Some(reopened_cache.clone()),
+        ..ReaderConfig::default()
+    };
+    let (reader, reopened) = Reader::open_with_counts(&f.index, config).await.unwrap();
+    let (actual, query) = reader.search_with_counts(&query).await.unwrap();
+    assert_eq!(scored(&actual), scored(&expected));
+    assert_eq!(
+        reopened.total_requests() + segments,
+        cached_open.total_requests()
+    );
+    assert_eq!(query.total_requests(), 0);
+    drop(reader);
+    reopened_cache.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caches_follow_the_root_and_apply_each_snapshots_deletes() {
+    let f = Fixture::build(&[200, 200], None).await;
+    let store = f.index.store();
+    let disk = TempDir::new().unwrap();
+    let config = ReaderConfig {
+        metadata_cache_bytes: 1 << 20,
+        segment_cache: Some(
+            SegmentCache::open(disk.path(), 32 << 20, 8 << 20, 4 << 20)
+                .await
+                .unwrap(),
+        ),
+        ..ReaderConfig::default()
+    };
+    let reader = Reader::open(&f.index, config).await.unwrap();
+    let baseline = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let pinned = reader.view();
+    let id = f.segs[0].doc_ids.keys().next().unwrap();
+    assert!(pinned.get(id).await.unwrap().is_some());
+
+    let before = counts(store);
+    assert!(!reader.refresh().await.unwrap());
+    let unchanged = counts(store).since(&before);
+    assert_eq!(unchanged.total_requests(), 1);
+    assert_eq!(unchanged.requests(Kind::Get), 1);
+
+    let before = counts(store);
+    let reopened = reader.view_at(pinned.snapshot_id().unwrap()).await.unwrap();
+    let reopen = counts(store).since(&before);
+    assert_eq!(reopened.num_docs(), pinned.num_docs());
+    assert_eq!(reopen.total_requests(), 1);
+    assert_eq!(reopen.rounds(), 1);
+
+    let late = write_segment(&f.index, vec![doc("late", 0)]).await;
+    let deletes = [(
+        f.segs[0].file.file_path().to_string(),
+        [u64::from(f.segs[0].doc_ids[id])].into_iter().collect(),
+    )]
+    .into_iter()
+    .collect();
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .overwrite(vec![late.file], deletes, &batch(20))
+        .await
+        .unwrap();
+    let before = counts(store);
+    assert!(baseline.refresh().await.unwrap());
+    let baseline_refresh = counts(store).since(&before);
+    let before = counts(store);
+    assert!(reader.refresh().await.unwrap());
+    let cached_refresh = counts(store).since(&before);
+    println!(
+        "refresh: range reads {}, cached {}",
+        describe(&baseline_refresh),
+        describe(&cached_refresh)
+    );
+    assert!(cached_refresh.total_requests() < baseline_refresh.total_requests());
+    assert_eq!(reader.view().snapshot_id(), baseline.view().snapshot_id());
+    assert_ne!(reader.view().snapshot_id(), pinned.snapshot_id());
+    assert!(reader.get(id).await.unwrap().is_none());
+    assert!(reader.get("late-0").await.unwrap().is_some());
+    assert!(pinned.get(id).await.unwrap().is_some());
+    assert!(pinned.get("late-0").await.unwrap().is_none());
 }
 
 /// Done when: a round makes at most one GET per segment touched on a fresh view's first

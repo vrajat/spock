@@ -16,6 +16,7 @@ use roaring::RoaringTreemap;
 
 use crate::catalog::{Head, IndexRef, SpockCatalog};
 use crate::format::dv;
+use crate::storage::Counters;
 use crate::{Error, Result};
 
 /// Table property: the id of the last committed batch.
@@ -253,7 +254,7 @@ impl<'a> SnapshotBuilder<'a> {
         let Some(snapshot) = self.table.metadata().current_snapshot() else {
             return Ok(vec![]);
         };
-        load_manifests(&self.table, snapshot).await
+        load_manifests(&self.table, snapshot, None).await
     }
 
     /// Keeps the delete manifests as they are when nothing changes; otherwise writes one
@@ -414,9 +415,14 @@ impl<'a> SnapshotBuilder<'a> {
 }
 
 /// The manifest list of `snapshot` (one round), then its manifests in parallel (one round).
-async fn load_manifests(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<BaseManifest>> {
-    let list = table.manifest_list_reader(snapshot).load().await?;
-    try_join_all(list.entries().iter().map(|file| async move {
+async fn load_manifests(
+    table: &Table,
+    snapshot: &SnapshotRef,
+    counters: Option<&Counters>,
+) -> Result<Vec<BaseManifest>> {
+    let reader = table.manifest_list_reader(snapshot);
+    let list = metadata_round(counters, reader.load()).await?;
+    let manifests = try_join_all(list.entries().iter().map(|file| async move {
         let manifest = table.manifest_reader().read(file).await?;
         let entries = manifest
             .entries()
@@ -428,13 +434,28 @@ async fn load_manifests(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<Bas
             file: file.clone(),
             entries,
         })
-    }))
-    .await
+    }));
+    metadata_round(counters, manifests).await
+}
+
+async fn metadata_round<T>(counters: Option<&Counters>, load: impl Future<Output = T>) -> T {
+    match counters {
+        Some(counters) => counters.count_rounds(1, load).await,
+        None => load.await,
+    }
 }
 
 /// The live segments of `snapshot` with their DVs. A DV without a blob range is `Invalid`.
 pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<LiveSegment>> {
-    let base = load_manifests(table, snapshot).await?;
+    live_segments_at_counted(table, snapshot, None).await
+}
+
+pub(crate) async fn live_segments_at_counted(
+    table: &Table,
+    snapshot: &SnapshotRef,
+    counters: Option<&Counters>,
+) -> Result<Vec<LiveSegment>> {
+    let base = load_manifests(table, snapshot, counters).await?;
     let dvs = dvs_by_segment(&base);
     base.iter()
         .flat_map(|m| &m.entries)

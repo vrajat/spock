@@ -23,13 +23,14 @@ use crate::format::schema::{
     self, ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
+use crate::index::SegmentCache;
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
 use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
 use crate::storage::{Counters, Counts};
-use crate::table::snapshot::{LiveSegment, live_segments_at};
+use crate::table::snapshot::{LiveSegment, live_segments_at_counted};
 use crate::{Error, Result};
 
 /// Reader settings.
@@ -41,6 +42,10 @@ pub struct ReaderConfig {
     pub cache_bytes: usize,
     /// Directory for the block cache's disk tier, if any.
     pub disk_cache: Option<PathBuf>,
+    /// Memory budget for immutable Iceberg metadata. Zero disables caching.
+    pub metadata_cache_bytes: usize,
+    /// Optional shared SSD cache for small segment objects.
+    pub segment_cache: Option<SegmentCache>,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
 }
@@ -51,6 +56,8 @@ impl Default for ReaderConfig {
             first_read: DEFAULT_FIRST_READ,
             cache_bytes: 256 << 20,
             disk_cache: None,
+            metadata_cache_bytes: 0,
+            segment_cache: None,
             reload_secs: 10,
         }
     }
@@ -180,6 +187,7 @@ async fn scoped<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<
 pub struct Reader {
     shared: Arc<Shared>,
     current: ArcSwap<View>,
+    refresh_lock: tokio::sync::Mutex<()>,
     follower: Mutex<Option<JoinHandle<()>>>,
     last_error: Mutex<Option<String>>,
 }
@@ -187,7 +195,10 @@ pub struct Reader {
 impl Reader {
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
-        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        let catalog = SpockCatalog::for_reader(
+            Root::from_store(index.store().clone()),
+            config.metadata_cache_bytes,
+        );
         let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
         let cache = crate::storage::spawn_blocking(move || BlockCache::new(bytes, disk))
             .await
@@ -204,6 +215,7 @@ impl Reader {
         Ok(Reader {
             shared,
             current: ArcSwap::from_pointee(view),
+            refresh_lock: tokio::sync::Mutex::default(),
             follower: Mutex::default(),
             last_error: Mutex::default(),
         })
@@ -270,6 +282,7 @@ impl Reader {
     /// Reads the root (one GET); if it names a new metadata file, opens a view of it and
     /// swaps it in. Returns whether the view changed.
     pub async fn refresh(&self) -> Result<bool> {
+        let _guard = self.refresh_lock.lock().await;
         let s = &self.shared;
         let counters = s.index.store().counters();
         let head = counters
@@ -327,10 +340,13 @@ impl Shared {
     /// Reads the root and the metadata it names: rounds 1 and 2.
     async fn head(&self) -> Result<Table> {
         let counters = self.index.store().counters();
-        let (_, table) = counters
-            .count_rounds(2, self.catalog.head(&self.index))
-            .await?;
-        Ok(table)
+        let head = counters
+            .count_rounds(1, self.index.root_file().read())
+            .await?
+            .ok_or_else(|| Error::NotFound(self.index.url()))?;
+        counters
+            .count_rounds(1, self.catalog.table_at(&self.index, &head))
+            .await
     }
 
     async fn open_head(&self) -> Result<View> {
@@ -381,9 +397,7 @@ impl Shared {
 
         // Rounds 3 and 4: the manifest list, then the manifests.
         let counters = self.index.store().counters();
-        let live = counters
-            .count_rounds(2, live_segments_at(table, snapshot))
-            .await?;
+        let live = live_segments_at_counted(table, snapshot, Some(counters)).await?;
 
         // Round 5: the suffix of each new segment and each new DV. Segments and DVs that are
         // already open are cloned now, so a concurrent prune cannot drop them under us.
@@ -420,7 +434,16 @@ impl Shared {
                 }
             }
         }
-        let suffixes = try_join_all(new_segments.iter().map(|s| self.open_segment(s)));
+        // Limit prefetch for a single open to the cache's byte budget.
+        let cache = self.config.segment_cache.as_ref();
+        let mut remaining = cache.map_or(0, SegmentCache::disk_bytes);
+        let suffixes = try_join_all(new_segments.iter().map(|s| {
+            let whole = s.size <= remaining && cache.is_some_and(|cache| cache.accepts(s.size));
+            if whole {
+                remaining -= s.size;
+            }
+            self.open_segment(s, whole)
+        }));
         let fetch = async {
             futures::try_join!(
                 suffixes,
@@ -471,20 +494,49 @@ impl Shared {
         })
     }
 
-    /// Reads the suffix of `seg`: from its `split_offsets[0]`, else `first_read` bytes.
-    async fn open_segment(&self, seg: &LiveSegment) -> Result<OpenSegment> {
+    /// Opens a segment selected by the snapshot's manifests.
+    async fn open_segment(&self, seg: &LiveSegment, whole: bool) -> Result<OpenSegment> {
         let (url, size) = (seg.path.as_str(), seg.size);
         let store = self.index.store();
         let key = store.key_of(url)?.to_string();
+        let url: Arc<str> = Arc::from(url);
         let first_read = seg
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        let head = SegmentHead::read(store, &key, size, first_read)
-            .await
-            .map_err(missing)?;
+        let cache = self
+            .config
+            .segment_cache
+            .as_ref()
+            .filter(|cache| cache.accepts(size));
+        let cached_head = if let Some(cache) = cache {
+            cache
+                .read(&url, size, size - first_read..size)
+                .await
+                .and_then(|bytes| SegmentHead::from_suffix(&key, size, bytes.into()).ok())
+        } else {
+            None
+        };
+        let head = if let Some(head) = cached_head {
+            head
+        } else if whole && let Some(cache) = cache {
+            let _permit = cache.fill_slot().await;
+            let bytes = store.read(&key).await.map_err(missing)?;
+            if bytes.len() as u64 != size {
+                return Err(Error::Invalid(format!(
+                    "{url}: size differs from the manifest"
+                )));
+            }
+            let head = SegmentHead::from_suffix(&key, size, bytes.clone())?;
+            cache.insert(&url, &bytes).await;
+            head
+        } else {
+            SegmentHead::read(store, &key, size, first_read)
+                .await
+                .map_err(missing)?
+        };
         Ok(OpenSegment {
-            url: Arc::from(url),
+            url,
             key,
             size,
             head,
@@ -509,8 +561,15 @@ impl Shared {
             Handle::current(),
         );
         let inputs = inputs.to_vec();
+        let whole_segments = self.config.segment_cache.clone();
         let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
-            let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
+            let dir = SnapshotDirectory::with_whole_segments(
+                &store,
+                &cache,
+                rt,
+                &inputs,
+                whole_segments,
+            )?;
             let index = Index::open(dir)?;
             schema::register_analyzer(&index);
             let fields = SpockSchema::new();

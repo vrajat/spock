@@ -153,13 +153,36 @@ impl Tail {
     /// longer). `size` comes from the manifest. Checks both footer magics and that every blob
     /// lies between the header and the footer.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<Tail> {
-        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
         let mut tail = Tail {
             bytes: store.read_suffix(key, size, first_read).await?,
             start: size.saturating_sub(first_read),
             blobs: vec![],
         };
-        let b = &tail.bytes;
+        let footer_start = tail.footer_start(key, size)?;
+        tail.extend_to(store, key, footer_start).await?;
+        tail.decode_footer(key, footer_start)?;
+        Ok(tail)
+    }
+
+    /// Parses a local copy of a file's suffix.
+    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<Tail> {
+        let bad = || Error::Invalid(format!("{key}: incomplete cached footer"));
+        let mut tail = Tail {
+            start: size.checked_sub(bytes.len() as u64).ok_or_else(bad)?,
+            bytes,
+            blobs: vec![],
+        };
+        let footer_start = tail.footer_start(key, size)?;
+        if footer_start < tail.start {
+            return Err(bad());
+        }
+        tail.decode_footer(key, footer_start)?;
+        Ok(tail)
+    }
+
+    fn footer_start(&self, key: &str, size: u64) -> Result<u64> {
+        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
+        let b = &self.bytes;
         let n = b.len();
         if n < FOOTER_STRUCT + 4 || &b[n - 4..] != MAGIC {
             return Err(bad("not a Puffin file"));
@@ -168,17 +191,19 @@ impl Tail {
             return Err(bad("compressed Puffin footers are not supported"));
         }
         let payload_len = u32::from_le_bytes(b[n - 12..n - 8].try_into().unwrap()) as u64;
-        let footer_start = size
-            .checked_sub(payload_len + FOOTER_STRUCT as u64 + 4)
-            .ok_or_else(|| bad("footer is longer than the file"))?;
-        tail.extend_to(store, key, footer_start).await?;
-        let from = (footer_start - tail.start) as usize;
-        if &tail.bytes[from..from + MAGIC.len()] != MAGIC {
+        size.checked_sub(payload_len + FOOTER_STRUCT as u64 + 4)
+            .ok_or_else(|| bad("footer is longer than the file"))
+    }
+
+    fn decode_footer(&mut self, key: &str, footer_start: u64) -> Result<()> {
+        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
+        let from = (footer_start - self.start) as usize;
+        if &self.bytes[from..from + MAGIC.len()] != MAGIC {
             return Err(bad("footer does not start with the Puffin magic"));
         }
         let from = from + MAGIC.len();
-        let footer: Footer =
-            serde_json::from_slice(&tail.bytes[from..from + payload_len as usize])?;
+        let end = self.bytes.len() - FOOTER_STRUCT;
+        let footer: Footer = serde_json::from_slice(&self.bytes[from..end])?;
         for b in &footer.blobs {
             let inside = b.offset >= MAGIC.len() as u64
                 && b.offset
@@ -191,8 +216,8 @@ impl Tail {
                 )));
             }
         }
-        tail.blobs = footer.blobs;
-        Ok(tail)
+        self.blobs = footer.blobs;
+        Ok(())
     }
 
     /// Makes the tail start at or before `from`, with one more range GET if needed.

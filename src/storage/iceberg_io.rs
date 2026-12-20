@@ -11,6 +11,7 @@ use iceberg::io::{
     FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
     StorageConfig, StorageFactory,
 };
+use moka::future::Cache;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::store::{Store, StoreWriter};
@@ -18,8 +19,25 @@ use crate::Error;
 
 /// A `FileIO` whose every request goes through `store` and its counters.
 pub fn file_io(store: &Store) -> FileIO {
+    build_file_io(store, None)
+}
+
+/// Cache immutable Iceberg metadata reads across tables opened by one reader.
+pub(crate) fn reader_file_io(store: &Store, max_bytes: usize) -> FileIO {
+    if max_bytes == 0 {
+        return file_io(store);
+    }
+    let cache = Cache::builder()
+        .max_capacity(max_bytes as u64)
+        .weigher(|_: &String, bytes: &Bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
+        .build();
+    build_file_io(store, Some(cache))
+}
+
+fn build_file_io(store: &Store, metadata_cache: Option<Cache<String, Bytes>>) -> FileIO {
     FileIOBuilder::new(Arc::new(SpockStorageFactory {
         store: store.clone(),
+        metadata_cache,
     }))
     .build()
 }
@@ -28,6 +46,7 @@ pub fn file_io(store: &Store) -> FileIO {
 #[derive(Clone, Debug)]
 pub struct SpockStorageFactory {
     store: Store,
+    metadata_cache: Option<Cache<String, Bytes>>,
 }
 
 #[typetag::serde]
@@ -35,6 +54,7 @@ impl StorageFactory for SpockStorageFactory {
     fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
         Ok(Arc::new(SpockStorage {
             store: self.store.clone(),
+            metadata_cache: self.metadata_cache.clone(),
         }))
     }
 }
@@ -43,6 +63,7 @@ impl StorageFactory for SpockStorageFactory {
 #[derive(Clone, Debug)]
 pub struct SpockStorage {
     store: Store,
+    metadata_cache: Option<Cache<String, Bytes>>,
 }
 
 impl SpockStorage {
@@ -67,10 +88,24 @@ impl Storage for SpockStorage {
     }
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
-        self.store
-            .read(self.key(path)?)
-            .await
-            .map_err(|e| file_error(e, path))
+        let key = self.key(path)?;
+        let read = async { self.store.read(key).await.map_err(|e| file_error(e, path)) };
+        // Spock writes metadata JSON, manifest lists, and manifests under new names.
+        // The mutable root pointer is read separately through RootFile.
+        if let Some(cache) = &self.metadata_cache
+            && key.rsplit_once('/').is_some_and(|(dir, name)| {
+                dir.ends_with("/metadata")
+                    && (name.ends_with(".metadata.json") || name.ends_with(".avro"))
+            })
+        {
+            return cache
+                .try_get_with(key.to_string(), read)
+                .await
+                .map_err(|err| {
+                    iceberg::Error::new(err.kind(), format!("reading {path}")).with_source(err)
+                });
+        }
+        read.await
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
