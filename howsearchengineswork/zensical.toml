@@ -1,0 +1,19 @@
+[project]
+site_name = "How Search Engines Work"
+site_url = "https://howsearchengineswork.dev/"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  {"What is a search engine?" = "index.md"},
+  {"Index storage" = [
+    {"Inverted indexes and phrase queries" = "inverted-indexes.md"},
+    {"What’s inside a segment?" = "segments.md"},
+  ]},
+  {"Query execution" = [
+    {"How a query runs" = "query-execution.md"},
+    {"BM25" = "bm25.md"},
+  ]},
+]
+
+[project.theme]
+features = ["navigation.footer"]
