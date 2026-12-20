@@ -53,6 +53,12 @@ struct RunArgs {
     /// Fresh child processes in the cold phase.
     #[arg(long, default_value_t = 100)]
     cold_samples: usize,
+    /// Parent directory for a new SSD cache per probe.
+    #[arg(long)]
+    cold_segment_cache_dir: Option<PathBuf>,
+    /// Reuse the SSD cache directory itself across probes, starting with whatever is on disk.
+    #[arg(long, requires = "cold_segment_cache_dir")]
+    cold_segment_cache_reuse: bool,
     /// Measured passes over the queries in the warm phase.
     #[arg(long, default_value_t = 5)]
     warm_iterations: usize,
@@ -142,6 +148,8 @@ enum Command {
         top_k: usize,
         #[arg(long)]
         get: Option<String>,
+        #[arg(long)]
+        segment_cache_dir: Option<PathBuf>,
     },
     /// One reader process of the scale phase: open, report ready, run queries in a closed loop
     /// from the start time on, write a result file.
@@ -209,6 +217,7 @@ async fn run_main() -> ExitCode {
         query,
         top_k,
         get,
+        segment_cache_dir,
     }) = cli.command
     {
         let report = probe::run(&probe::Args {
@@ -218,6 +227,7 @@ async fn run_main() -> ExitCode {
             query,
             top_k,
             get,
+            segment_cache_dir,
         })
         .await;
         println!("{report}");
@@ -281,6 +291,8 @@ async fn run_main() -> ExitCode {
         out: a.out.expect("required"),
         run: a.run_id.expect("required"),
         cold_samples: a.cold_samples,
+        cold_segment_cache_dir: a.cold_segment_cache_dir,
+        cold_segment_cache_reuse: a.cold_segment_cache_reuse,
         warm_iterations: a.warm_iterations,
         warm_queries: a.warm_queries,
         warm_cache_mib: a.warm_cache_mib,

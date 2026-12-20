@@ -71,6 +71,10 @@ pub struct Options {
     pub run: String,
     /// Fresh child processes in the `cold` phase.
     pub cold_samples: usize,
+    /// Parent directory for a fresh disk cache in each probe, if enabled.
+    pub cold_segment_cache_dir: Option<PathBuf>,
+    /// Use the directory itself to measure fresh processes with a populated disk cache.
+    pub cold_segment_cache_reuse: bool,
     /// Measured passes over the queries in the `warm` phase (after one unmeasured pass).
     pub warm_iterations: usize,
     /// Most queries a `warm` pass runs.

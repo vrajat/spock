@@ -20,7 +20,8 @@ const GET_PRICE_PER_1K: f64 = 0.0004;
 
 /// Runs the probe binary once and parses its JSON line.
 fn spawn_probe(opts: &Options, index: &str, args: &[&str]) -> Result<Value> {
-    let out = Command::new(&opts.exe)
+    let mut command = Command::new(&opts.exe);
+    command
         .args([
             "probe",
             "--root",
@@ -30,8 +31,18 @@ fn spawn_probe(opts: &Options, index: &str, args: &[&str]) -> Result<Value> {
             "--index",
             index,
         ])
-        .args(args)
-        .output()?;
+        .args(args);
+    let mut fresh = None;
+    if let Some(dir) = &opts.cold_segment_cache_dir {
+        std::fs::create_dir_all(dir)?;
+        let path = if opts.cold_segment_cache_reuse {
+            dir
+        } else {
+            fresh.insert(tempfile::tempdir_in(dir)?).path()
+        };
+        command.arg("--segment-cache-dir").arg(path);
+    }
+    let out = command.output()?;
     if !out.status.success() {
         return Err(Error::Invalid(format!(
             "probe failed: {}",
@@ -84,6 +95,7 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
     let (mut open_rounds, mut query_rounds, mut query_gets, mut query_bytes) =
         (vec![], vec![], vec![], vec![]);
     let (mut open_gets, mut open_requests, mut query_requests) = (vec![], vec![], vec![]);
+    let (mut open_bytes, mut total_bytes) = (vec![], vec![]);
     let mut gets_total = vec![];
     let mut rss: f64 = 0.0;
     for q in spread(queries, n) {
@@ -105,6 +117,9 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
         query_rounds.push(num(&r, &["query", "rounds"]));
         query_gets.push(gets_of(&r["query"]["requests"]));
         query_bytes.push(num(&r, &["query", "bytes_read"]));
+        let open_bytes_read = num(&r, &["open", "bytes_read"]);
+        open_bytes.push(open_bytes_read);
+        total_bytes.push(open_bytes_read + num(&r, &["query", "bytes_read"]));
         open_gets.push(gets_of(&r["open"]["requests"]));
         open_requests.push(num(&r, &["open", "requests", "total"]));
         query_requests.push(num(&r, &["query", "requests", "total"]));
@@ -131,7 +146,8 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
             "open_rounds": pcts(&open_rounds), "query_rounds": pcts(&query_rounds),
             "open_gets": pcts(&open_gets), "query_gets": pcts(&query_gets),
             "open_requests": pcts(&open_requests), "query_requests": pcts(&query_requests),
-            "query_bytes_read": pcts(&query_bytes),
+            "open_bytes_read": pcts(&open_bytes), "query_bytes_read": pcts(&query_bytes),
+            "total_bytes_read": pcts(&total_bytes),
             "gets_per_query_mean": gets_mean,
             "get_cost_per_1000_queries_usd": gets_mean * GET_PRICE_PER_1K,
             "child_peak_rss_bytes_max": rss,
