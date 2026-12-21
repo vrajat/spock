@@ -126,7 +126,7 @@ flowchart LR
 
 ## Count matches only when asked
 
-**Problem.** spock returns an exact count of matching documents with every result, so it scores every match. Real questions are ORs of common words: on W1M the median Natural Questions question matches 870,000 of the 1M documents, and takes 27 ms even when nothing comes from S3. The time grows with the number of matches, from 15 ms under 500,000 to 29 ms over 900,000.
+**Problem.** spock returns an exact count of matching documents with every result, so it scores every match. Real questions are ORs of common words: on W1M the median Natural Questions question answered from the cache matches 915,000 of the 1M documents, and takes 27 ms even when nothing comes from S3. The time grows with the number of matches, from 15 ms under 500,000 to 29 ms over 900,000.
 
 **Change.** Count exactly only up to a limit, or when the request asks for it, and otherwise collect only the top results. Then the search can skip blocks of documents whose best possible score cannot reach the top 10.
 

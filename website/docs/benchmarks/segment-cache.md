@@ -2,11 +2,21 @@
 
 How the cache works is on [How it works: Cache](../how-it-works/cache.md). This page is what it does on W1M on S3.
 
-- On a stream of 10,000 real questions, a disk tier that can hold the index cut GETs from 12.5 per query in the first 1,000 questions to 0.75 in the last 1,000, and the p50 from 78 to 35 ms. It was still falling when the stream ended.
-- With no disk tier, the reader settled at 8 GETs and 71 ms per question. A 256 MiB disk tier, a quarter of the index, settled at 6.7 GETs and 65 ms.
-- A question the cache could answer without S3 still took about 27 ms, because spock counts every matching document and these questions match most of the index. Replayed benchmark queries took 4.7 ms.
-- A commit costs a reader about 135 ms and 8 GETs to pick up.
-- A reader restarted on a filled cache opens with 1 GET, but opening the cache took about 200 ms in a new process, so the restart was slower than one with no disk cache. I have not explained that yet.
+The reader runs 10,000 real questions in order, once, on 8 segments. With a disk tier that can hold the index, the S3 requests per question keep falling for the whole stream, from 12.5 to 0.75. With no disk tier or a small one they stop falling after the first 1,000 questions.
+
+--8<-- "snippets/charts/cache-nq-gets.html"
+
+Fewer GETs means lower latency, down to a floor. A question that needs nothing from S3 still takes about 27 ms, because spock scores every matching document.
+
+--8<-- "snippets/charts/cache-nq-latency.html"
+
+A commit costs a reader one refresh: about 135 ms and 8 GETs. Checking when nothing changed costs 23 ms and 1 GET.
+
+--8<-- "snippets/charts/cache-refresh.html"
+
+A filled disk cache lets a new process open the index with 1 GET instead of 19, but opening the cache itself takes about 200 ms, so the restart is slower. I have not explained that yet.
+
+--8<-- "snippets/charts/cache-restart.html"
 
 All runs are on real S3 from one m6gd.xlarge box (arm64, 4 vCPU, 16 GiB) in the bucket's region, release build `f1dc8fa`. The index is W1M: 1M Wikipedia articles, 971 MiB of segment files, split into 1 or 8 segments. The disk tier is a file on the box's local NVMe, written through the OS page cache, so many disk hits were served from RAM by the OS.
 
@@ -14,36 +24,28 @@ All runs are on real S3 from one m6gd.xlarge box (arm64, 4 vCPU, 16 GiB) in the 
 
 The questions are the first 10,000 of [Natural Questions](https://ai.google.com/research/NaturalQuestions) (NQ-open), real questions people typed into Google. Each becomes an OR of its words on the body text, what an OpenSearch `match` query does by default. They are 9,996 distinct questions with a median of 8 words, mostly common ones: "the" is in 69% of them. The reader runs them once, in order, with a 256 MiB memory tier, on 8 segments. Nothing is replayed, so every cache hit comes from words that earlier questions shared.
 
---8<-- "snippets/charts/cache-nq-curve.html"
+--8<-- "snippets/charts/cache-nq-ends.html"
 
-| GETs per question | 1st 1,000 | 2nd | 4th | 6th | 8th | 10th |
-|---|---|---|---|---|---|---|
-| No disk tier | 13.1 | 7.9 | 7.9 | 8.0 | 8.1 | 8.0 |
-| 256 MiB disk tier | 12.8 | 6.5 | 6.6 | 6.5 | 6.7 | 6.7 |
-| 1 GiB disk tier | 12.5 | 4.3 | 2.3 | 1.5 | 1.1 | 0.75 |
-| Questions with no GET, 1 GiB | 1% | 6% | 22% | 35% | 45% | 56% |
+| Questions | GETs per question, no disk tier | GETs per question, 1 GiB disk | No GET, no disk tier | No GET, 1 GiB disk |
+|---|---|---|---|---|
+| 1 to 1,000 | 13.1 | 12.5 | 1% | 1% |
+| 1,001 to 2,000 | 7.9 | 4.3 | 1% | 6% |
+| 3,001 to 4,000 | 7.9 | 2.3 | 1% | 22% |
+| 5,001 to 6,000 | 8.0 | 1.5 | 2% | 35% |
+| 7,001 to 8,000 | 8.1 | 1.1 | 1% | 45% |
+| 9,001 to 10,000 | 8.0 | 0.75 | 1% | 56% |
 
-Without a disk tier, or with a small one, the reader stops improving after the first 1,000 questions: the blocks it needs do not fit, so it keeps fetching blocks it has already fetched. With 1 GiB, nothing is evicted, so every miss is a block the stream reads for the first time. Over the 10,000 questions it read 725 MiB of distinct blocks, three quarters of the index. A 4 GiB disk tier gave exactly the same counts, because W1M fits in 1 GiB. W1M is too small to show how big a disk tier needs to be.
+Without a disk tier the reader stops improving after the first 1,000 questions. The blocks it needs do not fit in 256 MiB of memory, so it keeps fetching blocks it has already fetched. With 1 GiB, nothing is evicted, so every miss is a block the stream reads for the first time. Over the 10,000 questions it read 725 MiB of distinct blocks, three quarters of the index. A 4 GiB disk tier gave exactly the same counts, because W1M fits in 1 GiB, so W1M cannot show how big a disk tier needs to be.
 
---8<-- "snippets/charts/cache-nq-last.html"
-
-A question's latency depends on whether it misses at all, more than on how many GETs it makes. In the second half of the 1 GiB run, a question with no GET took 27 ms at p50, and one with a single GET took 51 ms. Each miss costs a round trip to S3.
+A question's latency depends on whether it misses at all, more than on how many GETs it makes. In the second half of the 1 GiB run, a question with no GET took 27 ms at p50 and one with a single GET took 51 ms. Each miss costs a round trip to S3.
 
 ## What a cached question costs
 
-A question answered entirely from the cache took 27 ms at p50, and the time grows with the number of documents it matches: 15 ms under 500,000 matches, 29 ms over 900,000. These questions are ORs of common words, so the median one matches 870,000 of the 1M documents. spock returns an exact count of matches, so it scores every one, and cannot skip documents that could not make the top 10.
+A question answered entirely from the cache takes longer the more documents it matches. spock returns an exact count of matches, so it scores every matching document, and these questions are ORs of common words: the median one matched 915,000 of the 1M documents.
 
-The replayed queries of the [other benchmarks](index.md) are different: 500 luceneutil queries, run for 3 passes, repeated 3 times. They are mostly one or two words. After the first pass everything they read is cached, and they take 2.6 ms at p50 on 1 segment and 4.7 ms on 8, with no GETs. Across the 3 repeats the p50 moved by less than 2%.
+--8<-- "snippets/charts/cache-nq-matches.html"
 
---8<-- "snippets/charts/cache-fill.html"
-
-| Replayed queries | 1 segment | 8 segments |
-|---|---|---|
-| GETs per query, first pass | 9.4 | 18.9 |
-| KiB per query, first pass | 337 | 479 |
-| GETs per query, after | 0 | 0 |
-
-Going from 1 to 8 segments almost doubles the cached p50. Tantivy searches each segment separately, so a query does every term lookup once per segment. That cost is CPU, and merging removes it.
+These are the 2,253 questions in the second half of the 1 GiB run that made no GET. Scoring only what could reach the top 10 would skip most of those documents; see [What could be better](../improvements.md#count-matches-only-when-asked).
 
 ## Under load
 

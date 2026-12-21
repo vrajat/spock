@@ -46,6 +46,12 @@ def nq_windows(path, variant, size=1000):
     return out
 
 
+def pcts(values):
+    v = sorted(values)
+    pick = lambda p: round(v[min(len(v) - 1, max(0, -(-p * len(v) // 100) - 1))], 2)
+    return {"n": len(v), "p50": pick(50), "p90": pick(90), "p99": pick(99)}
+
+
 def main(src, nq=None):
     src = pathlib.Path(src)
     data = {"commit": None, "steps": {}, "qps": [], "restart": {}, "refresh": {}}
@@ -86,6 +92,9 @@ def main(src, nq=None):
             continue
         commit = [r["refresh"] for r in rs if r.get("committed")]
         poll = [r["refresh"] for r in rs if not r.get("committed")]
+        data["refresh"][variant + "_pcts"] = {
+            "commit": pcts([x["ms"] for x in commit]), "poll": pcts([x["ms"] for x in poll]),
+        }
         data["refresh"][variant] = {
             "commits": len(commit),
             "commit_ms_median": round(statistics.median(x["ms"] for x in commit), 1),
@@ -103,6 +112,20 @@ def main(src, nq=None):
             "1 GiB": nq_windows(nq / "nq-disk1024.json", "foyer"),
             "4 GiB": nq_windows(nq / "nq-disk4096.json", "foyer"),
         }
+        half = [r for r in json.loads((nq / "nq-disk1024.json").read_text())["rows"]
+                if r["variant"] == "foyer" and r["step"] > 5000]
+        data["nq_by_gets"] = {
+            "no_get": pcts([r["query"]["ms"] for r in half if r["query"]["gets"] == 0]),
+            "one_get": pcts([r["query"]["ms"] for r in half if r["query"]["gets"] == 1]),
+        }
+        # Questions answered with no GET, by how many documents they match (`total`).
+        cached = [r for r in half if r["query"]["gets"] == 0]
+        buckets = [(0, 500_000, "under 500k"), (500_000, 800_000, "500k to 800k"),
+                   (800_000, 900_000, "800k to 900k"), (900_000, 10**9, "over 900k")]
+        data["nq_cached_by_matches"] = [
+            {"label": lab, **pcts([r["query"]["ms"] for r in cached if lo <= r["total"] < hi])}
+            for lo, hi, lab in buckets]
+        data["nq_cached_matches_median"] = sorted(r["total"] for r in cached)[len(cached) // 2]
     out = ROOT / "data" / "cache-w1m-s3.json"
     out.write_text(json.dumps(data, indent=1) + "\n")
     print("wrote", out)

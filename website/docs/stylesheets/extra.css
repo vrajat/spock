@@ -136,3 +136,11 @@
   .cz .blk, .cz .dot, .cz .cap, .cz .seg-2 { animation: none; }
   .cz .blk, .cz .seg-2 { opacity: 1; }
 }
+
+/* Line and bar charts (scripts/cache_charts.py): series s1 to s3 use the same slots. */
+.pct .ctitle { font-size: 12px; font-weight: 600; }
+.pct .line { fill: none; stroke-width: 2.2; }
+.pct .line.s1 { stroke: var(--p50); } .pct .line.s2 { stroke: var(--p90); } .pct .line.s3 { stroke: var(--p99); }
+.pct .dot.s1, .pct .bar.s1 { fill: var(--p50); } .pct .dot.s2, .pct .bar.s2 { fill: var(--p90); } .pct .dot.s3 { fill: var(--p99); }
+.pct .endlabel { font-size: 11.5px; }
+.pct .endlabel.s1 { fill: var(--p50); } .pct .endlabel.s2 { fill: var(--p90); } .pct .endlabel.s3 { fill: var(--p99); }
