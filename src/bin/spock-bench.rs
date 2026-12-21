@@ -152,6 +152,22 @@ enum Command {
         get: Option<String>,
         #[arg(long)]
         segment_cache_dir: Option<PathBuf>,
+        /// File-per-block disk tier directory.
+        #[arg(long)]
+        disk_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        block_cache_mib: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        metadata_cache_mib: usize,
+        #[arg(long, default_value_t = 1024)]
+        ssd_mib: usize,
+        #[arg(long, default_value_t = 4)]
+        segment_max_mib: u64,
+        /// Run the first `--query-count` queries of this JSONL file in one process.
+        #[arg(long)]
+        queries_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        query_count: usize,
     },
     /// One reader process of the scale phase: open, report ready, run queries in a closed loop
     /// from the start time on, write a result file.
@@ -229,6 +245,13 @@ async fn run_main() -> ExitCode {
         top_k,
         get,
         segment_cache_dir,
+        disk_cache_dir,
+        block_cache_mib,
+        metadata_cache_mib,
+        ssd_mib,
+        segment_max_mib,
+        queries_file,
+        query_count,
     }) = cli.command
     {
         let report = probe::run(&probe::Args {
@@ -239,6 +262,13 @@ async fn run_main() -> ExitCode {
             top_k,
             get,
             segment_cache_dir,
+            disk_cache_dir,
+            block_cache_mib,
+            metadata_cache_mib,
+            ssd_mib,
+            segment_max_mib,
+            queries_file,
+            query_count,
         })
         .await;
         println!("{report}");

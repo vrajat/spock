@@ -85,3 +85,80 @@ The approximately 3 MB run is a smoke comparison. Its active query blocks fit in
 Use the same staged W1M corpus and Lucene task set as the main benchmarks. The exact load, change batches, and `queries/lq-w1m.jsonl` are identified by checksum in [datasets.tsv](../../scripts/bench/datasets.tsv). Use the staged copy from the existing benchmark pipeline when available. Point the reusable static runner at `--dataset w1m --query-file <data>/queries/lq-w1m.jsonl`. The write sweep currently uses synthetic fixture IDs and needs to replay the staged W1M changes before it can support the W1M comparison.
 
 The public experiment page now lists the W1M performance comparison as pending. The synthetic results remain in this directory as smoke evidence.
+
+## Benchmark harness (cache-bench)
+
+Branch `cache-bench`. Harness changes: [live.rs](../../src/bench/live.rs), [probe.rs](../../src/bench/probe.rs), [spock-bench.rs](../../src/bin/spock-bench.rs), and [scripts/bench](../../scripts/bench/) (`minio-up.sh`, `minio-down.sh`, `delay-proxy.go`, `run-cache.py`, `summarize-live.py`). The commands below were smoke-tested on a 4,000-document fixture; the W1M runs have not been executed yet.
+
+### What changed
+
+- `livebench --variants ram,file-disk,foyer`: `ram` is the block cache alone, `file-disk` sets `ReaderConfig::disk_cache`, `foyer` sets `segment_cache`. All variants share `--block-cache-mib` and `--metadata-cache-mib` (default 8).
+- Each `--repeats` repetition opens fresh readers and rotates the variant order, including the open order and the per-step order.
+- Rows carry the pass index over the query list (`pass` 0 is the first, cold pass; later passes are steady state). Nothing warms a reader before timing. Result equality is checked on the results of the timed searches, so it costs no extra reads. `--passes` (default 2) and `--queries` (queries per pass, spread over the list; 0 means all) replace the old total-steps `--queries`.
+- `--load-only` loads the dataset in `--segments` batches and prints the index URL. `--index <url>` reuses it for the read-only, QPS and restart modes (`<root>/livebench/<name>`). `--index-name` picks a stable name.
+- Write mode (`--write-every N`): smoke keeps the synthetic doc-0 edits and checks. Other datasets replay `--change-file` (default `change-1`) split into `--commits` chunks, one commit every N queries. After each commit every variant must have the writer's snapshot id and return equal results. Pinned views must keep their snapshot id and return the previous query's earlier result (`--skip-pinned-check` turns this off; the check runs after the timed step and adds untimed queries). Write mode loads a fresh index per repetition, because it commits to it; with `--index` it refuses unless `--allow-mutate` is given, and later repetitions then replay on the changed index.
+- `--restart`: for each variant, a fresh `spock-bench probe` process with an empty cache directory, a populating process (`--restart-populate` queries), then a fresh process on the populated directory. Open and first-query ms/GETs/bytes are separate. The ram variant has no directory, so its two states are the same configuration. The probe takes `--disk-cache-dir`, `--segment-cache-dir`, `--block-cache-mib`, `--metadata-cache-mib`, `--ssd-mib`, `--segment-max-mib`, `--queries-file`, `--query-count`; its defaults are unchanged for the existing cold phase.
+- Every output JSON records `build_profile`, `git_commit`, dataset, cache settings, `--latency-note`, repetitions and sample counts.
+
+### How to run
+
+```sh
+# 1. Stack: MinIO on 127.0.0.1:19000, bucket spock-bench, emulation proxy on 127.0.0.1:19035.
+scripts/bench/minio-up.sh -p50 25ms -p99 100ms -mbps 80     # prints the exports below
+export AWS_ACCESS_KEY_ID=spockbench AWS_SECRET_ACCESS_KEY=spockbench-secret \
+       AWS_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true \
+       SPOCK_S3_ENDPOINT=http://127.0.0.1:19035
+
+# 2. Release binary, scratch directory on a real disk.
+cargo build --release --locked --features bench,server --bins
+mkdir -p target/bench-scratch results/w1m
+D=/Users/rajatvenkatesh/personal/slatesearch-data
+NOTE="p50=25ms p99=100ms 80MiB/s localhost"
+
+# 3. Load W1M once (8 segments); prints the index URL.
+URL=$(target/release/spock-bench livebench --root s3://spock-bench/w1m --data $D --dataset w1m \
+      --segments 8 --load-only --scratch target/bench-scratch | tail -1)
+
+# 4. Read-only steps and static QPS on the loaded index, under memory pressure (32 MiB blocks).
+target/release/spock-bench livebench --index $URL --data $D --dataset w1m --query-file $D/queries/lq-w1m.jsonl \
+  --scratch target/bench-scratch --latency-note "$NOTE" \
+  --block-cache-mib 32 --ssd-mib 4096 --segment-max-mib 64 --queries 500 --passes 3 --repeats 3 \
+  --out results/w1m/steps.json
+target/release/spock-bench livebench --index $URL --data $D --dataset w1m --query-file $D/queries/lq-w1m.jsonl \
+  --scratch target/bench-scratch --latency-note "$NOTE" \
+  --block-cache-mib 32 --ssd-mib 4096 --segment-max-mib 64 --qps 12,48,192 --qps-secs 30 --repeats 3 \
+  --out results/w1m/qps.json
+
+# 5. Write sweep: replays batches/w1m/change-1 in 10 commits, one commit every 50 queries.
+#    Loads a fresh W1M index per repetition (slow); use --repeats 1 first.
+target/release/spock-bench livebench --root s3://spock-bench/w1m-write --data $D --dataset w1m --query-file $D/queries/lq-w1m.jsonl \
+  --scratch target/bench-scratch --latency-note "$NOTE" \
+  --segments 8 --write-every 50 --commits 10 --queries 500 --passes 1 --repeats 1 \
+  --block-cache-mib 32 --ssd-mib 4096 --segment-max-mib 64 --out results/w1m/write-50.json
+
+# 6. Restart: fresh processes with empty and populated cache directories.
+target/release/spock-bench livebench --index $URL --data $D --dataset w1m --query-file $D/queries/lq-w1m.jsonl \
+  --scratch target/bench-scratch --latency-note "$NOTE" --restart \
+  --block-cache-mib 32 --ssd-mib 4096 --segment-max-mib 64 --restart-populate 200 --repeats 3 \
+  --out results/w1m/restart.json
+
+# 7. Tables (p50/p90/p99, GETs and bytes per query; first pass and steady state apart).
+python3 scripts/bench/summarize-live.py results/w1m/*.json
+
+# 8. Stop: prints the proxy's request count and sampled delay percentiles, removes MinIO.
+scripts/bench/minio-down.sh            # add --purge to delete the data volume
+```
+
+`scripts/bench/run-cache.py` wraps steps 3 to 6 for several segment counts (`--segments 8 32`, `--qps ...`, `--write-every ...`, `--restart`, options after `--` go to livebench) and remembers loaded index URLs in the output directory.
+
+### What the proxy emulates and what it does not
+
+The proxy sits between Spock and MinIO. Each request waits a first-byte delay drawn from a lognormal fitted to `-p50` and `-p99` (`-p99 == -p50` is a fixed delay; `-seed` fixes the sequence), then is forwarded with its headers, Range and SigV4 signature untouched (checked with curl-signed GET, ranged GET and PUT requests, and a wrong secret gets 403). Response bodies stream at `-mbps` per response (`0` is unlimited; measured at 20 MiB/s on a 64 MiB object: 3.2 s). SIGINT prints request count and sampled delay percentiles.
+
+It does not emulate throttling or 503 SlowDown responses, per-prefix request-rate limits, upload bandwidth, TLS or connection setup, cross-AZ variance, or anything beyond localhost TCP. Local MinIO in Docker for Mac tops out near 40 MiB/s per stream through the proxy (an unthrottled 64 MiB GET took 1.5 s), so a `-mbps` above that is not reached. Check `proxy.log` for the sampled latencies of each run.
+
+### Not yet verified
+
+- Any W1M run. Query counts and cache budgets above are starting points; a 32 MiB block cache with 8 segments should keep the ordinary reader reading remotely after warm-up, which the first run must confirm.
+- Debug builds are fine for the smoke fixture only; results must come from `target/release`.
+- Foyer restart behavior with the other engineer's cache rework; the harness only calls `SegmentCache::open` and `close`.
