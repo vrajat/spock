@@ -3,6 +3,8 @@
 //! iceberg's `PuffinWriter` needs whole blobs in memory; this writer streams them.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::ops::Range;
 use std::path::Path;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
@@ -153,13 +155,24 @@ impl Tail {
     /// longer). `size` comes from the manifest. Checks both footer magics and that every blob
     /// lies between the header and the footer.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<Tail> {
+        Self::read_via(key, size, first_read, |r| store.read_range(key, r)).await
+    }
+
+    /// [`Tail::read`] with the range reads done by `read`, so a caller can serve them from a
+    /// cache before the store.
+    pub async fn read_via<F, Fut>(key: &str, size: u64, first_read: u64, read: F) -> Result<Tail>
+    where
+        F: Fn(Range<u64>) -> Fut,
+        Fut: Future<Output = Result<Bytes>>,
+    {
+        let start = size.saturating_sub(first_read);
         let mut tail = Tail {
-            bytes: store.read_suffix(key, size, first_read).await?,
-            start: size.saturating_sub(first_read),
+            bytes: read(start..size).await?,
+            start,
             blobs: vec![],
         };
         let footer_start = tail.footer_start(key, size)?;
-        tail.extend_to(store, key, footer_start).await?;
+        tail.extend_via(footer_start, &read).await?;
         tail.decode_footer(key, footer_start)?;
         Ok(tail)
     }
@@ -222,8 +235,17 @@ impl Tail {
 
     /// Makes the tail start at or before `from`, with one more range GET if needed.
     pub async fn extend_to(&mut self, store: &Store, key: &str, from: u64) -> Result<()> {
+        self.extend_via(from, &|r| store.read_range(key, r)).await
+    }
+
+    /// [`Tail::extend_to`] with the range read done by `read`.
+    pub async fn extend_via<F, Fut>(&mut self, from: u64, read: &F) -> Result<()>
+    where
+        F: Fn(Range<u64>) -> Fut,
+        Fut: Future<Output = Result<Bytes>>,
+    {
         if from < self.start {
-            let head = store.read_range(key, from..self.start).await?;
+            let head = read(from..self.start).await?;
             let mut joined = Vec::with_capacity(head.len() + self.bytes.len());
             joined.extend_from_slice(&head);
             joined.extend_from_slice(&self.bytes);
@@ -231,6 +253,11 @@ impl Tail {
             self.start = from;
         }
         Ok(())
+    }
+
+    /// The bytes from `from` to the end of the file; `from` must lie inside the tail.
+    pub fn suffix_from(&self, from: u64) -> Bytes {
+        self.bytes.slice(from.saturating_sub(self.start) as usize..)
     }
 
     /// The first blob of `blob_type`.

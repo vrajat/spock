@@ -1,10 +1,11 @@
-//! Bounded SSD cache for segments fetched in one object-store request. Cache entries are
-//! chunks, so reading a posting never pulls the entire Puffin object back into RAM.
+//! Bounded SSD cache under the block cache. It holds segment blocks (the unit of
+//! [`crate::index::cache::BlockCache`]) and small immutable objects: Iceberg metadata,
+//! deletion vectors and segment suffixes, stored as 64 KiB chunks with a length record.
 
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use foyer::{
@@ -23,6 +24,8 @@ pub struct SegmentCache {
     disk_bytes: usize,
     max_object_bytes: u64,
     fills: Arc<Semaphore>,
+    /// Orders inserts; see [`SegmentCache::insert_entry`].
+    writes: Arc<Mutex<()>>,
 }
 
 impl SegmentCache {
@@ -62,10 +65,11 @@ impl SegmentCache {
             disk_bytes,
             max_object_bytes,
             fills: Arc::new(Semaphore::new(4)),
+            writes: Arc::default(),
         })
     }
 
-    /// Immutable metadata shares the disk budget with segment chunks. Use a length
+    /// Immutable metadata shares the disk budget with segment blocks. Use a length
     /// record so even a large manifest can be recovered in bounded cache entries.
     pub(crate) async fn metadata(&self, path: &str) -> Option<Bytes> {
         let key = format!("metadata-length:{path}");
@@ -74,13 +78,13 @@ impl SegmentCache {
         self.read(path, size, 0..size).await.map(Bytes::from)
     }
 
-    pub(crate) async fn cache_metadata(&self, path: &str, bytes: &Bytes) {
+    pub(crate) fn cache_metadata(&self, path: &str, bytes: &Bytes) {
         let size = bytes.len() as u64;
         if size > self.disk_bytes() {
             return;
         }
-        self.insert(path, bytes).await;
-        self.chunks.insert(
+        self.insert(path, bytes);
+        self.insert_entry(
             format!("metadata-length:{path}"),
             Bytes::copy_from_slice(&size.to_le_bytes()),
         );
@@ -90,11 +94,18 @@ impl SegmentCache {
         self.disk_bytes as u64
     }
 
+    /// The most whole-segment prefetch one open may add: a quarter of the disk budget, so a
+    /// refresh cannot push out more than that share of the blocks the current view reads.
+    pub(crate) fn prefetch_bytes(&self) -> u64 {
+        self.disk_bytes() / 4
+    }
+
     /// Finishes pending writes before shutting down the cache.
     pub async fn close(&self) -> io::Result<()> {
         self.chunks.close().await.map_err(io::Error::other)
     }
 
+    /// Whether a segment of `size` bytes may be fetched whole when it is opened.
     pub(crate) fn accepts(&self, size: u64) -> bool {
         size > 0 && size <= self.max_object_bytes && size <= self.disk_bytes()
     }
@@ -106,15 +117,42 @@ impl SegmentCache {
             .expect("cache semaphore stays open")
     }
 
-    pub(crate) async fn insert(&self, url: &str, bytes: &Bytes) {
+    /// Foyer numbers entries as they are inserted and, when it reopens a directory, stops
+    /// reading a disk block at the first entry whose number is lower than the one before.
+    /// Concurrent inserts can reach its write queue out of order and lose the rest of the
+    /// block on restart, so inserts are serialized here.
+    fn insert_entry(&self, key: String, value: Bytes) {
+        let _order = self.writes.lock().unwrap();
+        self.chunks.insert(key, value);
+    }
+
+    fn block_key(url: &str, size: u64, block: u64) -> String {
+        format!("b:{size}:{block}:{url}")
+    }
+
+    /// One block of the object `url` of `size` bytes, if the cache has it.
+    pub(crate) async fn block(&self, url: &str, size: u64, block: u64) -> Option<Bytes> {
+        let entry = self
+            .chunks
+            .get(&Self::block_key(url, size, block))
+            .await
+            .ok()??;
+        Some(entry.value().clone())
+    }
+
+    /// Queues a block for the disk. The write finishes in the background; a block that Foyer
+    /// declines is fetched again on its next miss.
+    pub(crate) fn put_block(&self, url: &str, size: u64, block: u64, bytes: Bytes) {
+        self.insert_entry(Self::block_key(url, size, block), bytes);
+    }
+
+    /// Queues the chunks of a small object. Does not wait for the disk: [`SegmentCache::close`]
+    /// flushes.
+    pub(crate) fn insert(&self, url: &str, bytes: &Bytes) {
         let size = bytes.len() as u64;
         for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
-            self.chunks
-                .insert(format!("{size}:{i}:{url}"), Bytes::copy_from_slice(chunk));
+            self.insert_entry(format!("{size}:{i}:{url}"), Bytes::copy_from_slice(chunk));
         }
-        // Let writes settle before returning to the caller, including chunks already evicted
-        // from the RAM tier. Foyer can decline writes and a later miss falls back to ranges.
-        self.chunks.storage().wait().await;
     }
 
     pub(crate) async fn read(&self, url: &str, size: u64, range: Range<u64>) -> Option<Vec<u8>> {
@@ -147,7 +185,7 @@ mod tests {
         let cache = SegmentCache::open(dir.path(), 32 << 20, 256 << 10, size)
             .await
             .unwrap();
-        cache.insert("file:///one", &data).await;
+        cache.insert("file:///one", &data);
         cache.close().await.unwrap();
         drop(cache);
 
@@ -161,5 +199,57 @@ mod tests {
         );
         assert_eq!(reopened.read("file:///one", size + 1, range).await, None);
         reopened.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocks_are_keyed_by_object_size_and_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegmentCache::open(dir.path(), 32 << 20, 1 << 20, 1 << 20)
+            .await
+            .unwrap();
+        cache.put_block("file:///one", 100, 0, Bytes::from_static(b"abc"));
+        assert_eq!(
+            cache.block("file:///one", 100, 0).await,
+            Some(Bytes::from_static(b"abc"))
+        );
+        assert_eq!(cache.block("file:///one", 101, 0).await, None);
+        assert_eq!(cache.block("file:///one", 100, 1).await, None);
+        cache.close().await.unwrap();
+    }
+
+    /// Foyer drops the tail of a disk block on restart if its entries were queued out of
+    /// order, which concurrent inserts do; `insert_entry` orders them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_block_writes_survive_a_restart() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || SegmentCache::open(dir.path(), 32 << 20, 512 << 10, 1 << 10);
+            let cache = open().await.unwrap();
+            let tasks: Vec<_> = (0..3u64)
+                .map(|seg| {
+                    let cache = cache.clone();
+                    tokio::spawn(async move {
+                        for i in 0..40u64 {
+                            let block = Bytes::from(vec![i as u8; 16 << 10]);
+                            cache.put_block(&format!("file:///seg{seg}"), 1 << 30, i, block);
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                })
+                .collect();
+            for t in tasks {
+                t.await.unwrap();
+            }
+            cache.close().await.unwrap();
+            drop(cache);
+            let cache = open().await.unwrap();
+            for seg in 0..3u64 {
+                for i in 0..40u64 {
+                    let url = format!("file:///seg{seg}");
+                    assert!(cache.block(&url, 1 << 30, i).await.is_some(), "{url} {i}");
+                }
+            }
+            cache.close().await.unwrap();
+        }
     }
 }

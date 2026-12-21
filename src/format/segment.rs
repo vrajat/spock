@@ -522,24 +522,44 @@ impl SegmentHead {
     /// Reads the footer, meta and hotcache with one suffix GET of `first_read` bytes; more
     /// range GETs only if they do not fit. `size` comes from the manifest.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<SegmentHead> {
+        let read = |r| store.read_range(key, r);
+        Ok(Self::read_via(key, size, first_read, read).await?.0)
+    }
+
+    /// [`SegmentHead::read`] with the range reads done by `read`. Also returns the suffix
+    /// that holds the meta, hotcache and footer, to cache for [`SegmentHead::from_suffix`].
+    pub async fn read_via<F, Fut>(
+        key: &str,
+        size: u64,
+        first_read: u64,
+        read: F,
+    ) -> Result<(SegmentHead, Bytes)>
+    where
+        F: Fn(Range<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<Bytes>>,
+    {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
-        let mut tail = Tail::read(store, key, size, first_read).await?;
+        let mut tail = Tail::read_via(key, size, first_read, &read).await?;
         let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?.clone();
         let hot = tail
             .find(HOTCACHE_BLOB)
             .ok_or_else(|| bad(HOTCACHE_BLOB))?
             .clone();
-        tail.extend_to(store, key, meta.offset.min(hot.offset))
-            .await?;
-        Self::decode(key, &tail, &meta, &hot, false)
+        let from = meta.offset.min(hot.offset);
+        tail.extend_via(from, &read).await?;
+        let head = Self::decode(key, &tail, &meta, &hot, false)?;
+        Ok((head, tail.suffix_from(from)))
     }
 
-    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<Self> {
+    /// Parses a local copy of a file's suffix. Also returns the part of it that is needed
+    /// (from the meta and hotcache blobs to the end), to cache.
+    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<(Self, Bytes)> {
         let tail = Tail::from_suffix(key, size, bytes)?;
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
         let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?;
         let hot = tail.find(HOTCACHE_BLOB).ok_or_else(|| bad(HOTCACHE_BLOB))?;
-        Self::decode(key, &tail, meta, hot, true)
+        let head = Self::decode(key, &tail, meta, hot, true)?;
+        Ok((head, tail.suffix_from(meta.offset.min(hot.offset))))
     }
 
     fn decode(

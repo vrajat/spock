@@ -40,11 +40,14 @@ pub struct ReaderConfig {
     pub first_read: u64,
     /// Memory budget of the block cache.
     pub cache_bytes: usize,
-    /// Directory for the block cache's disk tier, if any.
+    /// Directory of block files for the block cache's disk tier, if any. It cannot be set
+    /// together with `segment_cache`: they are two choices for the same tier.
     pub disk_cache: Option<PathBuf>,
     /// Memory budget for immutable Iceberg metadata. Zero disables the Moka tier.
     pub metadata_cache_bytes: usize,
-    /// Optional shared SSD cache for small segment objects.
+    /// Optional bounded SSD tier under the block cache. It holds blocks of segments of any
+    /// size, plus immutable Iceberg metadata, deletion vectors and segment suffixes. Segments
+    /// of at most its `max_object_bytes` are also fetched whole when opened.
     pub segment_cache: Option<SegmentCache>,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
@@ -195,13 +198,20 @@ pub struct Reader {
 impl Reader {
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
+        if config.disk_cache.is_some() && config.segment_cache.is_some() {
+            return Err(Error::Invalid(
+                "disk_cache and segment_cache are both disk tiers of the block cache; set one"
+                    .into(),
+            ));
+        }
         let catalog = SpockCatalog::for_reader(
             Root::from_store(index.store().clone()),
             config.metadata_cache_bytes,
             config.segment_cache.clone(),
         );
         let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
-        let cache = crate::storage::spawn_blocking(move || BlockCache::new(bytes, disk))
+        let ssd = config.segment_cache.clone();
+        let cache = crate::storage::spawn_blocking(move || BlockCache::with_ssd(bytes, disk, ssd))
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e)))??;
         let shared = Arc::new(Shared {
@@ -435,9 +445,10 @@ impl Shared {
                 }
             }
         }
-        // Limit prefetch for a single open to the cache's byte budget.
+        // Whole-segment prefetch of one open is capped at a share of the SSD budget, so it
+        // cannot push out the blocks that the current view reads.
         let cache = self.config.segment_cache.as_ref();
-        let mut remaining = cache.map_or(0, SegmentCache::disk_bytes);
+        let mut remaining = cache.map_or(0, SegmentCache::prefetch_bytes);
         let suffixes = try_join_all(new_segments.iter().map(|s| {
             let whole = s.size <= remaining && cache.is_some_and(|cache| cache.accepts(s.size));
             if whole {
@@ -495,7 +506,8 @@ impl Shared {
         })
     }
 
-    /// Opens a segment selected by the snapshot's manifests.
+    /// Opens a segment selected by the snapshot's manifests. `whole` allows fetching the
+    /// whole object (small segments, within the prefetch budget).
     async fn open_segment(&self, seg: &LiveSegment, whole: bool) -> Result<OpenSegment> {
         let (url, size) = (seg.path.as_str(), seg.size);
         let store = self.index.store();
@@ -505,36 +517,14 @@ impl Shared {
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        let cache = self
-            .config
-            .segment_cache
-            .as_ref()
-            .filter(|cache| cache.accepts(size));
-        let cached_head = if let Some(cache) = cache {
-            cache
-                .read(&url, size, size - first_read..size)
-                .await
-                .and_then(|bytes| SegmentHead::from_suffix(&key, size, bytes.into()).ok())
-        } else {
-            None
-        };
-        let head = if let Some(head) = cached_head {
-            head
-        } else if whole && let Some(cache) = cache {
-            let _permit = cache.fill_slot().await;
-            let bytes = store.read(&key).await.map_err(missing)?;
-            if bytes.len() as u64 != size {
-                return Err(Error::Invalid(format!(
-                    "{url}: size differs from the manifest"
-                )));
+        let head = match &self.config.segment_cache {
+            Some(ssd) => {
+                self.open_head_cached(ssd, &url, &key, size, first_read, whole)
+                    .await?
             }
-            let head = SegmentHead::from_suffix(&key, size, bytes.clone())?;
-            cache.insert(&url, &bytes).await;
-            head
-        } else {
-            SegmentHead::read(store, &key, size, first_read)
+            None => SegmentHead::read(store, &key, size, first_read)
                 .await
-                .map_err(missing)?
+                .map_err(missing)?,
         };
         Ok(OpenSegment {
             url,
@@ -542,6 +532,71 @@ impl Shared {
             size,
             head,
         })
+    }
+
+    /// The head of a segment with the SSD tier: the cached suffix, else the bytes that blocks
+    /// already hold, else the whole object (if `whole`) or the suffix from the store. The
+    /// suffix is cached for any segment size, so a restart opens an unchanged snapshot
+    /// without reading the segment.
+    async fn open_head_cached(
+        &self,
+        ssd: &SegmentCache,
+        url: &Arc<str>,
+        key: &str,
+        size: u64,
+        first_read: u64,
+        whole: bool,
+    ) -> Result<SegmentHead> {
+        let name = format!("suffix:{size}:{url}");
+        if let Some(bytes) = ssd.metadata(&name).await
+            && let Ok((head, _)) = SegmentHead::from_suffix(key, size, bytes)
+        {
+            return Ok(head);
+        }
+        let from_blocks = |r| self.range_via_cache(url, key, size, r, false);
+        if let Ok((head, suffix)) = SegmentHead::read_via(key, size, first_read, from_blocks).await
+        {
+            ssd.cache_metadata(&name, &suffix);
+            return Ok(head);
+        }
+        if whole {
+            let _permit = ssd.fill_slot().await;
+            let bytes = self.index.store().read(key).await.map_err(missing)?;
+            if bytes.len() as u64 != size {
+                return Err(Error::Invalid(format!(
+                    "{url}: size differs from the manifest"
+                )));
+            }
+            let (head, suffix) = SegmentHead::from_suffix(key, size, bytes.clone())?;
+            // The disk writes finish in the background; `SegmentCache::close` flushes them.
+            self.cache.install(url, &bytes);
+            ssd.cache_metadata(&name, &suffix);
+            return Ok(head);
+        }
+        let with_store = |r| self.range_via_cache(url, key, size, r, true);
+        let (head, suffix) = SegmentHead::read_via(key, size, first_read, with_store)
+            .await
+            .map_err(missing)?;
+        ssd.cache_metadata(&name, &suffix);
+        Ok(head)
+    }
+
+    /// A range of a segment from memory or the SSD tier, else (if `remote`) from the store.
+    async fn range_via_cache(
+        &self,
+        url: &Arc<str>,
+        key: &str,
+        size: u64,
+        range: std::ops::Range<u64>,
+        remote: bool,
+    ) -> Result<bytes::Bytes> {
+        if let Some(b) = self.cache.cached(url, size, range.clone()).await {
+            return Ok(bytes::Bytes::copy_from_slice(b.as_slice()));
+        }
+        if !remote {
+            return Err(Error::NotFound(key.to_string()));
+        }
+        self.index.store().read_range(key, range).await
     }
 
     async fn read_dv(&self, k: &DvKey) -> Result<RoaringTreemap> {
@@ -563,7 +618,7 @@ impl Shared {
             .map_err(missing)?;
         let deleted = dv::decode(&bytes)?;
         if size <= cache.disk_bytes() {
-            cache.insert(&key, &bytes).await;
+            cache.insert(&key, &bytes);
         }
         Ok(deleted)
     }
@@ -580,15 +635,8 @@ impl Shared {
             Handle::current(),
         );
         let inputs = inputs.to_vec();
-        let whole_segments = self.config.segment_cache.clone();
         let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
-            let dir = SnapshotDirectory::with_whole_segments(
-                &store,
-                &cache,
-                rt,
-                &inputs,
-                whole_segments,
-            )?;
+            let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
             let index = Index::open(dir)?;
             schema::register_analyzer(&index);
             let fields = SpockSchema::new();

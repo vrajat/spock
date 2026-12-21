@@ -20,7 +20,6 @@ use tantivy::directory::{
 use tokio::runtime::Handle;
 
 use crate::format::segment::{SegmentHead, SegmentMeta};
-use crate::index::SegmentCache;
 use crate::index::cache::BlockCache;
 use crate::storage::Store;
 use crate::{Error, Result};
@@ -61,7 +60,6 @@ enum Entry {
 struct Inner {
     store: Store,
     cache: Arc<BlockCache>,
-    whole_segments: Option<SegmentCache>,
     rt: Handle,
     files: HashMap<PathBuf, Entry>,
 }
@@ -80,16 +78,6 @@ impl SnapshotDirectory {
         cache: &Arc<BlockCache>,
         rt: Handle,
         segments: &[SegmentInput],
-    ) -> Result<SnapshotDirectory> {
-        Self::with_whole_segments(store, cache, rt, segments, None)
-    }
-
-    pub(crate) fn with_whole_segments(
-        store: &Store,
-        cache: &Arc<BlockCache>,
-        rt: Handle,
-        segments: &[SegmentInput],
-        whole_segments: Option<SegmentCache>,
     ) -> Result<SnapshotDirectory> {
         let mut files = HashMap::new();
         let mut listed = vec![];
@@ -127,7 +115,6 @@ impl SnapshotDirectory {
             inner: Arc::new(Inner {
                 store: store.clone(),
                 cache: cache.clone(),
-                whole_segments,
                 rt,
                 files,
             }),
@@ -248,14 +235,9 @@ impl BlobHandle {
         Some(OwnedBytes::new(hot.to_vec()))
     }
 
+    /// The block cache serves the range: memory, then the SSD tier, then the store.
     async fn fetch(&self, abs: Range<u64>) -> io::Result<OwnedBytes> {
         let s = &self.segment;
-        if let Some(cache) = &self.dir.whole_segments
-            && cache.accepts(s.size)
-            && let Some(bytes) = cache.read(&s.url, s.size, abs.clone()).await
-        {
-            return Ok(OwnedBytes::new(bytes));
-        }
         self.dir
             .cache
             .read(&self.dir.store, &s.url, &s.key, s.size, abs)

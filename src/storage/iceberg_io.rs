@@ -120,7 +120,7 @@ impl Storage for SpockStorage {
             }
             let bytes = read.await?;
             if let Some(cache) = &self.disk {
-                cache.cache_metadata(path, &bytes).await;
+                cache.cache_metadata(path, &bytes);
             }
             Ok::<_, iceberg::Error>(bytes)
         };
