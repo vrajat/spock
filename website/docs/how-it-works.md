@@ -142,16 +142,17 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    Q["Read of one<br/>16 KiB block"] --> M{"Memory LRU"}
+    Q["Read of one<br/>16 KiB block"] --> M{"Foyer memory tier"}
     M -->|"hit"| Done(["Served"])
-    M -->|"miss"| Dk{"Disk directory<br/>(optional)"}
+    M -->|"miss"| Dk{"Foyer disk tier<br/>(optional)"}
     Dk -->|"hit"| Done
     Dk -->|"miss"| C["Coalesce with the<br/>round's other reads"] --> G["Range GET on S3"] --> Done
 ```
 
 - Segment and DV objects are immutable, so cache entries never go stale. The cache is keyed by (object, 16 KiB block), with a byte budget.
+- Two Foyer caches, each with a memory tier and an optional disk tier: `segments` (segment blocks and deletion vectors) and `metadata` (Iceberg metadata files, manifest lists and manifests). Each has its own budget, so a burst of metadata cannot evict a segment block. `root.json` is mutable and never cached.
 - Coalescing: reads of one round for one object are planned together. Adjacent blocks share one GET, and runs are joined across gaps, smallest gap first, while the wasted bytes stay within a per-round budget.
-- In-flight dedupe: a block another read is already fetching is waited for, not fetched again. Concurrent identical cold queries make the requests of one.
+- In-flight dedupe: a block another read is already fetching is waited for, not fetched again. Concurrent identical cold queries on one reader make the requests of one; the dedupe lives in each reader's block fetcher, so separate readers still fetch the same block once each.
 - A GET per segment per round is the floor, so GETs per query grow with the segment count. Merging keeps it small.
 
 ### Following the root

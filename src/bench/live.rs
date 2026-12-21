@@ -148,7 +148,11 @@ pub struct LiveArgs {
 }
 
 fn measured(start: Instant, io: &Counts) -> Value {
-    json!({"ms":start.elapsed().as_secs_f64()*1000.0,"gets":report::gets(io),"bytes":report::bytes_read(io)})
+    let mut v = json!({"ms":start.elapsed().as_secs_f64()*1000.0,"gets":report::gets(io),"bytes":report::bytes_read(io),"retries":io.retries()});
+    if io.retries() > 0 {
+        v["throttled"] = json!(true);
+    }
+    v
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -720,16 +724,19 @@ async fn run_qps(
                                 report::gets(&io),
                                 report::bytes_read(&io),
                                 r.total,
+                                io.retries(),
                             ))
                         });
                     }
-                    let (mut latencies, mut gets, mut bytes, mut total) = (vec![], 0, 0, 0u64);
+                    let (mut latencies, mut gets, mut bytes, mut total, mut retries) =
+                        (vec![], 0, 0, 0u64, 0u64);
                     while let Some(result) = tasks.join_next().await {
-                        let (lat, g, b, t) = result.map_err(|e| invalid(e.to_string()))??;
+                        let (lat, g, b, t, rt) = result.map_err(|e| invalid(e.to_string()))??;
                         latencies.push(lat);
                         gets += g;
                         bytes += b;
                         total += t;
+                        retries += rt;
                     }
                     let elapsed = start.elapsed().as_secs_f64().max(a.qps_secs as f64);
                     waves.push(json!({
@@ -738,7 +745,7 @@ async fn run_qps(
                         "completed":latencies.len(),"achieved_qps":latencies.len() as f64/elapsed,
                         "distinct_queries":distinct,"repetitions_per_query":per_query,
                         "total_sum":total,
-                        "gets":gets,"bytes_read":bytes,"duration_secs":a.qps_secs,
+                        "gets":gets,"bytes_read":bytes,"retries":retries,"throttled":retries > 0,"duration_secs":a.qps_secs,
                         "cache":report::cache_delta(&o.reader.cache_stats(), &before),
                         "latencies_ms":latencies,
                     }));
@@ -841,11 +848,11 @@ async fn run_restart(
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|q| json!({"ms":q["ms"],"gets":q["gets"],"bytes":q["bytes"],"cache":q["cache"]}))
+                    .map(|q| json!({"ms":q["ms"],"gets":q["gets"],"bytes":q["bytes"],"retries":q["retries"],"throttled":q["throttled"],"cache":q["cache"]}))
                     .collect();
                 rows.push(json!({
                     "rep":rep,"variant":v.name(),"order":pos,"state":state,"query_kind":kind,
-                    "open":{"ms":r["open_ms"],"cache_open_ms":r["cache_open_ms"],"reader_open_ms":r["reader_open_ms"],"settings":r["settings"],"gets":r["open_gets"],"bytes":r["open_bytes"],"cache":r["open_cache"]},
+                    "open":{"ms":r["open_ms"],"cache_open_ms":r["cache_open_ms"],"reader_open_ms":r["reader_open_ms"],"settings":r["settings"],"gets":r["open_gets"],"bytes":r["open_bytes"],"retries":r["open_retries"],"cache":r["open_cache"]},
                     "first_query":q.first().cloned().unwrap_or(Value::Null),
                     "queries":q,"peak_rss_bytes":r["peak_rss_bytes"],"stack":r["stack"],
                 }));
