@@ -39,7 +39,33 @@ pub const COALESCE_EXTRA: u64 = 256 << 10;
 type BlockKey = (Arc<str>, u64);
 
 /// What a fetch publishes for one block: bytes, or the error text.
-type Fetched = Option<std::result::Result<OwnedBytes, String>>;
+type Fetched = Option<std::result::Result<OwnedBytes, FetchError>>;
+
+/// A failed fetch as its waiters see it. A missing object stays `NotFound` so callers can
+/// tell a file the snapshot references but the store lacks from other I/O errors.
+#[derive(Clone, Debug)]
+enum FetchError {
+    NotFound(String),
+    Other(String),
+}
+
+impl From<&Error> for FetchError {
+    fn from(e: &Error) -> Self {
+        match e {
+            Error::NotFound(key) => FetchError::NotFound(key.clone()),
+            other => FetchError::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<FetchError> for Error {
+    fn from(e: FetchError) -> Self {
+        match e {
+            FetchError::NotFound(key) => Error::NotFound(key),
+            FetchError::Other(text) => Error::Io(io::Error::other(text)),
+        }
+    }
+}
 
 /// Blocks registered for the next flush of one object, for one counter scope.
 struct Pending {
@@ -124,7 +150,7 @@ impl FlushJob {
                 Ok(b) => b,
                 Err(e) => {
                     for (_, tx) in &wanted {
-                        tx.send_replace(Some(Err(e.to_string())));
+                        tx.send_replace(Some(Err(FetchError::from(&e))));
                     }
                     return;
                 }
@@ -351,7 +377,7 @@ impl BlockCache {
                     .clone();
                 match got.expect("waited for a value") {
                     Ok(b) => blocks[i] = Some(b),
-                    Err(e) => return Err(Error::Io(io::Error::other(e))),
+                    Err(e) => return Err(e.into()),
                 }
             }
         }

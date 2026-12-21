@@ -498,7 +498,7 @@ impl Shared {
 
     /// Opens a segment selected by the snapshot's manifests. With the SSD tier the suffix is
     /// read through the block cache (RAM, then Foyer, then the store), so a restart that
-    /// finds the blocks in Foyer opens the segment without a GET; without it, one suffix GET.
+    /// finds the blocks in Foyer opens the segment without a GET.
     async fn open_segment(&self, seg: &LiveSegment) -> Result<OpenSegment> {
         let (url, size) = (seg.path.as_str(), seg.size);
         let store = self.index.store();
@@ -508,22 +508,18 @@ impl Shared {
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        let head = if self.config.segment_cache.is_some() {
-            let read = |r: std::ops::Range<u64>| {
-                let (cache, url, key) = (self.cache.clone(), url.clone(), key.clone());
-                async move {
-                    let b = cache.read(store, &url, &key, size, r).await?;
-                    Ok(bytes::Bytes::copy_from_slice(b.as_slice()))
-                }
-            };
-            SegmentHead::read_via(&key, size, first_read, read)
-                .await
-                .map_err(missing)?
-        } else {
-            SegmentHead::read(store, &key, size, first_read)
-                .await
-                .map_err(missing)?
+        // Every variant reads the head through the block cache, so the suffix blocks are
+        // cached the same way with or without the SSD tier.
+        let read = |r: std::ops::Range<u64>| {
+            let (cache, url, key) = (self.cache.clone(), url.clone(), key.clone());
+            async move {
+                let b = cache.read(store, &url, &key, size, r).await?;
+                Ok(bytes::Bytes::copy_from_slice(b.as_slice()))
+            }
         };
+        let head = SegmentHead::read_via(&key, size, first_read, read)
+            .await
+            .map_err(missing)?;
         Ok(OpenSegment {
             url,
             key,
