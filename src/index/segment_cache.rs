@@ -474,7 +474,8 @@ pub struct ClassOpenTimings {
     pub total_ms: f64,
 }
 
-/// Milliseconds spent opening a [`SegmentCache`], by phase.
+/// Milliseconds spent opening a [`SegmentCache`], by phase. The phases partition `total_ms`;
+/// the remainder is untimed builder setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct OpenTimings {
     /// Handing the lock and legacy cleanup to the blocking pool until it starts.
@@ -493,12 +494,26 @@ fn elapsed_ms(t: std::time::Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Whether `SPOCK_CACHE_DIRECT=1` asks for direct I/O on the disk tier. Foyer offers it on
-/// Linux only (`O_DIRECT | O_NOATIME`); elsewhere the variable is ignored. Its buffers and block sizes are
-/// page-aligned (blocks are at least 1 MiB), so no setting here has to change with it.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+/// Whether the disk tier opens with direct I/O: `SPOCK_CACHE_DIRECT=1` or `true`, and only on
+/// Linux, where Foyer offers it (`O_DIRECT | O_NOATIME`); elsewhere false. Any other set
+/// value is ignored with one warning. Foyer's buffers are page-aligned and blocks are at
+/// least 1 MiB, so nothing else here changes with it.
 fn direct_io() -> bool {
-    std::env::var("SPOCK_CACHE_DIRECT").is_ok_and(|v| v == "1")
+    static WARN: std::sync::Once = std::sync::Once::new();
+    let Ok(v) = std::env::var("SPOCK_CACHE_DIRECT") else {
+        return false;
+    };
+    let on = match v.as_str() {
+        "1" | "true" => true,
+        "" | "0" | "false" => false,
+        other => {
+            WARN.call_once(|| {
+                eprintln!("cache: ignoring SPOCK_CACHE_DIRECT={other:?} (use 1 or true)");
+            });
+            false
+        }
+    };
+    on && cfg!(target_os = "linux")
 }
 
 /// One Foyer hybrid cache: a class of objects with its own budgets.
@@ -794,6 +809,12 @@ impl SegmentCache {
             lock: Arc::new(Mutex::new(lock)),
             timings,
         })
+    }
+
+    /// Whether the segments disk tier was opened with direct I/O (false without a disk tier
+    /// and on non-Linux).
+    pub fn direct_io(&self) -> bool {
+        self.segments.has_disk && direct_io()
     }
 
     /// Where the time of opening this cache went, by phase.
