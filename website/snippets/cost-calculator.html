@@ -1,0 +1,42 @@
+<div class="calc" id="costcalc">
+  <div class="calc-groups">
+    <fieldset>
+      <legend>Index</legend>
+      <label>Documents <output data-out="docs"></output>
+        <input type="range" data-in="docs" min="0" max="4" step="0.05" value="2"></label>
+      <label>Segments <output data-out="segs"></output>
+        <input type="range" data-in="segs" min="1" max="20" step="1" value="8"></label>
+      <label>Documents changed per day <output data-out="changed"></output>
+        <input type="range" data-in="changed" min="0" max="5" step="0.05" value="4"></label>
+      <label>Merges per month <output data-out="merges"></output>
+        <input type="range" data-in="merges" min="0" max="30" step="1" value="4"></label>
+    </fieldset>
+    <fieldset>
+      <legend>Queries</legend>
+      <label>Queries per second, averaged over the month <output data-out="qps"></output>
+        <input type="range" data-in="qps" min="-1" max="3" step="0.05" value="1"></label>
+      <label>Reader cache
+        <select data-in="cache">
+          <option value="warm" selected>Disk tier holds the working set</option>
+          <option value="memory">Memory only, 256 MiB</option>
+          <option value="cold">No cache: every query is cold</option>
+        </select></label>
+      <label>Queries per second one reader serves <output data-out="perreader"></output>
+        <input type="range" data-in="perreader" min="10" max="400" step="10" value="100"></label>
+      <label>Reader price per hour, USD <output data-out="price"></output>
+        <input type="range" data-in="price" min="0.02" max="1" step="0.01" value="0.18"></label>
+    </fieldset>
+  </div>
+  <div class="calc-cards">
+    <div><span class="stat" data-out="total"></span>a month</div>
+    <div><span class="stat" data-out="per1k"></span>per 1,000 queries</div>
+    <div><span class="stat" data-out="s3"></span>of it is S3</div>
+    <div><span class="stat" data-out="readers"></span><span data-out="readerword"></span></div>
+  </div>
+  <div class="calc-bar" aria-label="Monthly cost by component"></div>
+  <table class="calc-table">
+    <thead><tr><th>Component</th><th>How it is counted</th><th style="text-align:right">Per month</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p class="calc-note" data-out="note"></p>
+</div>

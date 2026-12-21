@@ -144,3 +144,29 @@
 .pct .dot.s1, .pct .bar.s1 { fill: var(--p50); } .pct .dot.s2, .pct .bar.s2 { fill: var(--p90); } .pct .dot.s3 { fill: var(--p99); }
 .pct .endlabel { font-size: 11.5px; }
 .pct .endlabel.s1 { fill: var(--p50); } .pct .endlabel.s2 { fill: var(--p90); } .pct .endlabel.s3 { fill: var(--p99); }
+
+/* Cost calculator (cost.md, javascripts/cost-calculator.js) */
+.calc {
+  --c0: #257de0; --c1: #f47230; --c2: #00b894; --c3: #a35ee0; --c4: #e0b000; --c5: #7a8590;
+  margin: 1.2em 0 1.6em;
+}
+[data-md-color-scheme="slate"] .calc { --c0: #338ced; --c1: #e76624; --c2: #00a888; --c3: #b07cf0; --c4: #d4a700; --c5: #9aa4ad; }
+.calc-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0.8rem; }
+.calc fieldset { border: 1px solid var(--md-default-fg-color--lightest); border-radius: 0.3rem; padding: 0.4rem 0.9rem 0.7rem; margin: 0; }
+.calc legend { font-weight: 600; padding: 0 0.3rem; }
+.calc label { display: block; margin-top: 0.55rem; font-size: 0.8rem; }
+.calc label output { float: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+.calc input[type=range] { width: 100%; accent-color: var(--md-typeset-a-color); }
+.calc select { width: 100%; margin-top: 0.25rem; padding: 0.2rem; font: inherit; color: inherit; background: var(--md-default-bg-color); border: 1px solid var(--md-default-fg-color--lighter); border-radius: 0.2rem; }
+.calc-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr)); gap: 0.6rem; margin: 1rem 0 0.8rem; }
+.calc-cards > div { border: 1px solid var(--md-default-fg-color--lightest); border-radius: 0.3rem; padding: 0.55rem 0.8rem; font-size: 0.8rem; }
+.calc-cards .stat { font-size: 1.7em; font-variant-numeric: tabular-nums; }
+.calc-bar { display: flex; height: 1.1rem; border-radius: 0.2rem; overflow: hidden; }
+.calc-bar .seg { display: block; min-width: 0; }
+.calc .c0 { background: var(--c0); } .calc .c1 { background: var(--c1); } .calc .c2 { background: var(--c2); }
+.calc .c3 { background: var(--c3); } .calc .c4 { background: var(--c4); } .calc .c5 { background: var(--c5); }
+.calc .sw { display: inline-block; width: 0.7em; height: 0.7em; border-radius: 2px; margin-right: 0.45em; vertical-align: baseline; }
+.md-typeset .calc-table { font-size: 0.75rem; margin-top: 0.6rem; }
+.md-typeset .calc-table td:last-child { font-variant-numeric: tabular-nums; }
+.calc-note:empty { display: none; }
+.calc-note { font-size: 0.8rem; opacity: 0.85; }

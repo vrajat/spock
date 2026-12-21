@@ -30,6 +30,22 @@ On the POC index (1M documents, W1M, on S3):
 
 </div>
 
+## Estimate a larger index
+
+The numbers above are for 1M documents. The calculator scales them in a straight line to the index and traffic you set. It adds the one cost the numbers above leave out, the reader machines, because at any real query rate they cost more than S3.
+
+--8<-- "snippets/cost-calculator.html"
+
+What the calculator assumes:
+
+* Storage is 1.0 GB per 1M documents, as W1M stores after a merge. Your documents may be larger or smaller.
+* A query makes 0.75 GETs when the reader's disk tier holds the blocks the queries touch. That is the last 1,000 of 10,000 [Natural Questions](benchmarks/segment-cache.md#real-questions) on 8 segments. With memory only it makes about 1 GET per segment, and a cold query makes 16.9 GETs plus 5.8 per extra segment.
+* The working set is about 0.71 GiB per 1M documents, the 725 MiB those 10,000 questions touched. Past about 300M documents it no longer fits on one reader's 220 GiB disk, and the calculator says so.
+* Each reader checks for a new snapshot at most once a second, one GET each time.
+* Writes are one batch a day. A batch costs about 9 PUTs plus 1 per 10,000 documents, and 11 GETs plus 0.39 per 1,000, fitted to the 1% and 10% W1M batches. A merge costs 125 PUTs and 1,085 GETs per 1M documents.
+* Readers run all month. How many queries one reader serves is a guess: a cached question took about 27 ms on W1M and the box has 4 vCPUs, so about 100 a second leaves headroom. It has not been measured with real questions. The default price is an m6gd.xlarge on demand.
+* The writer, which runs only while a batch or merge runs, is not counted.
+
 ## Where the cost comes from
 
 ```mermaid
