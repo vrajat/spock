@@ -17,7 +17,7 @@ The POC stops at the benchmarks. The measurements point to a few changes that wo
 
 These are the costs of a cold query, from a reader whose cache is empty. A warm reader with a disk cache makes no GETs per query at any segment count, and a reader restarted on a populated disk cache opens the index with 1 GET. The costs below are paid by new readers, and by any reader the first time it touches a new segment.
 
-A cold query on one segment makes about 17 GETs: 5 to open the index and 12 to answer. Every extra segment adds about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one.
+In the segments run (W1M split into 1, 2, 5 and 10 segments), a cold query on one segment made about 17 GETs: 5 to open the index and 12 to answer. Every extra segment added about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one.
 
 ```mermaid
 flowchart LR

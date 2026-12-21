@@ -2,6 +2,30 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 results and review, segment-cache-review@f1dc8fa
+
+Real-S3 box run, `f1dc8fa` (variants `memory`, `foyer`) against `56a7a48` (`ram`, `file-disk`, `foyer`). m6gd.xlarge on-demand, ap-south-1, W1M, release, disk tier on instance-store NVMe, `--ssd-mib 4096`. All runs passed: 0 retries, 0 throttled, 0 dropped writes. Raw JSON and logs: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m/<sha>/`. The public summary is `website/data/cache-w1m-s3.json` (from `website/scripts/cache_extract.py`), shown on `website/docs/benchmarks/segment-cache.md`. `594fa81` was dropped from the run.
+
+Results (lead review recomputed from the JSON):
+- Warm steady p50 (repeat range), 8 and 1 segments: `f1dc8fa` foyer 4.67 (4.62–4.72) and 2.56 ms; `56a7a48` file-disk 4.48 and 2.44 ms; `56a7a48` foyer 4.79 and 2.59 ms. The rewrite ties the old Foyer and is 2–7% slower than the file tier in all 5 configurations (steps and QPS), outside the repeat ranges. The builds ran one after the other, so drift is unmeasured. The zero-copy hit fix is not isolated.
+- GETs and bytes per query are identical across builds for matching variants. First pass 9.4 / 18.9 GETs (1 / 8 segments), steady 0. 32 MiB memory-only: 10.7 / 29.1 GETs steady, the same as the old LRU.
+- QPS 12/48/192: achieved equals offered everywhere. Later-wave p50 5.5–6.1 ms with a disk tier. The first-wave GET drop with load comes from query reuse (360, 1,440, 5,172 distinct queries), not load.
+- Commit refresh: median 135 ms (122–219), 8 GETs, 53 KiB, the same in every variant and build. A no-change poll is 23 ms and 1 GET. The summarizer's refresh p50/p99 mix the two; split them.
+- Restart with a populated Foyer cache: open 284 ms (cache open 182 ms) with 1 GET, against 199 ms and 19 GETs with no disk tier and 171 ms and 11 GETs for the old file tier. The disk cache saves GETs, not time. Cache open is 170–280 ms whether empty or populated, about 40 ms more than the old Foyer. Unexplained.
+- The write run is one cold pass and cannot test "a new snapshot evicts nothing". About 13.5 extra GETs per commit over the no-commit control, spent on new segments.
+- GETs per extra segment in this run: about +2 to open, +2 for a cold first query, +2.6 steady memory-only. The "about 6" on improvements.md is from the earlier G15 run, now labelled as such.
+
+Superseded: in the decision entry at `708cf17`, "Restart with a populated cache: open 36 to 81 ms with 1 GET, against 111 to 231 ms" was measured through the proxy and does not hold on real S3.
+
+Docs: cache.md wording fixed (warm 0 GETs only with a disk tier holding the working set; per-reader in-flight dedupe). segment-cache.md publishes the supported results and lists what is not measured.
+
+Next:
+1. Explain the cache open cost: on the box, no S3, run the ignored test `open_time_by_disk_size` (`src/index/segment_cache.rs`) in a fresh process per measurement at 1, 4 and 16 GiB, empty and full, with and without the metadata disk cache.
+2. If the eviction claim should be measured: rerun the write run with a warm pass before the commits and a repeat pass after, counting GETs to pre-commit segments.
+3. Summarizer: split commit refreshes from polls; fill `block_mib` for the old shape.
+4. Rewrite `website/docs/cost.md` "More segments, more GETs" from these numbers.
+5. The open items of the `f1dc8fa` review below.
+
 ## 2026-12-21 fixes and review, segment-cache-review@f1dc8fa
 
 Fixes for the review at `594fa81` (merged from `fix-hot` at `1302915` and `fix-bench` at `029d33f`). Single-block hits are zero-copy again and keys are a structured `CacheKey` over an `Arc<str>` (marker layout 2 wipes older dirs). A `LOCK` file allows one cache per dir. Each block is counted once per read, with coalescing gap blocks in `gap_blocks`. Concurrent reads of one metadata object share a fetch. The metadata buffer pool floor is 16 MiB; segments keep 64 MiB. `spock serve` closes caches on SIGTERM. Bench rows carry `retries` and `throttled`; warm modes size each reader's copy to the warmed working set and record copy cost; `summarize-live.py` reads old and new result shapes. `cargo test --offline --locked --features bench,server --no-fail-fast`: 22 targets pass; clippy and fmt clean.
@@ -43,7 +67,7 @@ Next: route items 1 to 7 to engineers; summarize the box results; rerun the fixe
 Foyer becomes Spock's only cache, in the shape SlateDB uses (`FoyerHybridCache`): Foyer's memory tier is the RAM cache and its disk tier is optional. The block cache keeps only its fetch logic (coalescing, in-flight dedup). The file-per-block disk tier, the block cache LRU and the Moka metadata cache are removed.
 
 Why:
-- On W1M through the S3 proxy (`56a7a48`, release, 3 repeats), Foyer matched or beat the file tier everywhere measured. Static serving with a 32 MiB RAM cache, steady p50: 10.8 vs 13.1 ms (8 segments), 5.4 vs 9.0 ms (1 segment), both at 0 GETs. Restart with a populated cache: open 36 to 81 ms with 1 GET, against 111 to 231 ms and 4 to 11 GETs for the file tier.
+- On W1M through the S3 proxy (`56a7a48`, release, 3 repeats), Foyer matched or beat the file tier everywhere measured. Static serving with a 32 MiB RAM cache, steady p50: 10.8 vs 13.1 ms (8 segments), 5.4 vs 9.0 ms (1 segment), both at 0 GETs. Restart with a populated cache: open 36 to 81 ms with 1 GET, against 111 to 231 ms and 4 to 11 GETs for the file tier. (Superseded by 2026-12-21 results and review: not so on real S3.)
 - The file tier has no size bound and does not cache Iceberg metadata.
 - The user does not want a home-grown cache. RisingWave and SlateDB both use Foyer 0.22.6. RisingWave patches Foyer to an unreleased commit for faster recovery; SlateDB documents silent write drops under default flusher and buffer sizes.
 - Cachey (s2) moved off Foyer to its own cache in 0.17.0 and keeps its disk cache ephemeral. Its 16 MiB pages do not fit Spock's small scattered reads, so it is not a candidate.

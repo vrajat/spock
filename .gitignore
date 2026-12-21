@@ -3,3 +3,4 @@ website/site/
 website/.cache/
 howsearchengineswork/site/
 howsearchengineswork/.cache/
+__pycache__/
