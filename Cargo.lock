@@ -3792,6 +3792,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+ "stable_deref_trait",
  "tantivy",
  "tantivy-common",
  "tempfile",
