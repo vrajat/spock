@@ -36,6 +36,9 @@ pub struct Args {
     pub query_count: usize,
     /// Queries of `queries_file` to skip first (a slice disjoint from an earlier process).
     pub query_skip: usize,
+    /// Before opening the real cache, open and close a throwaway 16 MiB memory and 64 MiB
+    /// disk cache in a temp dir, to separate first-in-process cost from the cache's own.
+    pub prewarm_cache: bool,
 }
 
 impl Args {
@@ -53,6 +56,7 @@ impl Args {
             queries_file: None,
             query_count: 1,
             query_skip: 0,
+            prewarm_cache: false,
         }
     }
 }
@@ -78,10 +82,26 @@ async fn inner(a: &Args) -> crate::Result<Value> {
         },
         ..ReaderConfig::default()
     };
+    // Fail soft: a prewarm problem is reported, and the measurement goes on.
+    let (mut prewarm_ms, mut prewarm_error, mut prewarm_dir) = (None, None, None);
+    if a.prewarm_cache
+        && let Some(cache_dir) = &a.cache_dir
+    {
+        let mut name = cache_dir.as_os_str().to_owned();
+        name.push(format!(".prewarm-{}", std::process::id()));
+        let dir = PathBuf::from(name);
+        prewarm_dir = Some(dir.display().to_string());
+        let t = std::time::Instant::now();
+        match prewarm(&dir).await {
+            Ok(()) => prewarm_ms = Some(ms(t)),
+            Err(e) => prewarm_error = Some(e.to_string()),
+        }
+    }
     // Measure startup of the cache, including recovery of its disk index, on a fresh process.
     let t = std::time::Instant::now();
-    config.cache.open().await?;
+    let opened = config.cache.open().await?;
     let cache_open_ms = ms(t);
+    let open_timings = serde_json::to_value(opened.open_timings()).unwrap_or(Value::Null);
     let cache = config.cache.clone();
     let t_reader = std::time::Instant::now();
     let (reader, open_io) = Reader::open_with_counts(&index, config).await?;
@@ -90,7 +110,12 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     let mut seen = reader.cache_stats();
     let open_cache = cache_json(&seen);
     let settings = json!({"memory_mib": a.memory_mib, "ssd_mib": a.ssd_mib,
-        "foyer_disk_enabled": a.cache_dir.is_some()});
+        "foyer_disk_enabled": a.cache_dir.is_some(), "prewarm_cache": a.prewarm_cache,
+        "direct_io": opened.direct_io()});
+    // `cache_open_ms` is the cache; `reader_open_ms` is everything else in `Reader::open`
+    // (snapshot, manifests, segment footers) and runs after it.
+    let phases = json!({"prewarm_ms": prewarm_ms, "prewarm_error": prewarm_error,
+        "prewarm_dir": prewarm_dir, "cache_open": open_timings});
     // Several queries in one process: each is timed on its own; the first is the reported one.
     if let Some(file) = &a.queries_file {
         let queries = super::data::load_queries(file)?;
@@ -110,6 +135,7 @@ async fn inner(a: &Args) -> crate::Result<Value> {
         cache.close().await?;
         return Ok(json!({
             "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms,
+            "open_phases": phases,
             "open": io_json(&open_io),
             "open_gets": super::report::gets(&open_io), "open_bytes": super::report::bytes_read(&open_io), "open_retries": open_io.retries(),
             "queries": rows, "open_cache": open_cache, "settings": settings,
@@ -136,9 +162,24 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     cache.close().await?;
     Ok(json!({
         "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms, "query_ms": query_ms,
+        "open_phases": phases,
         "open": io_json(&open_io), "query": io_json(&query_io),
         "open_cache": open_cache, "query_cache": query_cache, "settings": settings,
         "stack": super::report::stack_info(),
         "found": found, "total": total, "peak_rss_bytes": peak_rss_bytes(), "peak_held_bytes": super::report::peak_held_bytes(),
     }))
+}
+
+/// Opens and closes a throwaway cache with a disk tier in `dir`, so the real open that
+/// follows pays no first-in-process cost (runtime threads, allocator, lazy statics). The
+/// directory is removed afterwards.
+async fn prewarm(dir: &std::path::Path) -> std::io::Result<()> {
+    let cache = CacheConfig::with_disk(16 << 20, dir, 64 << 20);
+    let result = async {
+        cache.open().await?;
+        cache.close().await
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(dir);
+    result
 }
