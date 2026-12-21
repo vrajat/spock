@@ -16,16 +16,25 @@ pub fn git_commit() -> &'static str {
 /// Block-cache counters as JSON. The one place that names `CacheStats` fields; extend it when
 /// the struct grows (or serialize it directly).
 pub fn cache_json(s: &CacheStats) -> Value {
-    json!({"memory_hits": s.memory_hits, "disk_hits": s.disk_hits,
-        "ssd_hits": s.ssd_hits, "fetched": s.fetched})
+    serde_json::to_value(s).unwrap_or(Value::Null)
 }
 
-/// Counters accumulated between two readings of the same cache.
+/// Counters accumulated between two readings of the same cache: every numeric field.
 pub fn cache_delta(after: &CacheStats, before: &CacheStats) -> Value {
-    json!({"memory_hits": after.memory_hits.saturating_sub(before.memory_hits),
-        "disk_hits": after.disk_hits.saturating_sub(before.disk_hits),
-        "ssd_hits": after.ssd_hits.saturating_sub(before.ssd_hits),
-        "fetched": after.fetched.saturating_sub(before.fetched)})
+    let (Value::Object(a), Value::Object(b)) = (cache_json(after), cache_json(before)) else {
+        return Value::Null;
+    };
+    let delta = a
+        .into_iter()
+        .map(|(k, v)| {
+            let was = b.get(&k).and_then(Value::as_u64).unwrap_or(0);
+            let d = v
+                .as_u64()
+                .map_or(v.clone(), |now| json!(now.saturating_sub(was)));
+            (k, d)
+        })
+        .collect();
+    Value::Object(delta)
 }
 
 /// The stack description written by `minio-up.sh` (`SPOCK_BENCH_STACK`, default
