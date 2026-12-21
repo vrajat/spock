@@ -1,26 +1,58 @@
-//! Paired long-lived readers on one index. Each commit changes the same documents
-//! for both readers; measurements exclude writer I/O and integrity checks.
+//! Long-lived readers with different cache configurations on one index.
+//!
+//! Variants: `ram` (block cache only), `file-disk` (the file-per-block disk tier) and `foyer`
+//! (the Foyer segment cache). Each repetition opens fresh readers, alternates the variant and
+//! open order, and records per-query rows with the pass index over the query list, so the
+//! first pass (cold) and the later passes (steady state) are reported apart. Timed sections
+//! contain no integrity probes: result equality is checked on the results of the timed
+//! searches themselves. Writer I/O is never timed.
+//!
+//! Modes: `--load-only` (load once and print the index URL), read-only or write steps
+//! (`--write-every`), fixed-arrival QPS waves (`--qps`), and `--restart` (fresh processes with
+//! an empty and with a populated cache directory).
 use super::{data, report};
 use crate::{
     Error, Result,
-    catalog::Root,
+    catalog::{IndexRef, Root},
     index::SegmentCache,
-    query::search::SearchRequest,
-    reader::{Reader, ReaderConfig},
+    query::search::{SearchRequest, SearchResult},
+    reader::{Reader, ReaderConfig, View},
     storage::{Counters, Counts},
     writer::{Writer, WriterConfig},
 };
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Variant {
+    /// Block cache in RAM only.
+    Ram,
+    /// The file-per-block disk tier (`ReaderConfig::disk_cache`).
+    FileDisk,
+    /// The Foyer segment cache (`ReaderConfig::segment_cache`).
+    Foyer,
+}
+
+impl Variant {
+    fn name(self) -> &'static str {
+        match self {
+            Variant::Ram => "ram",
+            Variant::FileDisk => "file-disk",
+            Variant::Foyer => "foyer",
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct LiveArgs {
-    #[arg(long)]
-    pub root: String,
+    /// Root URL for new indexes (`s3://bucket/prefix`). Not needed with `--index`.
+    #[arg(long, required_unless_present = "index")]
+    pub root: Option<String>,
     /// Benchmark data directory containing batches and queries.
     #[arg(long)]
     pub data: PathBuf,
@@ -28,231 +60,758 @@ pub struct LiveArgs {
     pub dataset: String,
     #[arg(long)]
     pub query_file: Option<PathBuf>,
-    /// Range-block RAM budget per reader, in MiB.
+    /// Cache variants to compare.
+    #[arg(long, value_delimiter = ',', default_value = "ram,file-disk,foyer")]
+    pub variants: Vec<Variant>,
+    /// Repetitions; each opens fresh readers and rotates the variant order.
+    #[arg(long, default_value_t = 1)]
+    pub repeats: usize,
+    /// Passes over the query list in the step modes (pass 0 is the first, cold pass).
+    #[arg(long, default_value_t = 2)]
+    pub passes: usize,
+    /// Queries per pass, spread evenly over the list (0: the whole list).
+    #[arg(long, default_value_t = 0)]
+    pub queries: usize,
+    /// Block cache RAM budget per reader, in MiB (small values force memory pressure).
     #[arg(long, default_value_t = 256)]
     pub block_cache_mib: usize,
-    /// Disk-backed segment cache capacity, in MiB.
+    /// Immutable-metadata RAM budget per reader, in MiB (the same for every variant).
+    #[arg(long, default_value_t = 8)]
+    pub metadata_cache_mib: usize,
+    /// Foyer disk capacity, in MiB.
     #[arg(long, default_value_t = 64)]
     pub ssd_mib: usize,
-    /// Largest segment eligible for full-object caching, in MiB.
+    /// Foyer RAM tier, in MiB.
+    #[arg(long, default_value_t = 8)]
+    pub foyer_memory_mib: usize,
+    /// Largest segment object Foyer caches whole, in MiB.
     #[arg(long, default_value_t = 4)]
     pub segment_max_mib: u64,
+    /// Load segments (batches) of the base load.
     #[arg(long, default_value_t = 4)]
     pub segments: usize,
+    /// Tantivy heap of the loader, in MiB.
+    #[arg(long, default_value_t = 256)]
+    pub heap_mib: usize,
+    /// Reuse this already-loaded index URL (`<root>/<namespace>/<index>`) instead of loading.
+    #[arg(long)]
+    pub index: Option<String>,
+    /// Name of the index to create (default `run-<uuid>`).
+    #[arg(long)]
+    pub index_name: Option<String>,
+    /// Load the dataset, print the index URL and stop.
+    #[arg(long)]
+    pub load_only: bool,
+    /// Let write mode commit to the index given with `--index` (it changes that index).
+    #[arg(long)]
+    pub allow_mutate: bool,
     /// Queries per commit (zero for read-only).
     #[arg(long, default_value_t = 0)]
     pub write_every: usize,
-    #[arg(long, default_value_t = 24)]
-    pub queries: usize,
+    /// Commits of a staged change file split into this many chunks (non-smoke datasets).
+    #[arg(long, default_value_t = 10)]
+    pub commits: usize,
+    /// Staged change batch replayed by the write mode of non-smoke datasets.
+    #[arg(long, default_value = "change-1")]
+    pub change_file: String,
+    /// Skip the pinned-view checks after commits (they run untimed extra queries).
+    #[arg(long)]
+    pub skip_pinned_check: bool,
     /// Fixed arrival rates to sweep (requests/second), e.g. 10,25,50.
     #[arg(long, value_delimiter = ',')]
     pub qps: Vec<u64>,
     /// Duration of each fixed-arrival wave.
     #[arg(long, default_value_t = 3)]
     pub qps_secs: u64,
+    /// Run one untimed pass over the queries (with an equality check) before the QPS waves.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub qps_warm: bool,
+    /// Restart measurement: fresh processes with an empty and with a populated cache directory.
     #[arg(long)]
-    pub out: PathBuf,
+    pub restart: bool,
+    /// Queries the populating process runs in `--restart`.
+    #[arg(long, default_value_t = 50)]
+    pub restart_populate: usize,
+    /// Queries each measured process runs in `--restart`.
+    #[arg(long, default_value_t = 5)]
+    pub restart_queries: usize,
+    /// Parent directory for cache directories and split files (default: the system temp dir).
+    #[arg(long)]
+    pub scratch: Option<PathBuf>,
+    /// Free text recorded in the output, e.g. the proxy flags (`p50=25ms p99=100ms 80MiB/s`).
+    #[arg(long, default_value = "")]
+    pub latency_note: String,
+    #[arg(long, required_unless_present = "load_only")]
+    pub out: Option<PathBuf>,
 }
 
 fn measured(start: Instant, io: &Counts) -> Value {
     json!({"ms":start.elapsed().as_secs_f64()*1000.0,"gets":report::gets(io),"bytes":report::bytes_read(io)})
 }
 
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::Invalid(msg.into())
+}
+
+fn rotate<T: Clone>(items: &[T], by: usize) -> Vec<T> {
+    let n = items.len();
+    (0..n).map(|i| items[(i + by) % n].clone()).collect()
+}
+
+fn tempdir(a: &LiveArgs) -> Result<tempfile::TempDir> {
+    Ok(match &a.scratch {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            tempfile::tempdir_in(dir)?
+        }
+        None => tempfile::tempdir()?,
+    })
+}
+
+/// Splits `<root>/<namespace>/<index>` into the index reference.
+fn index_from_url(url: &str) -> Result<IndexRef> {
+    let mut parts = url.trim_end_matches('/').rsplitn(3, '/');
+    let (name, namespace, root) = (parts.next(), parts.next(), parts.next());
+    match (root, namespace, name) {
+        (Some(root), Some(ns), Some(name)) if root.contains("://") => {
+            Root::open(root)?.namespace(ns)?.index(name)
+        }
+        _ => Err(invalid(format!(
+            "index URL must look like s3://bucket/prefix/<namespace>/<index>: {url}"
+        ))),
+    }
+}
+
+fn writer_for(a: &LiveArgs, index: &IndexRef) -> Writer {
+    Writer::new(
+        index,
+        WriterConfig {
+            heap_mib: a.heap_mib,
+            ..WriterConfig::default()
+        },
+    )
+}
+
+/// Loads the dataset's base batch, split into `--segments` batches, into a new index.
+async fn load_index(a: &LiveArgs, work: &Path) -> Result<(IndexRef, Value)> {
+    let root = a
+        .root
+        .as_deref()
+        .ok_or_else(|| invalid("--root is required to load"))?;
+    let name = a
+        .index_name
+        .clone()
+        .unwrap_or_else(|| format!("run-{}", uuid::Uuid::new_v4()));
+    let index = Root::open(root)?.namespace("livebench")?.index(&name)?;
+    Writer::create_index(&index).await?;
+    let writer = writer_for(a, &index);
+    let load = data::batch_path(&a.data, &a.dataset, "load")?;
+    eprintln!("splitting {} into {} batches", load.display(), a.segments);
+    let parts = data::split_lines(&load, a.segments, work)?;
+    let mut loads = vec![];
+    let started = Instant::now();
+    for (i, part) in parts.iter().enumerate() {
+        let t = Instant::now();
+        let r = writer.load(part, i as u64 + 1).await?;
+        eprintln!(
+            "loaded batch {}/{}: {} docs, {:.1}s",
+            i + 1,
+            parts.len(),
+            r.upserts,
+            t.elapsed().as_secs_f64()
+        );
+        loads.push(json!({"batch":i+1,"upserts":r.upserts,"secs":t.elapsed().as_secs_f64()}));
+        std::fs::remove_file(part)?;
+    }
+    Ok((
+        index,
+        json!({"batches":loads,"total_secs":started.elapsed().as_secs_f64()}),
+    ))
+}
+
+struct Open {
+    variant: Variant,
+    reader: Reader,
+    cache: Option<SegmentCache>,
+}
+
+impl Open {
+    async fn close(self) -> Result<()> {
+        drop(self.reader);
+        if let Some(cache) = self.cache {
+            cache.close().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Opens one reader; the returned JSON is the open cost, which includes opening the cache.
+async fn open_variant(
+    a: &LiveArgs,
+    v: Variant,
+    index: &IndexRef,
+    dir: &Path,
+) -> Result<(Open, Value)> {
+    let start = Instant::now();
+    let mut config = ReaderConfig {
+        cache_bytes: a.block_cache_mib << 20,
+        metadata_cache_bytes: a.metadata_cache_mib << 20,
+        ..Default::default()
+    };
+    let mut cache = None;
+    match v {
+        Variant::Ram => {}
+        Variant::FileDisk => config.disk_cache = Some(dir.to_path_buf()),
+        Variant::Foyer => {
+            let c = SegmentCache::open(
+                dir,
+                a.ssd_mib << 20,
+                a.foyer_memory_mib << 20,
+                a.segment_max_mib << 20,
+            )
+            .await?;
+            config.segment_cache = Some(c.clone());
+            cache = Some(c);
+        }
+    }
+    let (reader, io) = Reader::open_with_counts(index, config).await?;
+    let open = measured(start, &io);
+    Ok((
+        Open {
+            variant: v,
+            reader,
+            cache,
+        },
+        open,
+    ))
+}
+
+fn same(step: &str, names: (&str, &str), a: &SearchResult, b: &SearchResult) -> Result<()> {
+    if a == b {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "results differ at {step}: {} total={} vs {} total={}",
+        names.0, a.total, names.1, b.total
+    )))
+}
+
+struct Plan {
+    queries: Vec<data::Query>,
+    per_pass: usize,
+    steps: usize,
+}
+
+fn plan_queries(a: &LiveArgs, all: &[data::Query]) -> Plan {
+    let per_pass = if a.queries == 0 {
+        all.len()
+    } else {
+        a.queries.min(all.len())
+    };
+    Plan {
+        queries: data::spread(all, per_pass),
+        per_pass,
+        steps: per_pass * a.passes,
+    }
+}
+
+fn meta(a: &LiveArgs, mode: &str, index: &IndexRef) -> Value {
+    json!({
+        "schema": 2,
+        "mode": mode,
+        "index": index.url(),
+        "dataset": a.dataset,
+        "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "git_commit": report::git_commit(),
+        "variants": a.variants.iter().map(|v| v.name()).collect::<Vec<_>>(),
+        "repeats": a.repeats,
+        "start_segments": a.segments,
+        "latency_note": a.latency_note,
+        "settings": {
+            "block_cache_mib": a.block_cache_mib,
+            "metadata_cache_mib": a.metadata_cache_mib,
+            "ssd_mib": a.ssd_mib,
+            "foyer_memory_mib": a.foyer_memory_mib,
+            "segment_max_mib": a.segment_max_mib,
+        },
+    })
+}
+
+fn write_out(a: &LiveArgs, body: Value) -> Result<()> {
+    if let Some(out) = &a.out {
+        std::fs::write(out, serde_json::to_vec_pretty(&body)?)?;
+        eprintln!("wrote {}", out.display());
+    }
+    Ok(())
+}
+
 pub async fn run(a: LiveArgs) -> Result<()> {
-    if a.segments == 0 || a.queries == 0 {
-        return Err(Error::Invalid(
-            "segments and queries must be positive".into(),
+    if a.segments == 0 || a.passes == 0 || a.repeats == 0 || a.variants.is_empty() {
+        return Err(invalid(
+            "segments, passes, repeats and variants must be non-empty",
         ));
     }
     if !a.qps.is_empty() && (a.write_every != 0 || a.qps_secs == 0 || a.qps.contains(&0)) {
-        return Err(Error::Invalid(
-            "QPS mode requires positive rates and duration and a static index".into(),
+        return Err(invalid(
+            "QPS mode requires positive rates and duration and a static index",
         ));
     }
-    if a.write_every != 0 && a.dataset != "smoke" {
-        return Err(Error::Invalid(
-            "the write workload requires the smoke fixture's document IDs".into(),
+    if a.restart && (a.write_every != 0 || !a.qps.is_empty()) {
+        return Err(invalid("--restart needs a static index and no --qps"));
+    }
+    if a.write_every != 0 && a.index.is_some() && !a.allow_mutate {
+        return Err(invalid(
+            "write mode changes the index; omit --index to load a fresh one per repetition, or pass --allow-mutate",
         ));
     }
-    let mib = |n: usize| {
-        n.checked_mul(1 << 20)
-            .ok_or_else(|| Error::Invalid("cache budget is too large".into()))
-    };
-    let block_bytes = mib(a.block_cache_mib)?;
-    let ssd_bytes = mib(a.ssd_mib)?;
-    let max_segment = a
-        .segment_max_mib
-        .checked_mul(1 << 20)
-        .ok_or_else(|| Error::Invalid("segment limit is too large".into()))?;
-    let settings = json!({"dataset":a.dataset,"block_cache_mib":a.block_cache_mib,"ssd_mib":a.ssd_mib,"segment_max_mib":a.segment_max_mib});
-    let tmp = tempfile::tempdir()?;
-    let index = Root::open(&a.root)?
-        .namespace("livebench")?
-        .index(&format!("run-{}", uuid::Uuid::new_v4()))?;
-    Writer::create_index(&index).await?;
-    let writer = Writer::new(&index, WriterConfig::default());
-    let load = data::batch_path(&a.data, &a.dataset, "load")?;
-    for (i, part) in data::split_lines(&load, a.segments, tmp.path())?
-        .iter()
-        .enumerate()
-    {
-        writer.load(part, i as u64 + 1).await?;
+    let work = tempdir(&a)?;
+    if a.load_only {
+        let (index, load) = load_index(&a, work.path()).await?;
+        let mut body = meta(&a, "load", &index);
+        body["load"] = load;
+        write_out(&a, body)?;
+        println!("{}", index.url());
+        return Ok(());
     }
     let queries = data::load_queries(&data::query_file(
         &a.data,
         &a.dataset,
         a.query_file.as_deref(),
     )?)?;
-    if queries.is_empty() {
-        return Err(Error::Invalid(
-            "benchmark requires at least one query".into(),
-        ));
+    let plan = plan_queries(&a, &queries);
+    // Static modes load once and share the index across repetitions; write mode loads per run.
+    let write = a.write_every != 0;
+    let mut shared = None;
+    if !write || a.index.is_some() {
+        shared = Some(match &a.index {
+            Some(url) => index_from_url(url)?,
+            None => load_index(&a, work.path()).await?.0,
+        });
     }
-    let mut readers = vec![];
-    let mut cache_handle = None;
-    let mut opens = vec![];
-    for enabled in [false, true] {
-        let start = Instant::now();
-        let mut config = ReaderConfig {
-            cache_bytes: block_bytes,
-            metadata_cache_bytes: 8 << 20,
-            ..Default::default()
+    let first = match &shared {
+        Some(i) => i.clone(),
+        None => {
+            // Only to name the index in the header; write mode loads one per repetition.
+            let root = a.root.as_deref().unwrap_or_default();
+            Root::open(root)?
+                .namespace("livebench")?
+                .index("per-repetition")?
+        }
+    };
+    let mut body = if a.restart {
+        let index = shared
+            .as_ref()
+            .ok_or_else(|| invalid("restart needs an index"))?;
+        run_restart(&a, index, &queries, work.path()).await?
+    } else if !a.qps.is_empty() {
+        let index = shared
+            .as_ref()
+            .ok_or_else(|| invalid("QPS needs an index"))?;
+        run_qps(&a, index, &plan, work.path()).await?
+    } else {
+        run_steps(&a, shared.as_ref(), &plan, work.path()).await?
+    };
+    let mode = body["mode"].as_str().unwrap_or("steps").to_string();
+    let mut head = meta(&a, &mode, &first);
+    if let Some(index) = &shared {
+        head["start_segments"] = json!(crate::maintainer::info(index).await?.segments.len());
+    }
+    if shared.is_none() {
+        head["index"] = json!("one index per repetition (see reps[].index)");
+    }
+    for (k, v) in body.as_object_mut().into_iter().flatten() {
+        head[k.as_str()] = v.clone();
+    }
+    write_out(&a, head)
+}
+
+/// One repetition of the step modes: refresh then query on every variant, step by step.
+struct StepCtx<'a> {
+    a: &'a LiveArgs,
+    plan: &'a Plan,
+    smoke: bool,
+}
+
+async fn run_steps(
+    a: &LiveArgs,
+    shared: Option<&IndexRef>,
+    plan: &Plan,
+    work: &Path,
+) -> Result<Value> {
+    let ctx = StepCtx {
+        a,
+        plan,
+        smoke: a.dataset == "smoke",
+    };
+    let (mut rows, mut opens, mut reps) = (vec![], vec![], vec![]);
+    for rep in 0..a.repeats {
+        let dir = tempfile::tempdir_in(work)?;
+        let owned;
+        let index = match shared {
+            Some(i) => i,
+            None => {
+                owned = load_index(a, dir.path()).await?.0;
+                &owned
+            }
         };
-        if enabled {
-            let cache =
-                SegmentCache::open(&tmp.path().join("ssd"), ssd_bytes, 8 << 20, max_segment)
-                    .await?;
-            config.segment_cache = Some(cache.clone());
-            cache_handle = Some(cache);
-        }
-        let (reader, io) = Reader::open_with_counts(&index, config).await?;
-        opens.push(measured(start, &io));
-        readers.push(reader);
+        let out = run_rep(&ctx, rep, index, dir.path()).await?;
+        reps.push(json!({"rep":rep,"index":index.url(),"commits":out.commits,"final_segments":out.final_segments}));
+        rows.extend(out.rows);
+        opens.extend(out.opens);
     }
-    if !a.qps.is_empty() {
-        let views = [readers[0].view(), readers[1].view()];
-        let requests: Vec<_> = queries
-            .iter()
-            .map(|q| SearchRequest::new(&q.q, q.top_k))
-            .collect();
-        for req in &requests {
-            assert_eq!(views[0].search(req).await?, views[1].search(req).await?);
+    let samples = json!({"rows":rows.len(),"steps_per_rep":plan.steps,"queries_per_pass":plan.per_pass,"passes":a.passes});
+    Ok(json!({
+        "mode":"steps","write_every":a.write_every,"passes":a.passes,"queries_per_pass":plan.per_pass,
+        "change_file": if a.write_every != 0 && !ctx.smoke { json!(a.change_file) } else { Value::Null },
+        "samples":samples,"reps":reps,"opens":opens,"rows":rows,
+    }))
+}
+
+struct RepOut {
+    rows: Vec<Value>,
+    opens: Vec<Value>,
+    commits: usize,
+    final_segments: usize,
+}
+
+async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) -> Result<RepOut> {
+    let a = ctx.a;
+    let mut opens = vec![];
+    let mut open: Vec<Open> = vec![];
+    for (pos, v) in rotate(&a.variants, rep).into_iter().enumerate() {
+        let (o, cost) = open_variant(a, v, index, &dir.join(v.name())).await?;
+        opens.push(json!({"rep":rep,"variant":v.name(),"order":pos,"open":cost}));
+        open.push(o);
+    }
+    let n = open.len();
+    // Writes: the smoke fixture commits synthetic edits; other datasets replay a staged batch.
+    let write = a.write_every != 0;
+    let writer = write.then(|| writer_for(a, index));
+    let mut base_batch = 0;
+    let mut chunks = vec![];
+    if write {
+        base_batch = crate::maintainer::info(index)
+            .await?
+            .last_batch_id
+            .unwrap_or(0);
+        if !ctx.smoke {
+            let file = data::batch_path(&a.data, &a.dataset, &a.change_file)?;
+            chunks = data::split_lines(&file, a.commits.max(1), dir)?;
         }
-        let mut waves = vec![];
-        for &rate in &a.qps {
-            for order in [[0usize, 1usize], [1, 0]] {
-                for i in order {
-                    let view = &views[i];
-                    let start = Instant::now();
-                    let count = rate
-                        .checked_mul(a.qps_secs)
-                        .ok_or_else(|| Error::Invalid("too many requests in QPS wave".into()))?;
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for n in 0..count {
-                        let deadline = start + Duration::from_secs_f64(n as f64 / rate as f64);
-                        tokio::time::sleep_until(deadline.into()).await;
-                        let view = view.clone();
-                        let req = requests[n as usize % requests.len()].clone();
-                        tasks.spawn(async move {
-                            let (_, io) = view.search_with_counts(&req).await?;
-                            Ok::<_, Error>((
-                                deadline.elapsed().as_secs_f64() * 1000.0,
-                                report::gets(&io),
-                                report::bytes_read(&io),
-                            ))
-                        });
+    }
+    let mut rows = vec![];
+    let mut commits = 0usize;
+    let mut last: Vec<Option<(SearchRequest, SearchResult)>> = vec![None; n];
+    for step in 1..=ctx.plan.steps {
+        let qidx = (step - 1) % ctx.plan.per_pass;
+        let pass = (step - 1) / ctx.plan.per_pass;
+        let q = &ctx.plan.queries[qidx];
+        let req = SearchRequest::new(&q.q, q.top_k);
+        let due = write && step % a.write_every == 0 && (ctx.smoke || commits < chunks.len());
+        let before = open[0].reader.view().snapshot_id();
+        let pinned: Vec<Arc<View>> = open.iter().map(|o| o.reader.view()).collect();
+        let mut expected = before;
+        if due {
+            let writer = writer.as_ref().expect("write mode");
+            let batch = base_batch + commits as u64 + 1;
+            let report = if ctx.smoke {
+                let g = commits + 1;
+                let upsert = json!({"op":"upsert","id":"doc-0","title":format!("revision {g}"),"body":"w1 w3"});
+                let delete = json!({"op":"delete","id":format!("doc-{g}")});
+                let path = dir.join("changes.jsonl");
+                std::fs::write(&path, format!("{upsert}\n{delete}\n"))?;
+                writer.load(&path, batch).await?
+            } else {
+                let r = writer.load(&chunks[commits], batch).await?;
+                std::fs::remove_file(&chunks[commits])?;
+                r
+            };
+            expected = Some(report.snapshot_id);
+            commits += 1;
+        }
+        let prev = if due { last.clone() } else { vec![] };
+        let mut first: Option<(usize, SearchResult)> = None;
+        for k in 0..n {
+            let i = (k + step + rep) % n;
+            let o = &open[i];
+            let start = Instant::now();
+            let (swapped, io) = Counters::scope(o.reader.refresh()).await;
+            let refresh = measured(start, &io);
+            if swapped? != due {
+                return Err(invalid(format!(
+                    "{}: refresh at step {step} swapped={} but commit={due}",
+                    o.variant.name(),
+                    !due
+                )));
+            }
+            if o.reader.view().snapshot_id() != expected {
+                return Err(invalid(format!(
+                    "{}: snapshot after refresh at step {step} differs from the writer's",
+                    o.variant.name()
+                )));
+            }
+            let start = Instant::now();
+            let (result, io) = o.reader.search_with_counts(&req).await?;
+            let query = measured(start, &io);
+            match &first {
+                Some((j, r)) => same(
+                    &format!("rep {rep} step {step} query {:?}", q.q),
+                    (open[*j].variant.name(), o.variant.name()),
+                    r,
+                    &result,
+                )?,
+                None => first = Some((i, result.clone())),
+            }
+            rows.push(json!({
+                "rep":rep,"variant":o.variant.name(),"step":step,"pass":pass,"qidx":qidx,
+                "category":q.category,"committed":due,"segments":o.reader.view().segment_count(),
+                "total":result.total,"query":query,"refresh":refresh,
+            }));
+            last[i] = Some((req.clone(), result));
+        }
+        if due {
+            check_commit(ctx, &open, &pinned, before, &prev, commits).await?;
+        }
+    }
+    let final_segments = open[0].reader.view().segment_count();
+    for o in open {
+        o.close().await?;
+    }
+    Ok(RepOut {
+        rows,
+        opens,
+        commits,
+        final_segments,
+    })
+}
+
+/// Untimed checks after a commit step: a view pinned before the commit keeps its snapshot
+/// and, for the previous step's query, returns what that query returned then.
+async fn check_commit(
+    ctx: &StepCtx<'_>,
+    open: &[Open],
+    pinned: &[Arc<View>],
+    before: Option<i64>,
+    prev: &[Option<(SearchRequest, SearchResult)>],
+    generation: usize,
+) -> Result<()> {
+    for (o, view) in open.iter().zip(pinned) {
+        if view.snapshot_id() != before {
+            return Err(invalid(format!(
+                "{}: a pinned view changed its snapshot id",
+                o.variant.name()
+            )));
+        }
+    }
+    if !ctx.a.skip_pinned_check {
+        for ((o, view), p) in open.iter().zip(pinned).zip(prev) {
+            if let Some((req, result)) = p {
+                same(
+                    "pinned view after commit",
+                    (o.variant.name(), "pinned"),
+                    result,
+                    &view.search(req).await?,
+                )?;
+            }
+        }
+    }
+    if ctx.smoke {
+        for (o, view) in open.iter().zip(pinned) {
+            let g = generation;
+            let old = view
+                .get("doc-0")
+                .await?
+                .ok_or_else(|| invalid("doc-0 missing"))?;
+            if old.source["title"] == format!("revision {g}") {
+                return Err(invalid("pinned view shows the new revision"));
+            }
+            if view.get(&format!("doc-{g}")).await?.is_none() {
+                return Err(invalid("pinned view lost a deleted document"));
+            }
+            let hit = o
+                .reader
+                .get("doc-0")
+                .await?
+                .ok_or_else(|| invalid("doc-0 missing"))?;
+            if hit.source["title"] != format!("revision {g}") {
+                return Err(invalid("reader does not show the new revision"));
+            }
+            if o.reader.get(&format!("doc-{g}")).await?.is_some() {
+                return Err(invalid("reader still shows a deleted document"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_qps(a: &LiveArgs, index: &IndexRef, plan: &Plan, work: &Path) -> Result<Value> {
+    let requests: Vec<_> = plan
+        .queries
+        .iter()
+        .map(|q| SearchRequest::new(&q.q, q.top_k))
+        .collect();
+    let mut waves = vec![];
+    let mut opens = vec![];
+    for rep in 0..a.repeats {
+        let dir = tempfile::tempdir_in(work)?;
+        let mut open = vec![];
+        for (pos, v) in rotate(&a.variants, rep).into_iter().enumerate() {
+            let (o, cost) = open_variant(a, v, index, &dir.path().join(v.name())).await?;
+            opens.push(json!({"rep":rep,"variant":v.name(),"order":pos,"open":cost}));
+            open.push(o);
+        }
+        if a.qps_warm {
+            for req in &requests {
+                let mut first: Option<(&str, SearchResult)> = None;
+                for o in &open {
+                    let r = o.reader.view().search(req).await?;
+                    match &first {
+                        Some((name, f)) => same("QPS warm-up", (name, o.variant.name()), f, &r)?,
+                        None => first = Some((o.variant.name(), r)),
                     }
-                    let mut latencies = vec![];
-                    let mut gets = 0;
-                    let mut bytes = 0;
-                    while let Some(result) = tasks.join_next().await {
-                        let (lat, g, b) = result.map_err(|e| Error::Invalid(e.to_string()))??;
-                        latencies.push(lat);
-                        gets += g;
-                        bytes += b;
-                    }
-                    let elapsed = start.elapsed().as_secs_f64().max(a.qps_secs as f64);
-                    waves.push(json!({"qps":rate,"ssd":i==1,"first":order[0]==i,"completed":latencies.len(),"achieved_qps":latencies.len() as f64/elapsed,"gets":gets,"bytes_read":bytes,"duration_secs":a.qps_secs,"latencies_ms":latencies}));
                 }
             }
         }
+        let views: Vec<_> = open.iter().map(|o| o.reader.view()).collect();
+        for (ri, &rate) in a.qps.iter().enumerate() {
+            let count = rate
+                .checked_mul(a.qps_secs)
+                .ok_or_else(|| invalid("too many requests in QPS wave"))?;
+            for k in 0..open.len() {
+                let i = (k + rep + ri) % open.len();
+                let view = views[i].clone();
+                let start = Instant::now();
+                let mut tasks = tokio::task::JoinSet::new();
+                for n in 0..count {
+                    let deadline = start + Duration::from_secs_f64(n as f64 / rate as f64);
+                    tokio::time::sleep_until(deadline.into()).await;
+                    let view = view.clone();
+                    let req = requests[n as usize % requests.len()].clone();
+                    tasks.spawn(async move {
+                        let (_, io) = view.search_with_counts(&req).await?;
+                        Ok::<_, Error>((
+                            deadline.elapsed().as_secs_f64() * 1000.0,
+                            report::gets(&io),
+                            report::bytes_read(&io),
+                        ))
+                    });
+                }
+                let (mut latencies, mut gets, mut bytes) = (vec![], 0, 0);
+                while let Some(result) = tasks.join_next().await {
+                    let (lat, g, b) = result.map_err(|e| invalid(e.to_string()))??;
+                    latencies.push(lat);
+                    gets += g;
+                    bytes += b;
+                }
+                let elapsed = start.elapsed().as_secs_f64().max(a.qps_secs as f64);
+                waves.push(json!({
+                    "rep":rep,"variant":open[i].variant.name(),"qps":rate,"order":k,
+                    "completed":latencies.len(),"achieved_qps":latencies.len() as f64/elapsed,
+                    "gets":gets,"bytes_read":bytes,"duration_secs":a.qps_secs,"latencies_ms":latencies,
+                }));
+            }
+        }
         drop(views);
-        drop(readers);
-        cache_handle.unwrap().close().await?;
-        std::fs::write(
-            a.out,
-            serde_json::to_vec_pretty(
-                &json!({"index":index.url(),"start_segments":a.segments,"mode":"qps","settings":settings,"rates":a.qps,"waves":waves}),
-            )?,
-        )?;
-        return Ok(());
+        for o in open {
+            o.close().await?;
+        }
     }
+    Ok(json!({
+        "mode":"qps","rates":a.qps,"qps_secs":a.qps_secs,"warmed":a.qps_warm,
+        "queries_per_pass":plan.per_pass,"samples":{"waves":waves.len()},"opens":opens,"waves":waves,
+    }))
+}
+
+/// Runs `spock-bench probe` as a fresh process and returns its JSON line.
+async fn probe(
+    a: &LiveArgs,
+    index: &IndexRef,
+    v: Variant,
+    dir: &Path,
+    queries: &Path,
+    count: usize,
+) -> Result<Value> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["probe", "--root"])
+        .arg(index.store().url())
+        .args(["--namespace", index.namespace(), "--index", index.name()])
+        .arg("--queries-file")
+        .arg(queries)
+        .args(["--query-count", &count.to_string()])
+        .args(["--block-cache-mib", &a.block_cache_mib.to_string()])
+        .args(["--metadata-cache-mib", &a.metadata_cache_mib.to_string()])
+        .args(["--ssd-mib", &a.ssd_mib.to_string()])
+        .args(["--segment-max-mib", &a.segment_max_mib.to_string()]);
+    match v {
+        Variant::Ram => {}
+        Variant::FileDisk => {
+            cmd.arg("--disk-cache-dir").arg(dir);
+        }
+        Variant::Foyer => {
+            cmd.arg("--segment-cache-dir").arg(dir);
+        }
+    }
+    let out = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .map_err(|e| invalid(e.to_string()))??;
+    if !out.status.success() {
+        return Err(invalid(format!(
+            "probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(line.trim())
+        .map_err(|e| invalid(format!("probe output {line:?}: {e}")))?;
+    if v["ok"] != json!(true) {
+        return Err(invalid(format!("probe error: {}", v["error"])));
+    }
+    Ok(v)
+}
+
+/// Fresh reader processes with an empty and with a populated cache directory.
+async fn run_restart(
+    a: &LiveArgs,
+    index: &IndexRef,
+    queries: &[data::Query],
+    work: &Path,
+) -> Result<Value> {
+    let file = data::query_file(&a.data, &a.dataset, a.query_file.as_deref())?;
+    let count = a.restart_queries.max(1).min(queries.len());
+    let populate = a.restart_populate.max(count).min(queries.len());
     let mut rows = vec![];
-    let mut generation = 0;
-    let mut previous = Value::Null;
-    if a.write_every != 0 {
-        previous = readers[0]
-            .get("doc-0")
-            .await?
-            .ok_or_else(|| Error::Invalid("fixture missing doc-0".into()))?
-            .source;
-        assert_eq!(readers[1].get("doc-0").await?.unwrap().source, previous);
-    }
-    for step in 1..=a.queries {
-        let changed = a.write_every > 0 && step % a.write_every == 0;
-        let before = readers[0].view().snapshot_id();
-        let pinned = readers[1].view();
-        let mut expected = before;
-        let mut deleted = String::new();
-        if changed {
-            generation += 1;
-            deleted = format!("doc-{generation}");
-            let upsert = json!({"op":"upsert","id":"doc-0","title":format!("revision {generation}"),"body":"w1 w3"});
-            let delete = json!({"op":"delete","id":deleted});
-            let path = tmp.path().join("changes.jsonl");
-            std::fs::write(&path, format!("{upsert}\n{delete}\n"))?;
-            let report = writer.load(&path, (a.segments + generation) as u64).await?;
-            expected = Some(report.snapshot_id);
-        }
-        let q = &queries[(step - 1) % queries.len()];
-        let req = SearchRequest::new(&q.q, q.top_k);
-        let mut pair = None;
-        for i in [step % 2, 1 - step % 2] {
-            let reader = &readers[i];
-            let start = Instant::now();
-            let (swapped, io) = Counters::scope(reader.refresh()).await;
-            let refresh = measured(start, &io);
-            assert_eq!(swapped?, changed);
-            assert_eq!(reader.view().snapshot_id(), expected);
-            let start = Instant::now();
-            let (result, io) = reader.search_with_counts(&req).await?;
-            let query = measured(start, &io);
-            if let Some(old) = &pair {
-                assert_eq!(old, &result);
-            } else {
-                pair = Some(result);
-            }
-            rows.push(json!({"step":step,"ssd":i==1,"committed":changed,"segments":reader.view().segment_count(),"query":query,"refresh":refresh}));
-        }
-        if changed {
-            assert_eq!(pinned.snapshot_id(), before);
-            assert_eq!(pinned.get("doc-0").await?.unwrap().source, previous);
-            assert!(pinned.get(&deleted).await?.is_some());
-            for reader in &readers {
-                let hit = reader.get("doc-0").await?.unwrap();
-                assert_eq!(hit.source["title"], format!("revision {generation}"));
-                assert!(reader.get(&deleted).await?.is_none());
-                previous = hit.source;
+    for rep in 0..a.repeats {
+        for (pos, v) in rotate(&a.variants, rep).into_iter().enumerate() {
+            let dir = work.join(format!("restart-{rep}-{}", v.name()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let sequence = [
+                ("empty", count),
+                ("populate", populate),
+                ("populated", count),
+            ];
+            for (state, n) in sequence {
+                let r = probe(a, index, v, &dir, &file, n).await?;
+                if state == "populate" {
+                    continue;
+                }
+                let q: Vec<Value> = r["queries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|q| json!({"ms":q["ms"],"gets":q["gets"],"bytes":q["bytes"]}))
+                    .collect();
+                rows.push(json!({
+                    "rep":rep,"variant":v.name(),"order":pos,"state":state,
+                    "open":{"ms":r["open_ms"],"gets":r["open_gets"],"bytes":r["open_bytes"]},
+                    "first_query":q.first().cloned().unwrap_or(Value::Null),
+                    "queries":q,"peak_rss_bytes":r["peak_rss_bytes"],
+                }));
             }
         }
     }
-    drop(readers);
-    cache_handle.unwrap().close().await?;
-    std::fs::write(
-        a.out,
-        serde_json::to_vec_pretty(
-            &json!({"index":index.url(),"start_segments":a.segments,"write_every":a.write_every,"settings":settings,"opens":opens,"rows":rows,"commits_checked":generation}),
-        )?,
-    )?;
-    Ok(())
+    Ok(json!({
+        "mode":"restart","restart_populate":populate,"restart_queries":count,
+        "samples":{"rows":rows.len()},"rows":rows,
+    }))
 }
