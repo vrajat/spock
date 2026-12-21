@@ -71,6 +71,8 @@ The site is built with [Zensical](https://zensical.org) through [uv](https://doc
 ```sh
 make docs-build  # writes website/site/
 make docs-serve  # live preview on http://localhost:8000
+make learn-build # writes howsearchengineswork/site/
+make learn-serve # learning site preview on http://localhost:8001
 ```
 
 ## Use
