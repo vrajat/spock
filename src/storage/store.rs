@@ -1,10 +1,11 @@
 //! `Store`: one opendal operator per root URL, with request and byte counters by kind.
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use opendal::{ErrorKind, Operator, Writer};
@@ -45,6 +46,7 @@ pub struct Counters {
     requests: [AtomicU64; 6],
     bytes: [AtomicU64; 6],
     rounds: AtomicU64,
+    retries: AtomicU64,
 }
 
 impl Counters {
@@ -52,6 +54,12 @@ impl Counters {
     pub fn record(&self, kind: Kind, bytes: u64) {
         self.requests[kind as usize].fetch_add(1, Ordering::Relaxed);
         self.bytes[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Records one retry: a read attempt that failed with a temporary error and is tried again.
+    /// The failed attempt itself is already a request.
+    pub fn record_retry(&self) {
+        self.retries.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Runs `fut` and counts `n` rounds if it made any request. A round is a group of
@@ -100,6 +108,7 @@ impl Counters {
             requests: load(&self.requests),
             bytes: load(&self.bytes),
             rounds: self.rounds.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
         }
     }
 }
@@ -137,6 +146,7 @@ pub struct Counts {
     requests: [u64; 6],
     bytes: [u64; 6],
     rounds: u64,
+    retries: u64,
 }
 
 impl Counts {
@@ -153,6 +163,12 @@ impl Counts {
         self.rounds
     }
 
+    /// Read attempts repeated after a temporary error (throttling, 5xx). Each attempt,
+    /// including the failed ones, is also counted as a request.
+    pub fn retries(&self) -> u64 {
+        self.retries
+    }
+
     /// Requests of all kinds.
     pub fn total_requests(&self) -> u64 {
         self.requests.iter().sum()
@@ -164,6 +180,7 @@ impl Counts {
             requests: std::array::from_fn(|i| a.requests[i] + c.requests[i]),
             bytes: std::array::from_fn(|i| a.bytes[i] + c.bytes[i]),
             rounds: a.rounds + c.rounds,
+            retries: a.retries + c.retries,
         })
     }
 
@@ -173,6 +190,7 @@ impl Counts {
             requests: std::array::from_fn(|i| self.requests[i] - earlier.requests[i]),
             bytes: std::array::from_fn(|i| self.bytes[i] - earlier.bytes[i]),
             rounds: self.rounds - earlier.rounds,
+            retries: self.retries - earlier.retries,
         }
     }
 }
@@ -202,6 +220,92 @@ pub const MULTIPART_CHUNK_BYTES: usize = 8 << 20;
 /// The client addresses buckets path-style, as MinIO needs.
 pub const S3_ENDPOINT_ENV: &str = "SPOCK_S3_ENDPOINT";
 
+/// Environment variables that set the read retry policy of [`Store::open`].
+pub const RETRY_ATTEMPTS_ENV: &str = "SPOCK_RETRY_ATTEMPTS";
+pub const RETRY_BASE_MS_ENV: &str = "SPOCK_RETRY_BASE_MS";
+pub const RETRY_MAX_MS_ENV: &str = "SPOCK_RETRY_MAX_MS";
+
+/// Retry of reads (GET, range GET, HEAD, LIST) that fail with a temporary error: throttling
+/// (HTTP 429, 503 SlowDown), other 5xx, timeouts and connection resets. The wait before retry
+/// `n` (from 1) is a random time in `[0, min(max_delay, base_delay * 2^(n-1))]` ("full
+/// jitter"), so a crowd of throttled readers spreads out. A `Retry-After` header is not
+/// read: opendal does not expose it, and the cap would bound it anyway.
+///
+/// Writes are not retried. A conditional put (`write_if_not_exists`, `write_if_match`, the
+/// root CAS) that times out may have taken effect, so repeating it would turn its own success
+/// into `AlreadyExists` or `Conflict`; the caller decides. Deletes and streaming uploads are
+/// left to the caller too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Total attempts, the first included; 1 turns retry off.
+    pub max_attempts: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            max_attempts: 5,
+            base_delay: Duration::from_millis(20),
+            max_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// The defaults, overridden by [`RETRY_ATTEMPTS_ENV`], [`RETRY_BASE_MS_ENV`] and
+    /// [`RETRY_MAX_MS_ENV`] where they parse.
+    pub fn from_env() -> RetryPolicy {
+        let mut p = RetryPolicy::default();
+        let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        if let Some(n) = var(RETRY_ATTEMPTS_ENV) {
+            p.max_attempts = n.clamp(1, 100) as u32;
+        }
+        if let Some(ms) = var(RETRY_BASE_MS_ENV) {
+            p.base_delay = Duration::from_millis(ms);
+        }
+        if let Some(ms) = var(RETRY_MAX_MS_ENV) {
+            p.max_delay = Duration::from_millis(ms);
+        }
+        p
+    }
+
+    fn delay(&self, retry: u32) -> Duration {
+        let cap = self
+            .base_delay
+            .saturating_mul(1u32 << (retry - 1).min(20))
+            .min(self.max_delay);
+        let cap_us = cap.as_micros() as u64;
+        if cap_us == 0 {
+            return cap;
+        }
+        Duration::from_micros((uuid::Uuid::new_v4().as_u128() as u64) % (cap_us + 1))
+    }
+}
+
+/// How a [`Store`] is opened; `Default` is what [`Store::open`] uses before the environment.
+#[derive(Clone, Debug, Default)]
+pub struct StoreOptions {
+    pub retry: RetryPolicy,
+    /// S3 endpoint (MinIO, for example); `None` for AWS.
+    pub s3_endpoint: Option<String>,
+    /// Static `(access key, secret)` in region `us-east-1`, for a local server; `None` uses
+    /// the standard AWS chain.
+    pub s3_credentials: Option<(String, String)>,
+}
+
+impl StoreOptions {
+    /// Retry policy from [`RetryPolicy::from_env`] and endpoint from [`S3_ENDPOINT_ENV`].
+    pub fn from_env() -> StoreOptions {
+        StoreOptions {
+            retry: RetryPolicy::from_env(),
+            s3_endpoint: std::env::var(S3_ENDPOINT_ENV).ok(),
+            s3_credentials: None,
+        }
+    }
+}
+
 /// A counted opendal store for one root URL. Keys are relative to the root; cloning is cheap.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -214,6 +318,7 @@ struct Inner {
     url: String,
     local_root: Option<PathBuf>,
     counters: Counters,
+    retry: RetryPolicy,
 }
 
 impl Store {
@@ -223,19 +328,24 @@ impl Store {
     /// [`S3_ENDPOINT_ENV`]. Each S3 store has its own HTTP client, whose pooled connections
     /// belong to the runtime that opened them: use a `Store` on one runtime.
     pub fn open(url: &str) -> Result<Store> {
+        Self::open_with(url, &StoreOptions::from_env())
+    }
+
+    /// Like [`Store::open`], with the options given rather than read from the environment.
+    pub fn open_with(url: &str, options: &StoreOptions) -> Result<Store> {
         let url = url.trim_end_matches('/');
         if let Some(path) = url.strip_prefix("file://") {
-            return Self::open_fs(url, Path::new(path));
+            return Self::open_fs(url, Path::new(path), options);
         }
         if let Some(rest) = url.strip_prefix("s3://") {
-            return Self::open_s3(url, rest);
+            return Self::open_s3(url, rest, options);
         }
         Err(Error::Invalid(format!(
             "root URL must be file:// or s3://: {url}"
         )))
     }
 
-    fn open_fs(url: &str, path: &Path) -> Result<Store> {
+    fn open_fs(url: &str, path: &Path, options: &StoreOptions) -> Result<Store> {
         if !path.is_absolute() {
             return Err(Error::Invalid(format!(
                 "file:// root must be absolute: {url}"
@@ -252,12 +362,13 @@ impl Store {
                 url: url.to_string(),
                 local_root: Some(path.to_path_buf()),
                 counters: Counters::default(),
+                retry: options.retry,
             }),
         })
     }
 
     /// `rest` is `bucket` or `bucket/prefix`; opening makes no request.
-    fn open_s3(url: &str, rest: &str) -> Result<Store> {
+    fn open_s3(url: &str, rest: &str, options: &StoreOptions) -> Result<Store> {
         // The HTTP client is not installed by default without opendal's auto-registration.
         opendal::install_default();
         let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
@@ -268,8 +379,14 @@ impl Store {
             .bucket(bucket)
             .root(&format!("/{prefix}"));
         // opendal addresses buckets path-style unless told otherwise, as MinIO needs.
-        if let Ok(endpoint) = std::env::var(S3_ENDPOINT_ENV) {
-            builder = builder.endpoint(&endpoint);
+        if let Some(endpoint) = &options.s3_endpoint {
+            builder = builder.endpoint(endpoint);
+        }
+        if let Some((key, secret)) = &options.s3_credentials {
+            builder = builder
+                .region("us-east-1")
+                .access_key_id(key)
+                .secret_access_key(secret);
         }
         Ok(Store {
             inner: Arc::new(Inner {
@@ -285,6 +402,7 @@ impl Store {
                 url: url.to_string(),
                 local_root: None,
                 counters: Counters::default(),
+                retry: options.retry,
             }),
         })
     }
@@ -323,17 +441,60 @@ impl Store {
         }
     }
 
+    /// Runs one read request until it succeeds, fails with an error that is not temporary, or
+    /// the [`RetryPolicy`] runs out. Every attempt counts as a request of `kind`, and each
+    /// repeat as a retry.
+    async fn attempt<T, F, Fut>(
+        &self,
+        kind: Kind,
+        size: impl Fn(&T) -> u64,
+        mut op: F,
+    ) -> opendal::Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: IntoFuture<Output = opendal::Result<T>>,
+    {
+        let policy = self.inner.retry;
+        let mut attempt = 1;
+        loop {
+            let res = op().await;
+            self.record(kind, res.as_ref().map_or(0, &size));
+            match res {
+                Err(e) if e.is_temporary() && attempt < policy.max_attempts => {
+                    self.inner.counters.record_retry();
+                    if let Some(scope) = current_scope() {
+                        scope.record_retry();
+                    }
+                    tokio::time::sleep(policy.delay(attempt)).await;
+                    attempt += 1;
+                }
+                res => return res,
+            }
+        }
+    }
+
     /// Reads a whole object (GET).
     pub async fn read(&self, key: &str) -> Result<Bytes> {
-        let res = self.inner.op.read(key).await;
-        self.record(Kind::Get, res.as_ref().map_or(0, |b| b.len() as u64));
-        Ok(res.map_err(|e| not_found(e, key))?.to_bytes())
+        let op = &self.inner.op;
+        let buf = self
+            .attempt(
+                Kind::Get,
+                |b: &opendal::Buffer| b.len() as u64,
+                || op.read(key),
+            )
+            .await;
+        Ok(buf.map_err(|e| not_found(e, key))?.to_bytes())
     }
 
     /// Reads a whole object and its ETag from the same GET (`None` where the store has no ETags).
     pub async fn read_with_etag(&self, key: &str) -> Result<(Bytes, Option<String>)> {
-        let res = self.get_with_etag(key).await;
-        self.record(Kind::Get, res.as_ref().map_or(0, |(b, _)| b.len() as u64));
+        let res = self
+            .attempt(
+                Kind::Get,
+                |(b, _): &(Bytes, Option<String>)| b.len() as u64,
+                || self.get_with_etag(key),
+            )
+            .await;
         res.map_err(|e| not_found(e, key))
     }
 
@@ -346,9 +507,15 @@ impl Store {
 
     /// Reads a byte range of an object (range GET).
     pub async fn read_range(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
-        let res = self.inner.op.read_with(key).range(range).await;
-        self.record(Kind::RangeGet, res.as_ref().map_or(0, |b| b.len() as u64));
-        Ok(res.map_err(|e| not_found(e, key))?.to_bytes())
+        let op = &self.inner.op;
+        let buf = self
+            .attempt(
+                Kind::RangeGet,
+                |b: &opendal::Buffer| b.len() as u64,
+                || op.read_with(key).range(range.clone()),
+            )
+            .await;
+        Ok(buf.map_err(|e| not_found(e, key))?.to_bytes())
     }
 
     /// Reads the last `n` bytes of an object of `size` bytes (one range GET).
@@ -359,8 +526,8 @@ impl Store {
 
     /// Size, ETag and last-modified time (HEAD), or `None` if the object does not exist.
     pub async fn stat(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let res = self.inner.op.stat(key).await;
-        self.record(Kind::Head, 0);
+        let op = &self.inner.op;
+        let res = self.attempt(Kind::Head, |_| 0, || op.stat(key)).await;
         match res {
             Ok(m) => Ok(Some(ObjectMeta {
                 size: m.content_length(),
@@ -440,8 +607,10 @@ impl Store {
 
     /// Delimited LIST of the children of `prefix` (which ends with `/`, or is empty for the root).
     pub async fn list(&self, prefix: &str) -> Result<Vec<ListEntry>> {
-        let res = self.inner.op.list_with(prefix).recursive(false).await;
-        self.record(Kind::List, 0);
+        let op = &self.inner.op;
+        let res = self
+            .attempt(Kind::List, |_| 0, || op.list_with(prefix).recursive(false))
+            .await;
         let entries = match res {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
