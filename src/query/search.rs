@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::future::try_join_all;
 use roaring::RoaringTreemap;
@@ -77,6 +78,16 @@ pub struct Hit {
 pub struct SearchResult {
     pub total: u64,
     pub hits: Vec<Hit>,
+}
+
+/// Wall time of the phases of one search, in milliseconds: query parsing, warming (the block
+/// reads of rounds 1 and 2), the sync collect step (scoring) and the stored-doc fetch (round 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SearchTimings {
+    pub parse_ms: f64,
+    pub warm_ms: f64,
+    pub collect_ms: f64,
+    pub fetch_ms: f64,
 }
 
 /// The Tantivy index, searcher and schema of one snapshot with at least one segment.
@@ -304,9 +315,43 @@ impl SnapshotSearcher {
 
     /// Runs a whole search: both warm-up rounds, the sync step, then the docs.
     pub async fn search(&self, req: &SearchRequest) -> Result<SearchResult> {
-        let warmed = self.warm(self.query(req)?, req.k).await?;
-        let collected = warmed.collect().await?;
-        warmed.hits(collected).await
+        Ok(self.search_timed(req, true).await?.0)
+    }
+
+    /// [`SnapshotSearcher::search`] with the time of each phase. With `count` false only the
+    /// top hits are collected, so Tantivy may prune with block-max WAND; the match count is then
+    /// unknown and `total` is the number of hits returned (a lower bound).
+    pub async fn search_timed(
+        &self,
+        req: &SearchRequest,
+        count: bool,
+    ) -> Result<(SearchResult, SearchTimings)> {
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let query = self.query(req)?;
+        let parse_ms = ms(t);
+        let t = Instant::now();
+        let warmed = self.warm(query, req.k).await?;
+        let warm_ms = ms(t);
+        let t = Instant::now();
+        let collected = if count {
+            warmed.collect().await?
+        } else {
+            warmed.collect_top().await?
+        };
+        let collect_ms = ms(t);
+        let t = Instant::now();
+        let result = warmed.hits(collected).await?;
+        let fetch_ms = ms(t);
+        Ok((
+            result,
+            SearchTimings {
+                parse_ms,
+                warm_ms,
+                collect_ms,
+                fetch_ms,
+            },
+        ))
     }
 
     fn hit(&self, score: Score, doc: &TantivyDocument) -> Result<Hit> {
@@ -334,6 +379,21 @@ impl Warmed {
         .map_err(|e| Error::Io(std::io::Error::other(e)))??;
         Ok(Collected {
             total: total as u64,
+            top,
+        })
+    }
+
+    /// Like [`Warmed::collect`] without the exact count, which lets Tantivy skip blocks whose
+    /// best possible score cannot reach the top `k`. `total` is the number of top hits.
+    pub async fn collect_top(&self) -> Result<Collected> {
+        let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
+        let top = crate::storage::spawn_blocking(move || {
+            searcher.search(&*query, &TopDocs::with_limit(k).order_by_score())
+        })
+        .await
+        .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        Ok(Collected {
+            total: top.len() as u64,
             top,
         })
     }

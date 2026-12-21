@@ -27,7 +27,7 @@ use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::index::{CacheConfig, SegmentCache};
 use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
-use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
+use crate::query::search::{Hit, SearchRequest, SearchResult, SearchTimings, SnapshotSearcher};
 use crate::storage::{Counters, Counts};
 use crate::table::snapshot::{LiveSegment, live_segments_at_counted};
 use crate::{Error, Result};
@@ -120,6 +120,23 @@ impl View {
     /// [`View::search`] with the rounds, requests and bytes of this call alone.
     pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
         scoped(self.search(req)).await
+    }
+
+    /// [`View::search_with_counts`] with the time of each phase; `count` false skips the exact
+    /// match count (see [`SnapshotSearcher::search_timed`]).
+    pub async fn search_timed_with_counts(
+        &self,
+        req: &SearchRequest,
+        count: bool,
+    ) -> Result<(SearchResult, SearchTimings, Counts)> {
+        let ((result, timings), io) = scoped(async {
+            match &self.searcher {
+                Some(s) => s.search_timed(req, count).await,
+                None => Ok((SearchResult::default(), SearchTimings::default())),
+            }
+        })
+        .await?;
+        Ok((result, timings, io))
     }
 
     /// Runs an OpenSearch `_search` request (see [`crate::query::opensearch`]) on this view.

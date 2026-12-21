@@ -503,3 +503,24 @@ async fn view_at_survives_concurrent_refresh() {
         snapshots.push(id);
     }
 }
+
+/// Done when: collecting the top hits without the exact count returns the same ranking as with
+/// it, and the timings are recorded; `total` is then the number of hits, not the match count.
+#[tokio::test(flavor = "multi_thread")]
+async fn top_hits_without_the_count_match_the_counted_search() {
+    let f = Fixture::build(&[400, 300, 250], None).await;
+    let reader = open(&f).await;
+    let view = reader.view();
+    for q in QUERIES {
+        let req = SearchRequest::new(q, 10);
+        let (with, t, _) = view.search_timed_with_counts(&req, true).await.unwrap();
+        let (without, _, _) = view.search_timed_with_counts(&req, false).await.unwrap();
+        assert_same_ranking(&scored(&without), &scored(&with), 10, q);
+        assert_eq!(
+            without.total as usize,
+            without.hits.len(),
+            "{q}: lower bound"
+        );
+        assert!(t.warm_ms >= 0.0 && t.collect_ms >= 0.0 && t.fetch_ms >= 0.0);
+    }
+}

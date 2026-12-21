@@ -27,6 +27,12 @@ bytes per query, segment memory hits, disk hits and misses per query, and the se
 rate hits / (hits + misses) with hits = memory + disk. A `last_half` row per variant sums the
 second half of the stream (the settled hit rate). With several repeats, a window pools the
 repeats. The default output is unchanged.
+
+Results from a build that records the query phases add `warm_`, `collect_` and `fetch_` p50/p90/p99
+columns (ms) to the step and `--windows` tables: warm = block reads (term dictionary, postings)
+through the cache, collect = scoring and top-k (and the exact count unless the run used
+`--no-count`), fetch = stored docs of the top hits. Older files have no such columns. A run with
+`--no-count` has `count: false` in its meta and a null `total` in its rows.
 """
 import argparse
 import csv
@@ -105,6 +111,19 @@ def retry_cols(items, n):
     return {"retries_per_q": round(sum(vals) / n, 3), "throttled": sum(1 for v in vals if v > 0)}
 
 
+def split_cols(queries):
+    """warm/collect/fetch p50/p90/p99 over query dicts that carry `warm_ms` (and the other
+    phases). Empty for results written before the split was recorded, so their output keeps its
+    columns."""
+    out = {}
+    for phase in ("warm", "collect", "fetch"):
+        vals = [q[f"{phase}_ms"] for q in queries if q.get(f"{phase}_ms") is not None]
+        if vals:
+            for label, fraction in (("p50", .5), ("p90", .9), ("p99", .99)):
+                out[f"{phase}_{label}"] = pct(vals, fraction)
+    return out
+
+
 def open_cols(opens):
     return {
         "open_ms": mean([o["ms"] for o in opens]),
@@ -154,6 +173,7 @@ def steps(run, name):
                 "refresh_gets_per_step": round(sum(r["refresh"]["gets"] for r in rows) / len(rows), 3),
                 "refresh_bytes_per_step": round(sum(r["refresh"]["bytes"] for r in rows) / len(rows)),
                 "commits": sum(1 for r in rows if r["committed"]),
+                **split_cols([r["query"] for r in rows]),
                 **spread({rep: [r["query"]["ms"] for r in rows if r["rep"] == rep]
                           for rep in {r["rep"] for r in rows}}),
                 **cache_per_q([{"cache": r["cache"]} for r in rows if r.get("cache")], len(rows)),
@@ -187,6 +207,7 @@ def windows(run, name, size):
             yield {
                 "file": name, "variant": variant, "window": label, "first_step": lo, "last_step": hi,
                 "n": n, "query_p50": pct(q, .5), "query_p90": pct(q, .9), "query_p99": pct(q, .99),
+                **split_cols([r["query"] for r in rows]),
                 "query_gets_per_q": round(sum(r["query"]["gets"] for r in rows) / n, 3),
                 "query_bytes_per_q": round(sum(r["query"]["bytes"] for r in rows) / n),
                 "seg_memory_per_q": seg["memory"], "seg_disk_per_q": seg["disk"],

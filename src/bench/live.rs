@@ -107,6 +107,10 @@ pub struct LiveArgs {
     /// Staged change batch replayed by the write mode of non-smoke datasets.
     #[arg(long, default_value = "change-1")]
     pub change_file: String,
+    /// Collect the top hits only, without the exact match count, so Tantivy can prune with
+    /// block-max WAND. `total` is then null in the rows. Step modes only.
+    #[arg(long)]
+    pub no_count: bool,
     /// Skip the pinned-view checks after commits (they run untimed extra queries).
     #[arg(long)]
     pub skip_pinned_check: bool,
@@ -339,6 +343,7 @@ fn meta(a: &LiveArgs, mode: &str, index: &IndexRef) -> Value {
         "git_commit": report::git_commit(),
         "variants": a.variants.iter().map(|v| v.name()).collect::<Vec<_>>(),
         "repeats": a.repeats,
+        "count": !a.no_count,
         "start_segments": a.segments,
         "latency_note": a.latency_note,
         "stack": report::stack_info(),
@@ -368,6 +373,9 @@ pub async fn run(a: LiveArgs) -> Result<()> {
         return Err(invalid(
             "QPS mode requires positive rates and duration and a static index",
         ));
+    }
+    if a.no_count && (a.restart || !a.qps.is_empty()) {
+        return Err(invalid("--no-count applies to the step modes only"));
     }
     if a.restart && (a.write_every != 0 || !a.qps.is_empty()) {
         return Err(invalid("--restart needs a static index and no --qps"));
@@ -565,8 +573,16 @@ async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) ->
             }
             let before_cache = o.reader.cache_stats();
             let start = Instant::now();
-            let (result, io) = o.reader.search_with_counts(&req).await?;
-            let query = measured(start, &io);
+            let (result, timings, io) = o
+                .reader
+                .view()
+                .search_timed_with_counts(&req, !a.no_count)
+                .await?;
+            let mut query = measured(start, &io);
+            query["parse_ms"] = json!(timings.parse_ms);
+            query["warm_ms"] = json!(timings.warm_ms);
+            query["collect_ms"] = json!(timings.collect_ms);
+            query["fetch_ms"] = json!(timings.fetch_ms);
             let cache = report::cache_delta(&o.reader.cache_stats(), &before_cache);
             match &first {
                 Some((j, r)) => same(
@@ -580,7 +596,7 @@ async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) ->
             rows.push(json!({
                 "rep":rep,"variant":o.variant.name(),"step":step,"pass":pass,"qidx":qidx,
                 "category":q.category,"committed":due,"segments":o.reader.view().segment_count(),
-                "total":result.total,"query":query,"refresh":refresh,"cache":cache,
+                "total":if a.no_count { Value::Null } else { json!(result.total) },"query":query,"refresh":refresh,"cache":cache,
             }));
             last[i] = Some((req.clone(), result));
         }
