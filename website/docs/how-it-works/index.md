@@ -7,13 +7,13 @@ flowchart LR
     root["root.json<br/>names the current metadata.<br/>Winning its swap is the commit"] --> meta["table metadata<br/>one per commit attempt"]
     meta --> snap["Snapshot<br/>one batch, merge or expire.<br/>Readers pin one"]
     snap --> seg["Segment *.seg.puffin<br/>one Tantivy segment as one<br/>Iceberg data file"]
-    snap --> dv["Deletion vector *.dv.puffin<br/>bitmap of deleted rows<br/>per segment"]
+    snap --> del["Delete file *.del.puffin<br/>complete native Tantivy .del<br/>payload per touched segment"]
 ```
 
 The highlights:
 
 - A segment is one Puffin file. One suffix GET of its tail gets everything needed to open it. [Storage layout](layout.md)
-- Updates and deletes are Iceberg deletion vectors, so a segment is never rewritten until a merge. [Storage layout](layout.md#deletion-vectors)
+- Updates and deletes write native Tantivy `.del` files, so a segment is never rewritten until a merge. [Storage layout](layout.md#native-tantivy-delete-files)
 - A batch becomes one segment and one snapshot. Nothing is visible until the swap of `root.json` wins, and a writer that loses the swap retries. [Writes and commits](writes.md)
 - A fresh reader opens a snapshot in 5 rounds of parallel range GETs and answers a query in 3 more. [Reads](reads.md)
 - Readers cache blocks in two Foyer caches, one for segments and one for Iceberg metadata. A new snapshot evicts nothing, because every cached file is immutable. [Cache](cache.md)

@@ -35,7 +35,7 @@ Positions depend on the analyzer and field. The indexer and query parser need co
 
 ## Trace a phrase query in Spock
 
-Spock indexes positions for `title` and `body`. For a `match_phrase` query over `body`, it analyzes the query text and passes the terms and their offsets to Tantivy. Tantivy checks the positions for candidate documents within each segment. [Spock’s query translation](https://github.com/vrajat/spock/blob/main/src/query/opensearch.rs)
+Spock indexes positions for `title` and `body`. For a `match_phrase` query over `body`, it analyzes the query text and passes the terms and their offsets to Tantivy. Tantivy checks positions for candidate documents within each segment. [Spock’s query clauses](https://spock.vrajat.com/opensearch/#query-clauses)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/phrase-positions.png">

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode-go/glm-5.3",
+  "agents": {
+    // Built-in helpers inherit the manager's model unless one is set here.
+    "explore": { "model": "opencode-go/glm-5.3-flash#low" },
+    "general": { "model": "opencode-go/glm-5.3-flash" },
+    "compaction": { "model": "opencode-go/glm-5.3-flash" }
+  }
+}

@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
-use crate::format::dv;
+use crate::format::deletes;
 use crate::maintainer::reach;
 use crate::table::snapshot::{LAST_BATCH_ID, live_segments_at};
 use crate::{Error, Result};
@@ -55,7 +55,7 @@ pub struct IndexInfo {
 }
 
 /// Reads the head and reports on it: snapshots oldest first, the live segments with their
-/// DV counts, and the sizes of every file that `reach` finds.
+/// deleted-doc counts, and the sizes of every file that `reach` finds.
 pub async fn info(index: &IndexRef) -> Result<IndexInfo> {
     let store = index.store();
     let catalog = SpockCatalog::new(Root::from_store(store.clone()));
@@ -81,8 +81,14 @@ pub async fn info(index: &IndexRef) -> Result<IndexInfo> {
     let mut segments = vec![];
     if let Some(current) = md.current_snapshot() {
         for s in live_segments_at(&table, current).await? {
-            let deleted = match &s.dv {
-                Some(d) => dv::read(store, &d.path, d.offset, d.len).await?.len(),
+            let max_doc = u32::try_from(s.records)
+                .map_err(|_| Error::Invalid(format!("{} has more than u32::MAX docs", s.path)))?;
+            let deleted = match &s.delete {
+                Some(d) => u64::from(
+                    deletes::read(store, &d.path, d.offset, d.len, Some(max_doc))
+                        .await?
+                        .deleted,
+                ),
                 None => 0,
             };
             segments.push(SegmentInfo {
@@ -106,7 +112,7 @@ pub async fn info(index: &IndexRef) -> Result<IndexInfo> {
             .size;
         let kind = if key.ends_with(".seg.puffin") {
             &mut bytes.segments
-        } else if key.ends_with(".dv.puffin") {
+        } else if key.ends_with(".del.puffin") {
             &mut bytes.deletes
         } else if key.ends_with(".avro") {
             &mut bytes.manifests

@@ -1,7 +1,8 @@
 //! `SnapshotDirectory`: a read-only Tantivy `Directory` over the segments of one snapshot.
 //!
 //! Segment files are ranges of Puffin blobs, served from the segment's hotcache, then the block
-//! cache, then the store. `meta.json` and the `.del` files are built in memory from the DVs.
+//! cache, then the store. `meta.json` is built in memory and `.del` files are the stored native
+//! Tantivy bytes.
 
 use std::collections::HashMap;
 use std::io;
@@ -10,21 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use roaring::RoaringTreemap;
 use tantivy::HasLen;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
-    Directory, DirectoryLock, FileHandle, Lock, ManagedDirectory, OwnedBytes, RamDirectory,
-    TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
+    Directory, DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
 };
 use tokio::runtime::Handle;
 
+use crate::format::deletes::DeleteData;
 use crate::format::segment::{SegmentHead, SegmentMeta};
 use crate::index::cache::BlockCache;
 use crate::storage::Store;
 use crate::{Error, Result};
 
-/// Opstamp that names every `.del` file; a snapshot has one DV per segment, so one is enough.
+/// Opstamp that names every `.del` file; a snapshot has one delete file per segment.
 pub(crate) const DELETE_OPSTAMP: u64 = 1;
 
 /// One segment file, open: where it lives and what its suffix held.
@@ -38,11 +38,11 @@ pub struct OpenSegment {
     pub head: SegmentHead,
 }
 
-/// A segment of a snapshot with its DV, if any.
+/// A segment of a snapshot with its native Tantivy delete file, if any.
 #[derive(Clone, Debug)]
 pub struct SegmentInput {
     pub segment: Arc<OpenSegment>,
-    pub deleted: Option<Arc<RoaringTreemap>>,
+    pub delete: Option<Arc<DeleteData>>,
 }
 
 /// A file that Tantivy can open: a range of a segment's object, or bytes held in memory.
@@ -91,14 +91,18 @@ impl SnapshotDirectory {
                 };
                 files.insert(PathBuf::from(name), entry);
             }
-            let deleted = match &input.deleted {
-                Some(dv) => {
+            let deleted = match &input.delete {
+                Some(delete) => {
+                    if delete.max_doc != seg.head.meta.max_doc {
+                        return Err(Error::Invalid(format!(
+                            "{}: delete file has {} docs, segment has {}",
+                            seg.key, delete.max_doc, seg.head.meta.max_doc
+                        )));
+                    }
                     let id = &seg.head.meta.segment_id;
-                    let bytes = alive_file(seg.head.meta.max_doc, dv)
-                        .map_err(|e| Error::Invalid(format!("{}: {e}", seg.key)))?;
                     let name = format!("{id}.{DELETE_OPSTAMP}.del");
-                    files.insert(PathBuf::from(name), Entry::Memory(OwnedBytes::new(bytes)));
-                    dv.len() as u32
+                    files.insert(PathBuf::from(name), Entry::Memory(delete.bytes.clone()));
+                    delete.deleted
                 }
                 None => 0,
             };
@@ -120,27 +124,6 @@ impl SnapshotDirectory {
             }),
         })
     }
-}
-
-/// The bytes of a Tantivy `.del` file (the alive set plus Tantivy's footer) for a segment of
-/// `max_doc` docs whose deleted doc ids are `dv`.
-pub(crate) fn alive_file(max_doc: u32, dv: &RoaringTreemap) -> Result<Vec<u8>> {
-    if dv.max().is_some_and(|m| m >= u64::from(max_doc)) {
-        return Err(Error::Invalid(format!(
-            "a DV position is past the segment's {max_doc} docs"
-        )));
-    }
-    let mut alive = tantivy_common::BitSet::with_max_value_and_full(max_doc);
-    for id in dv {
-        alive.remove(id as u32);
-    }
-    // A throwaway managed directory writes the footer that Tantivy expects on every file.
-    let ram = ManagedDirectory::wrap(Box::new(RamDirectory::create()))?;
-    let path = Path::new("alive.del");
-    let mut w = ram.open_write(path).map_err(io::Error::other)?;
-    tantivy::fastfield::write_alive_bitset(&alive, &mut w)?;
-    w.terminate()?;
-    Ok(ram.atomic_read(path).map_err(io::Error::other)?)
 }
 
 impl Directory for SnapshotDirectory {

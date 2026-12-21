@@ -13,7 +13,7 @@ sequenceDiagram
     R->>S: 2. metadata file it names
     R->>S: 3. manifest list
     R->>S: 4. manifests (parallel)
-    R->>S: 5. segment suffix (footer, meta, hotcache) and DV blobs, one range GET each (parallel)
+    R->>S: 5. segment suffix (footer, meta, hotcache) and native .del blobs, one range GET each (parallel)
     Note over R,S: Query: 3 rounds
     R->>S: 1. term-dictionary blocks of each term, each segment
     R->>S: 2. postings (with positions for phrases)
@@ -23,7 +23,7 @@ sequenceDiagram
 
 - After round 5 the search step runs on cached blocks and makes no request.
 - One Tantivy searcher spans all segments, so BM25 statistics cover the whole snapshot.
-- Statistics count documents a DV deletes until a merge drops them. After a merge they equal an index of the live documents only.
+- Statistics count documents a native delete file hides until a merge drops them. After a merge they equal an index of the live documents only.
 - A cold start is 5 + 3 = 8 rounds. A get by id uses the same three query rounds.
 
 The blocks a reader fetches are kept by the [cache](cache.md).

@@ -2,11 +2,15 @@
 
 A **segment** is a self-contained index for a subset of the documents. A searcher can query several segments and combine their results. Each segment has its own document IDs, so the searcher identifies a hit by its segment and its local ID. Two segments can each have a document numbered 0. [Tantivy’s document address](https://docs.rs/tantivy/latest/tantivy/struct.DocAddress.html)
 
+## Snapshots
+
+An Iceberg **snapshot** is a committed version of a table. A reader pins one snapshot and sees the files recorded by that version, even if a later write publishes another. [Spock’s snapshot read path](https://spock.vrajat.com/how-it-works/#reader-rounds)
+
 ## The segment on disk
 
-Tantivy gives each segment several component files. Spock packs them into one Puffin object. The footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. [Spock’s segment format](https://github.com/vrajat/spock/blob/main/website/docs/how-it-works.md#segment-files)
+Tantivy gives each segment several component files. Spock packs them into one Puffin object. Its footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. When opening a segment, Spock makes one suffix GET that returns the footer, segment metadata and hotcache together. That hotcache contains bytes Tantivy needs to open the segment, so opening it takes one object-store request. [Spock’s segment format](https://spock.vrajat.com/how-it-works/#segment-files)
 
-![Cutaway of a Spock segment object. Tantivy’s component files hold fast fields, field lengths, postings, positions, stored documents, and the term dictionary. The object ends with segment metadata, cached open-time bytes, and a Puffin footer that points back to the blobs.](assets/segment-layout.png)
+![A Puffin segment in byte order. The footer points to the Tantivy component files, segment metadata and hotcache. A single suffix GET covers segment metadata, hotcache and the footer.](assets/segment-layout.png)
 
 ## Different reads, different structures
 
@@ -16,21 +20,25 @@ Suppose a segment contains A, `Iceberg storage`, and C, `Storage on local disks`
 | --- | --- |
 | Find matches | The term dictionary locates the postings for `iceberg` and `storage`. For a phrase query, positions tell us that the words are adjacent in A. See [Inverted indexes and phrase queries](inverted-indexes.md). |
 | Score matches | Postings provide term counts. Field norms store encoded field lengths, such as A’s two body tokens. See [BM25](bm25.md). |
-| Fetch a hit | The document store retrieves A’s original text by its local document ID when the field has been configured for storage. |
+| Fetch a hit | Spock retrieves `_source` from the document store using A’s segment-local document ID. The indexed `title` and `body` fields are not stored. |
 
 Tantivy also supports fast fields, which store a field such as publication date in a column for operations like sorting or aggregation. [Tantivy’s segment components](https://docs.rs/tantivy/latest/tantivy/index/enum.SegmentComponent.html)
 
 ## Follow a Spock hit through one segment
 
-In Spock, Tantivy reads the dictionary, postings, and positions to find the phrase in A. Scoring uses field length and collection statistics. Once Tantivy selects A, Spock uses the hit’s segment and local ID to fetch its stored fields. [Spock’s search path](https://github.com/vrajat/spock/blob/main/src/query/search.rs)
+In Spock, Tantivy reads the dictionary, postings, and positions to find the phrase in A. Scoring uses field length and collection statistics. [Spock’s search path](https://spock.vrajat.com/how-it-works/#reader-rounds)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/segment-components.png">
-  <img src="assets/segment-components.gif" width="800" height="540" alt="Spock uses the term dictionary, postings, and positions to find the phrase in A. BM25 uses field norms and collection statistics when scoring. Fetching A reads its stored fields by segment-local document ID.">
+  <img src="assets/segment-components.gif" width="800" height="540" alt="Spock uses the term dictionary, postings, and positions to find the phrase in A. BM25 uses field norms and collection statistics when scoring. Fetching A reads its source by segment-local document ID.">
 </picture>
+
+The document labels in the figure stand in for segment-local IDs. For example, A can have ID `0` in the first segment while B has ID `0` in the second.
 
 ## Why keep multiple segments?
 
-The writer can build another segment when documents arrive. A reader can search the existing segments and the new one as parts of the same index once the new segment is visible. Later, a merge can combine several small segments. This trades work on the write path for fewer segment readers on the search path. [Tantivy’s index writer](https://docs.rs/tantivy/latest/tantivy/indexer/struct.IndexWriter.html)
+The writer can build another segment when documents arrive. A reader can search the existing segments and the new one as parts of the same index once the new segment is visible. Later, a merge can combine several small segments. This trades work on the write path for fewer segment readers on the search path. In the measured Spock run, cold queries averaged 16.9 GETs with one segment, 22.8 with two, 40.1 with five and 68.9 with ten. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
+
+Segments are immutable, so a delete cannot cross out a posting or remove a stored document in place. [Deletes in immutable segments](deletes.md) shows how a separate deletion vector hides the document until a merge reclaims its space.
 
 The query execution section starts with [How a query runs](query-execution.md), which follows a request across both segments from query text to returned documents.

@@ -9,7 +9,7 @@ flowchart LR
     B[/"Batch file"/] --> P["Plan: validate,<br/>last line wins"]
     P --> R["Resolve ids<br/>in current segments"]
     R --> S["Build one segment<br/>(Puffin file)"]
-    R --> D["Write deletion vectors<br/>for replaced and deleted docs"]
+    R --> D["Write native .del files<br/>for replaced and deleted docs"]
     S --> M["Write metadata:<br/>manifests, snapshot"]
     D --> M
     M --> C{"Swap root.json"}
@@ -21,7 +21,7 @@ Nothing is visible until the swap of `root.json` wins. A writer that dies earlie
 
 ## Writer steps
 
-The write path in order: plan (stream the batch once, validate every line, keep the last line per id), head and check (read the root, refuse a batch id not greater than `spock.last-batch-id` unless forced), resolve (look each id up in every segment), build (stream the batch again into one segment), upload and commit (upload the segment and DV file, then swap the root; on a lost swap, go back to the head check).
+The write path in order: plan (stream the batch once, validate every line, keep the last line per id), head and check (read the root, refuse a batch id not greater than `spock.last-batch-id` unless forced), resolve (look each id up in every segment), build (stream the batch again into one segment), upload and commit (upload the segment and native delete file, then swap the root; on a lost swap, go back to the head check).
 
 ## Commit protocol
 
@@ -30,7 +30,7 @@ sequenceDiagram
     participant W as Writer
     participant S as Storage
     W->>S: GET root.json (version N, ETag)
-    W->>S: PUT segment and DV files (unique names)
+    W->>S: PUT segment and native delete files (unique names)
     W->>S: PUT metadata/uuid.metadata.json (unique name)
     W->>S: PUT root.json {N+1, new location} If-Match: ETag
     alt condition holds
@@ -60,8 +60,8 @@ All data and metadata files have unique names, so no write collides.
 
 ```mermaid
 flowchart LR
-    ww["Writer vs writer"] --> o1["Loser re-resolves ids and rewrites DVs,<br/>or exits lost race (code 3)<br/>if its batch id is no longer greater"]
-    wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new DV"]
+    ww["Writer vs writer"] --> o1["Loser re-resolves ids and rewrites delete files,<br/>or exits lost race (code 3)<br/>if its batch id is no longer greater"]
+    wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new delete file"]
     rd["Reader vs anyone"] --> o3["Readers never write.<br/>A view's files are immutable<br/>until expire and gc run"]
 ```
 

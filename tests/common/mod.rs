@@ -191,19 +191,19 @@ impl Fixture {
         }
         let mut deleted = HashSet::new();
         if let Some(k) = delete_every {
-            let mut dvs = BTreeMap::new();
+            let mut deletes = BTreeMap::new();
             for seg in &segs {
                 let mut bits = RoaringTreemap::new();
                 for d in seg.docs.iter().step_by(k) {
                     bits.insert(u64::from(seg.doc_ids[&d.id]));
                     deleted.insert(d.id.clone());
                 }
-                dvs.insert(seg.file.file_path().to_string(), bits);
+                deletes.insert(seg.file.file_path().to_string(), bits);
             }
             let table = SnapshotBuilder::new(&catalog, &index)
                 .await
                 .unwrap()
-                .overwrite(vec![], dvs, &batch(sizes.len() as u64 + 1))
+                .overwrite(vec![], deletes, &batch(sizes.len() as u64 + 1))
                 .await
                 .unwrap();
             snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());

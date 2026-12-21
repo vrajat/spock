@@ -14,10 +14,10 @@ An index lives at `<root>/<namespace>/<index>/`. A namespace is only a prefix. I
         <uuid>-m<n>.avro             data and delete manifests
       data/
         <uuid>.seg.puffin            one Tantivy segment
-        <uuid>.dv.puffin             deletion vectors of one commit
+        <uuid>.del.puffin            native delete files of one Overwrite
 ```
 
-Table properties are `spock.format=1`, `spock.analyzer=default-v1` and `spock.last-batch-id`. A reader refuses a format it does not know.
+Table properties are `spock.format=1`, `spock.analyzer=default-v1` and `spock.last-batch-id`. This POC uses the native delete representation without a migration or dual-format reader.
 
 ## Segment files
 
@@ -35,8 +35,9 @@ flowchart LR
 - Hotcache: every byte range that opening the segment reads, plus the term-dictionary index of each field and all fieldnorms. One suffix GET of the file's tail gets the footer, the meta and the hotcache, so opening a segment costs one request.
 - Documents are in Tantivy's doc store (`_source`). There is no Parquet.
 
-## Deletion vectors
+## Native Tantivy delete files
 
-- An upsert or delete of an existing id marks the old document deleted in its segment. The marker is a position in an Iceberg v3 deletion vector, and the position is the Tantivy doc id.
-- Each touched segment has one DV blob per snapshot. A new DV is the union with the old one, which is removed in the same snapshot.
-- At query time the reader builds Tantivy's `.del` file from the DV in memory, so deleted documents never appear.
+- An upsert or delete of an existing id clears the old document's bit in its segment's Tantivy alive bitset; the bit position is the Tantivy doc id.
+- Each `spock-tantivy-delete-v1` blob contains the complete bytes of one native `.del` file, including Tantivy's footer. A `PositionDeletes` manifest entry retains the referenced data file, blob range and deleted-document cardinality for Spock planning, but the payload is not an Iceberg-standard `deletion-vector-v1`. External engines must not interpret it as one.
+- Each touched segment has one current delete blob per snapshot. An Overwrite unions new deletes with the old alive set, writes a replacement `.del` file and removes the old entry in the same snapshot.
+- At query time the reader serves the stored `.del` bytes directly, without building an alive bitset or converting another format, so deleted documents never appear.

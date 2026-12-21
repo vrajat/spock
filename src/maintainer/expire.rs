@@ -38,7 +38,7 @@ pub struct ExpireReport {
 
 /// Expires snapshots older than `older_than` beyond the newest `retain_last`, commits that
 /// through the root CAS (the crate retries a `Conflict`), then deletes `reach(before) - reach(after)`.
-/// A DV file goes only when none of its blobs is still referenced.
+/// A delete Puffin goes only when none of its blobs is still referenced.
 pub async fn expire(index: &IndexRef, config: &ExpireConfig) -> Result<ExpireReport> {
     if config.retain_last == 0 {
         return Err(Error::Invalid("retain_last must be at least 1".into()));

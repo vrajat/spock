@@ -36,12 +36,12 @@ Each index is one Apache Iceberg table of Tantivy segments under one prefix on o
 
 ```mermaid
 flowchart LR
-    W["Batch writer<br/>short-lived job"] -->|"PUT segment, DV and<br/>metadata files, then<br/>swap root.json"| S
+    W["Batch writer<br/>short-lived job"] -->|"PUT segment, delete and<br/>metadata files, then<br/>swap root.json"| S
     subgraph S["Object storage: one Iceberg table per index"]
         direction TB
         R["root.json<br/>(pointer)"]
         M["metadata and manifests"]
-        D["segment and DV files<br/>(immutable)"]
+        D["segment and delete files<br/>(immutable)"]
     end
     S -->|"range GETs"| R1["Reader: CLI"]
     S -->|"range GETs"| R2["Reader: library"]
@@ -52,10 +52,10 @@ The design decisions:
 
 * There is no coordinator, cluster or catalog service. `root.json` names the current Iceberg metadata, and winning a conditional write of that file is the commit.
 * A batch becomes one Tantivy segment, stored as one Iceberg data file, published as one snapshot. A reader sees all of a batch or none of it.
-* Updates and deletes are Iceberg deletion vectors, so segments are never rewritten. `merge` rewrites them later.
+* Updates and deletes write native Tantivy `.del` files in Puffin containers, so segments are never rewritten. `merge` rewrites them later.
 * A reader opens an index in 5 rounds of parallel range GETs and answers a first query in 3 more. After that it caches blocks in memory and, optionally, on disk.
 * Readers never write. They are the CLI, the Rust library, and `spock serve`, which speaks a subset of the OpenSearch API.
-* Segments are Puffin files, not Parquet, so other Iceberg engines cannot read the documents.
+* Segments are Puffin files, not Parquet, so other Iceberg engines cannot read the documents. Delete blobs are Spock-specific too, not Iceberg-standard deletion vectors.
 
 More in [How it works](how-it-works/index.md).
 

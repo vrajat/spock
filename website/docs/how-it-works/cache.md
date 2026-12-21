@@ -2,14 +2,14 @@
 
 A reader caches what it fetches from object storage in two [Foyer](https://github.com/foyer-rs/foyer) caches. Each has a memory tier and an optional disk tier.
 
-- `segments` holds blocks of segment files and deletion vectors.
+- `segments` holds blocks of segment files and native delete files.
 - `metadata` holds Iceberg metadata files, manifest lists and manifests.
 
 Each cache has its own budget, so a burst of metadata cannot evict a segment block. `root.json` changes on every commit and is never cached.
 
 ```mermaid
 flowchart LR
-    R["Reader"] -->|"segment blocks<br/>and DVs"| SC
+    R["Reader"] -->|"segment blocks<br/>and delete files"| SC
     R -->|"metadata files,<br/>manifest lists, manifests"| MC
     R -->|"root.json,<br/>every refresh"| S3[("S3")]
     subgraph SC["segments cache"]
@@ -65,7 +65,7 @@ With a cache directory, both caches keep a disk tier in `segments/` and `metadat
 <cache-dir>/
   spock-cache.json        layout, block size and capacity; a change wipes the directory
   LOCK                    held by the one process that owns the directory
-  segments/               Foyer disk tier: 16 KiB blocks of segment files and DVs
+  segments/               Foyer disk tier: 16 KiB blocks of segment files and delete files
   metadata/               Foyer disk tier: metadata files, manifest lists, manifests
 ```
 

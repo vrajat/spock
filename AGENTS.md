@@ -1,6 +1,10 @@
 # Working on Spock
 
-Spock stores Tantivy segments on object storage and uses Iceberg for snapshots. The repository-wide product requirements, technical design, and implementation plan are in [docs/PRD.md](docs/PRD.md), [docs/TRD.md](docs/TRD.md), and [docs/TASKS.md](docs/TASKS.md). Start project work from the relevant entry in [engg/](engg/README.md).
+Spock stores Tantivy segments on object storage and uses Iceberg for snapshots. The repository-wide product requirements, technical design, and implementation plan are in [docs/PRD.md](docs/PRD.md), [docs/TRD.md](docs/TRD.md), and [docs/TASKS.md](docs/TASKS.md). Start project work from the relevant entry in [engg/](engg/).
+
+## Branches and remotes
+
+Keep `main` and all shared branches in sync across all applicable remotes. When pushing a change, fetch and compare the branch tips, push the same commit to each applicable remote, and verify that the tips match. If histories diverge, resolve the divergence before pushing. Keep local-only branches local and honor any limits on where a branch may be published.
 
 ## Project records
 
@@ -15,15 +19,24 @@ Keep a short `PROGRESS.md` in the project directory. Read it and check the curre
 
 Keep key findings and small, reusable benchmark summaries in the repo. For larger artifacts, record their location and the command and inputs needed to regenerate them. Treat session IDs and temporary paths as local clues. Keep credentials out of project records.
 
-## Roles
+## Delegation
 
-For substantial project work, the primary agent is the manager. Handle small follow-ups directly when delegation would cost more than the work itself.
+For substantial project work, the primary agent acts as manager. Assign bounded implementation and benchmark tasks to inexpensive engineer agents, with clear file ownership and acceptance criteria. Assign a separate lead agent to review the changes, evidence, and remaining risks. Keep the manager accountable for integration, scope, and the final handoff. Handle small follow-ups directly when delegation would cost more than the work itself.
 
-- **Manager.** Owns scope, the design in `engg/<project>/`, the task breakdown, integration, `PROGRESS.md`, and the handoff to the user. Decides what runs, and accepts or rejects work. Does not write most of the code.
-- **Engineers.** Inexpensive agents for bounded implementation and benchmark tasks. Each brief names the files the engineer owns, the acceptance criteria, and the commands that must pass. Engineers that run at the same time own disjoint files. They report what changed, what they ran, and what they could not verify.
-- **Lead.** A separate agent that wrote none of the change. Reviews the architecture against the project design and [docs/TRD.md](docs/TRD.md), the code, the benchmark method and evidence, and the engineering docs (`DESIGN.md`, `PROGRESS.md`, public pages) for claims the evidence does not support. Reports findings ranked by severity. The manager decides, and routes fixes back to engineers.
+Build a feature in this order:
 
-Work in this order: design, implementation, lead review, fixes, benchmarks, lead review of results and docs, then the manager updates `PROGRESS.md` and hands off.
+1. Read the project's `PROGRESS.md` and check the branch and worktree. Resume unfinished work instead of starting over.
+2. Use the `explore` agent to find the relevant code and docs. Read only what you need to plan.
+3. Write the plan into `PROGRESS.md` as numbered tasks. Each task names the files it owns, its acceptance criteria, and the command that proves it. No two tasks own the same file.
+4. Ask before starting if the plan needs more than five tasks or changes anything outside the requested feature.
+5. Launch one `engineer` agent per task, all at once when their files don't overlap. Each brief gives the task, the files it owns, the acceptance criteria, the verify command, and the instruction to stop and report when blocked or when it needs another file.
+6. When every engineer has reported, launch one `lead` agent to review the whole diff against the acceptance criteria, re-run the verify commands, and list defects by severity with file and line.
+7. Send defects back to the owning engineer as a narrow follow-up. Allow two rounds per task. If a task still fails, report it instead of launching it again.
+8. Run the full verification once, update `PROGRESS.md`, and hand off with what was built, the verification result, what is still unverified, and any open decision.
+
+## Models
+
+The agents in `.opencode/agents/` fix a model for each role. `explore` runs on a small, cheap model, and `engineer` and `lead` run on the default model set in `.opencode/opencode.jsonc`. A subagent without a configured model inherits the manager's model, so give every new agent a model. Never use a model whose ID ends in `-fast`: on OpenCode Go it costs about twice as much per token and has a much lower monthly allowance.
 
 ## Benchmarks and docs
 

@@ -1,20 +1,21 @@
-//! P1.4: deletion vectors and the Append, Overwrite and Replace snapshots.
+//! P1.4: native delete files and the Append, Overwrite and Replace snapshots.
 
 use std::collections::{BTreeMap, HashMap};
 
 use futures::TryStreamExt;
-use iceberg::puffin::{DELETION_VECTOR_V1, PuffinReader};
+use iceberg::puffin::PuffinReader;
 use iceberg::spec::{DataContentType, DataFile, NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use roaring::RoaringTreemap;
+use tantivy::directory::{FileSlice, footer::Footer};
 use tempfile::TempDir;
 
 use spock::catalog::{IndexRef, Root, SpockCatalog};
-use spock::format::dv;
+use spock::format::deletes;
 use spock::format::schema::Doc;
 use spock::format::segment::{self, BuildConfig, META_BLOB};
-use spock::table::snapshot::{Batch, DvRef, LAST_BATCH_ID, SnapshotBuilder};
+use spock::table::snapshot::{Batch, DeleteRef, LAST_BATCH_ID, SnapshotBuilder};
 
 fn schema() -> Schema {
     let field = |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::String));
@@ -46,6 +47,23 @@ fn bitmap(ids: &[u64]) -> RoaringTreemap {
     ids.iter().copied().collect()
 }
 
+/// Changes a `.del` body and rebuilds its Tantivy footer with a valid checksum.
+fn rewrite_delete_body(bytes: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let (_, body) = Footer::extract_footer(FileSlice::from(bytes.to_vec())).unwrap();
+    let original_body = body.read_bytes().unwrap();
+    let body_len = original_body.len();
+    let mut body = original_body.as_slice().to_vec();
+    change(&mut body);
+    let mut footer: serde_json::Value =
+        serde_json::from_slice(&bytes[body_len..bytes.len() - 8]).unwrap();
+    footer["crc"] = crc32fast::hash(&body).into();
+    let footer = serde_json::to_vec(&footer).unwrap();
+    body.extend_from_slice(&footer);
+    body.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    body.extend_from_slice(&bytes[bytes.len() - 4..]);
+    body
+}
+
 /// Builds and writes a real segment of `n` docs; returns its data file entry.
 async fn segment(index: &IndexRef, name: &str, n: usize) -> DataFile {
     let built = segment::build_segment(docs(name, n), &BuildConfig { heap_mib: 46 }).unwrap();
@@ -64,7 +82,7 @@ async fn segment(index: &IndexRef, name: &str, n: usize) -> DataFile {
     entry
 }
 
-/// Planned segments: path → its DV (file, doc ids) if it has one.
+/// Planned segments: path → its native delete (file, doc ids) if it has one.
 type Planned = BTreeMap<String, Option<(String, RoaringTreemap)>>;
 
 async fn plan(index: &IndexRef, table: &Table) -> Planned {
@@ -82,22 +100,27 @@ async fn plan(index: &IndexRef, table: &Table) -> Planned {
         .unwrap();
     let mut out = Planned::new();
     for t in tasks {
-        let dv = match t.deletes() {
+        let delete = match t.deletes() {
             [] => None,
             [d] => {
                 assert_eq!(d.file_type, DataContentType::PositionDeletes);
                 assert_eq!(d.referenced_data_file.as_deref(), Some(t.data_file_path()));
-                // The exact blob range: decode checks the length prefix and the CRC.
+                assert!(d.file_path.ends_with(deletes::DELETE_FILE_SUFFIX));
+                // The exact blob range contains a complete footer-containing `.del` file.
                 let (offset, len) = (d.content_offset.unwrap(), d.content_size_in_bytes.unwrap());
                 assert!(offset >= 4 && (offset + len) as u64 <= d.file_size_in_bytes);
-                let ids = dv::read(index.store(), &d.file_path, offset, len)
-                    .await
-                    .unwrap();
+                let expected_max_doc = t.record_count().map(|n| u32::try_from(n).unwrap());
+                let data =
+                    deletes::read(index.store(), &d.file_path, offset, len, expected_max_doc)
+                        .await
+                        .unwrap();
+                assert_eq!(u64::from(data.deleted), d.record_count.unwrap());
+                let ids = data.to_roaring().unwrap();
                 Some((d.file_path.clone(), ids))
             }
-            more => panic!("{} has {} DVs", t.data_file_path(), more.len()),
+            more => panic!("{} has {} deletes", t.data_file_path(), more.len()),
         };
-        out.insert(t.data_file_path().to_string(), dv);
+        out.insert(t.data_file_path().to_string(), delete);
     }
     out
 }
@@ -108,7 +131,7 @@ fn ids(planned: &Planned, segment: &DataFile) -> Option<RoaringTreemap> {
         .map(|(_, ids)| ids.clone())
 }
 
-/// The `merged → DV` map for `segments`, taken from a `live()` map.
+/// The `merged → delete` map for `segments`, taken from a `live()` map.
 fn merged_map(live: &Live, segments: &[&DataFile]) -> Live {
     segments
         .iter()
@@ -116,7 +139,7 @@ fn merged_map(live: &Live, segments: &[&DataFile]) -> Live {
         .collect()
 }
 
-type Live = BTreeMap<String, Option<DvRef>>;
+type Live = BTreeMap<String, Option<DeleteRef>>;
 
 async fn new_index(dir: &TempDir) -> (SpockCatalog, IndexRef) {
     let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
@@ -138,7 +161,7 @@ fn summary(table: &Table) -> HashMap<String, String> {
 }
 
 /// Done when: after Append → Overwrite → Overwrite on the same segment → Replace, each step
-/// plans the expected segments with exactly their current DVs, and `next_row_id` advances
+/// plans the expected segments with exactly their current native deletes, and `next_row_id` advances
 /// by the added docs.
 #[tokio::test(flavor = "multi_thread")]
 async fn append_overwrite_overwrite_replace() {
@@ -150,7 +173,7 @@ async fn append_overwrite_overwrite_replace() {
         deletes: 1,
     };
 
-    // Append: one segment, no DVs.
+    // Append: one segment, no native deletes.
     let a = segment(&index, "a", 20).await;
     let b0 = SnapshotBuilder::new(&catalog, &index).await.unwrap();
     assert_eq!(b0.table().metadata().next_row_id(), 0);
@@ -165,7 +188,7 @@ async fn append_overwrite_overwrite_replace() {
     assert_eq!(p1.len(), 1);
     assert_eq!(ids(&p1, &a), None);
 
-    // Overwrite: a new segment and the first DV on `a`.
+    // Overwrite: a new segment and the first delete on `a`.
     let b = segment(&index, "b", 10).await;
     let t2 = SnapshotBuilder::new(&catalog, &index)
         .await
@@ -186,7 +209,7 @@ async fn append_overwrite_overwrite_replace() {
     assert_eq!(ids(&p2, &a), Some(bitmap(&[1, 3])));
     assert_eq!(ids(&p2, &b), None);
 
-    // Overwrite on the same segment: `a`'s DV is the union, and the old one is gone.
+    // Overwrite on the same segment: `a`'s delete is the union, and the old one is gone.
     let c = segment(&index, "c", 5).await;
     let t3 = SnapshotBuilder::new(&catalog, &index)
         .await
@@ -207,19 +230,19 @@ async fn append_overwrite_overwrite_replace() {
     assert_eq!(ids(&p3, &a), Some(bitmap(&[1, 3, 5])));
     assert_eq!(ids(&p3, &b), Some(bitmap(&[0])));
     assert_eq!(ids(&p3, &c), None);
-    let dv_file = |p: &Planned, s: &DataFile| p[s.file_path()].clone().unwrap().0;
-    assert_ne!(dv_file(&p2, &a), dv_file(&p3, &a));
-    assert_eq!(dv_file(&p3, &a), dv_file(&p3, &b));
+    let delete_file = |p: &Planned, s: &DataFile| p[s.file_path()].clone().unwrap().0;
+    assert_ne!(delete_file(&p2, &a), delete_file(&p3, &a));
+    assert_eq!(delete_file(&p3, &a), delete_file(&p3, &b));
     assert_eq!(t3.metadata().properties()[LAST_BATCH_ID], "3");
 
-    // Replace: `a` and `b` merge into `m`; their DVs go too.
+    // Replace: `a` and `b` merge into `m`; their native deletes go too.
     let m = segment(&index, "m", 26).await;
     let builder = SnapshotBuilder::new(&catalog, &index).await.unwrap();
     let live = builder.live().await.unwrap();
     assert_eq!(live.len(), 3);
     assert_eq!(live[c.file_path()], None);
-    let a_dv = live[a.file_path()].clone().unwrap();
-    assert_eq!(a_dv.path, dv_file(&p3, &a));
+    let a_delete = live[a.file_path()].clone().unwrap();
+    assert_eq!(a_delete.path, delete_file(&p3, &a));
     let merged = merged_map(&live, &[&a, &b]);
     let t4 = builder.replace(&merged, m.clone()).await.unwrap();
     assert_eq!(t4.metadata().next_row_id(), 61);
@@ -333,9 +356,9 @@ async fn unknown_segment_is_refused() {
     assert!(matches!(err, spock::Error::Stale(_)), "{err}");
 }
 
-/// An Overwrite whose DV position is not below the segment's doc count is refused.
+/// An Overwrite whose delete position is not below the segment's doc count is refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn dv_position_past_record_count_is_refused() {
+async fn delete_position_past_record_count_is_refused() {
     let dir = TempDir::new().unwrap();
     let (catalog, index) = new_index(&dir).await;
     let seg = segment(&index, "a", 3).await;
@@ -388,45 +411,64 @@ async fn lost_cas_is_conflict() {
     assert!(matches!(err, spock::Error::Conflict), "{err}");
 }
 
-/// DV blobs round-trip, use the spec framing, and a flipped byte fails the CRC check.
+/// Native `.del` bytes round-trip and malformed input is rejected without Tantivy assertions.
 #[test]
-fn dv_round_trip_and_crc() {
-    let deleted = bitmap(&[0, 7, 1 << 33]);
-    let blob = dv::encode(&deleted).unwrap();
-    assert_eq!(&blob[4..8], &[0xD1, 0xD3, 0x39, 0x64]);
-    let len = u32::from_be_bytes(blob[..4].try_into().unwrap()) as usize;
-    assert_eq!(len + 8, blob.len());
-    let crc = crc32fast::hash(&blob[4..4 + len]).to_be_bytes();
-    assert_eq!(&blob[4 + len..], &crc);
-    assert_eq!(dv::decode(&blob).unwrap(), deleted);
+fn native_delete_round_trip_and_corruption() {
+    let deleted = bitmap(&[0, 7, 15]);
+    let bytes = deletes::encode(16, &deleted).unwrap();
+    let data = deletes::decode(&bytes, Some(16)).unwrap();
+    assert_eq!(data.bytes.as_slice(), bytes);
+    assert_eq!(data.deleted, 3);
+    assert_eq!(data.max_doc, 16);
+    assert_eq!(data.to_roaring().unwrap(), deleted);
+    assert!(deletes::decode(&bytes, Some(15)).is_err());
+    assert!(deletes::encode(15, &deleted).is_err());
 
-    let mut bad = blob.clone();
-    bad[10] ^= 0xFF;
-    assert!(dv::decode(&bad).is_err());
-    assert!(dv::decode(&blob[..blob.len() - 1]).is_err());
+    let mut flipped = bytes.clone();
+    flipped[5] ^= 0xFF;
+    let err = deletes::decode(&flipped, Some(16)).unwrap_err();
+    assert!(err.to_string().contains("checksum"), "{err}");
+    for len in 0..8 {
+        assert!(deletes::decode(&bytes[..len], None).is_err());
+    }
+    assert!(deletes::decode(&bytes[..bytes.len() - 1], None).is_err());
+
+    // These have valid footer checksums, so they exercise the alive-bitset checks themselves.
+    let short_body = rewrite_delete_body(&bytes, |body| body.truncate(4));
+    assert!(deletes::decode(&short_body, Some(16)).is_err());
+    let long_body = rewrite_delete_body(&bytes, |body| body.push(0));
+    assert!(deletes::decode(&long_body, Some(16)).is_err());
+    let padding = rewrite_delete_body(&bytes, |body| body[11] |= 0x80);
+    let err = deletes::decode(&padding, Some(16)).unwrap_err();
+    assert!(err.to_string().contains("past max_doc"), "{err}");
 }
 
-/// A `*.dv.puffin` is a valid Puffin file for iceberg's reader, one blob per segment.
+/// A `*.del.puffin` is a valid Puffin file with one complete native `.del` blob per segment.
 #[tokio::test(flavor = "multi_thread")]
-async fn dv_file_reads_with_iceberg_puffin_reader() {
+async fn delete_file_reads_with_iceberg_puffin_reader() {
     let dir = TempDir::new().unwrap();
     let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
     let catalog = SpockCatalog::new(root.clone());
     let store = root.store();
-    let dvs = vec![
-        ("file:///s/one.seg.puffin".to_string(), bitmap(&[1, 2])),
-        ("file:///s/two.seg.puffin".to_string(), bitmap(&[9])),
+    let native_deletes = vec![
+        ("file:///s/one.seg.puffin".to_string(), 12, bitmap(&[1, 2])),
+        ("file:///s/two.seg.puffin".to_string(), 10, bitmap(&[9])),
     ];
-    let key = "ns/idx/data/x.dv.puffin";
-    let entries = dv::write_dv_file(store, key, &dvs).await.unwrap();
+    let key = "ns/idx/data/x.del.puffin";
+    let entries = deletes::write_delete_file(store, key, &native_deletes)
+        .await
+        .unwrap();
     assert_eq!(entries.len(), 2);
 
     let input = catalog.file_io().new_input(store.url_of(key)).unwrap();
     let reader = PuffinReader::new(input).await.unwrap();
     let blobs = reader.file_metadata().await.unwrap().blobs().to_vec();
     assert_eq!(blobs.len(), 2);
-    for ((segment, deleted), (blob, entry)) in dvs.iter().zip(blobs.iter().zip(&entries)) {
-        assert_eq!(blob.blob_type(), DELETION_VECTOR_V1);
+    for ((segment, max_doc, deleted), (blob, entry)) in
+        native_deletes.iter().zip(blobs.iter().zip(&entries))
+    {
+        assert_eq!(blob.blob_type(), deletes::DELETE_BLOB);
+        assert!(blob.fields().is_empty());
         assert_eq!(blob.properties()["referenced-data-file"], *segment);
         assert_eq!(blob.properties()["cardinality"], deleted.len().to_string());
         assert_eq!(entry.content_type(), DataContentType::PositionDeletes);
@@ -437,17 +479,28 @@ async fn dv_file_reads_with_iceberg_puffin_reader() {
         assert_eq!(entry.content_offset(), Some(blob.offset() as i64));
         assert_eq!(entry.content_size_in_bytes(), Some(blob.length() as i64));
         assert_eq!(entry.record_count(), deleted.len());
+        assert!(entry.file_path().ends_with(deletes::DELETE_FILE_SUFFIX));
         let bytes = reader.blob(blob).await.unwrap();
-        assert_eq!(dv::decode(bytes.data()).unwrap(), *deleted);
-        let read = dv::read_entry(store, entry).await.unwrap();
-        assert_eq!(read, *deleted);
+        assert_eq!(bytes.data(), deletes::encode(*max_doc, deleted).unwrap());
+        let read = deletes::read_entry(store, entry, Some(*max_doc))
+            .await
+            .unwrap();
+        assert_eq!(read.bytes.as_slice(), bytes.data());
+        assert_eq!(read.deleted as u64, deleted.len());
+        assert_eq!(read.max_doc, *max_doc);
+        assert_eq!(read.to_roaring().unwrap(), *deleted);
+        assert!(
+            deletes::read_entry(store, entry, Some(*max_doc + 1))
+                .await
+                .is_err()
+        );
     }
 }
 
-/// Done when: a Replace whose merged segments' DVs changed since the merge read them is
-/// refused with `Stale`; with a fresh map it commits and drops the segment and its DV.
+/// Done when: a Replace whose merged segments' native deletes changed since the merge read them is
+/// refused with `Stale`; with a fresh map it commits and drops the segment and its delete.
 #[tokio::test(flavor = "multi_thread")]
-async fn replace_refuses_stale_dvs() {
+async fn replace_refuses_stale_deletes() {
     let dir = TempDir::new().unwrap();
     let (catalog, index) = new_index(&dir).await;
     let batch = |id| Batch {
@@ -534,7 +587,7 @@ async fn summaries_carry_standard_totals() {
     assert_eq!(stat(&t1, "total-records"), 20);
     assert_eq!(stat(&t1, "total-delete-files"), 0);
 
-    // Overwrite adds `b` and a first DV on `a`; the DV file holds one entry per segment.
+    // Overwrite adds `b` and a first delete on `a`; the delete file holds one entry per segment.
     let t2 = SnapshotBuilder::new(&catalog, &index)
         .await
         .unwrap()
@@ -564,7 +617,7 @@ async fn summaries_carry_standard_totals() {
     assert_eq!(stat(&t3, "total-records"), 30);
     assert_eq!(stat(&t3, "total-delete-files"), 2);
 
-    // Replace `a` and `b` with `m`: their records and DVs leave the totals.
+    // Replace `a` and `b` with `m`: their records and native deletes leave the totals.
     let builder = SnapshotBuilder::new(&catalog, &index).await.unwrap();
     let merged = merged_map(&builder.live().await.unwrap(), &[&a, &b]);
     let t4 = builder.replace(&merged, m).await.unwrap();
@@ -597,7 +650,7 @@ async fn manifests_without_live_entries_leave_the_list() {
             .await
             .unwrap();
     }
-    // Delete every doc of `a`, then reclaim it: its manifest and the DV manifest go dead.
+    // Delete every doc of `a`, then reclaim it: its manifest and the delete manifest go dead.
     SnapshotBuilder::new(&catalog, &index)
         .await
         .unwrap()

@@ -1,4 +1,4 @@
-//! P1.9: expire and gc: reachability, grace, never-delete rules, DV files, pinned views.
+//! P1.9: expire and gc: reachability, grace, never-delete rules, delete files, pinned views.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -260,35 +260,35 @@ async fn expire_keeps_recent_snapshots() {
     assert!(matches!(expire(&index, &bad).await, Err(Error::Invalid(_))));
 }
 
-/// Deferred from P1.4: a `*.dv.puffin` stays while any live entry of a kept snapshot points at
-/// it (one file holds DVs for several segments), and goes when none does.
+/// A `*.del.puffin` stays while any live entry of a kept snapshot points at it (one file holds
+/// native delete blobs for several segments), and goes when none does.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_dv_file_is_reachable_while_any_live_entry_points_at_it() {
+async fn a_delete_file_is_reachable_while_any_live_entry_points_at_it() {
     let (dir, index) = new_index().await;
     load(&index, dir.path(), 1, &upserts("a", 20, "v1")).await;
     load(&index, dir.path(), 2, &upserts("b", 20, "v1")).await;
-    // One DV file for both segments.
+    // One delete Puffin for both segments.
     load(&index, dir.path(), 3, &[delete("a-1"), delete("b-1")]).await;
-    let dvs = |d: &Path| -> BTreeSet<String> {
+    let delete_files = |d: &Path| -> BTreeSet<String> {
         files(d)
             .into_iter()
-            .filter(|k| k.ends_with(".dv.puffin"))
+            .filter(|k| k.ends_with(".del.puffin"))
             .collect()
     };
-    let first = dvs(dir.path());
+    let first = delete_files(dir.path());
     assert_eq!(first.len(), 1);
-    // Segment a gets a new DV (the union); the old file still holds b's DV.
+    // Segment a gets a new native delete file; the old Puffin still holds b's delete blob.
     load(&index, dir.path(), 4, &[delete("a-2")]).await;
-    assert_eq!(dvs(dir.path()).len(), 2);
+    assert_eq!(delete_files(dir.path()).len(), 2);
     expire(&index, &now_expiring()).await.unwrap();
     assert!(
-        dvs(dir.path()).is_superset(&first),
-        "b's DV is still referenced"
+        delete_files(dir.path()).is_superset(&first),
+        "b's delete blob is still referenced"
     );
-    // Segment b gets a new DV too: the first file has no live blob left.
+    // Segment b gets a new delete file too: the first Puffin has no live blob left.
     load(&index, dir.path(), 5, &[delete("b-2")]).await;
     expire(&index, &now_expiring()).await.unwrap();
-    let left = dvs(dir.path());
+    let left = delete_files(dir.path());
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(left.is_disjoint(&first));
     let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
