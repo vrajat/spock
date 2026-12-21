@@ -13,7 +13,7 @@ A server is bound to one namespace, and one spock index in it is one OpenSearch 
 spock serve --root s3://my-bucket/indexes --namespace docs
 ```
 
-Flags: `--listen` (default `127.0.0.1:9200`), `--refresh-ms`, `--cache-mib` (memory of the segments cache that every index shares, default 256), `--cache-dir <dir>` (disk tier; without it the caches are memory-only; its `segments/` and `metadata/` subdirectories are wiped at startup if they were written with another block size or capacity) with `--cache-disk-mib` (segments disk, default 1024), `--cache-metadata-mib` (metadata cache memory, default 32) and `--cache-metadata-disk-mib` (default 256), `--first-read <bytes>`.
+Flags: `--listen` (default `127.0.0.1:9200`), `--refresh-ms`, `--cache-mib` (memory of the segments cache that every index shares, default 256), `--cache-dir <dir>` (disk tier; without it the caches are memory-only; its `segments/` and `metadata/` subdirectories are wiped at startup if they were written with another block size or capacity, so changing `--cache-disk-mib` or `--cache-metadata-disk-mib` restarts that cache cold) with `--cache-disk-mib` (segments disk, default 1024), `--cache-metadata-mib` (metadata cache memory, default 32) and `--cache-metadata-disk-mib` (default 256), `--first-read <bytes>`.
 
 - `/{index}` resolves inside the namespace. An index outside it is 404.
 - Indexes open lazily on first use. The first request after `--refresh-ms` (default 1000; 0 checks on every request) re-reads `root.json` and moves the index to the new head, so a server sees new batches without a restart. A request in flight finishes on the snapshot it started on.

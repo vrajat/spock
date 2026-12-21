@@ -76,10 +76,12 @@ struct RunArgs {
     /// then gets a copy of it.
     #[arg(long)]
     warm_cache_dir: Option<PathBuf>,
-    /// Disk capacity (MiB) of the warm cache. The per-reader copies of scale and inflight warm
-    /// mode are this big, so a smaller value makes steps cheaper to set up.
-    #[arg(long, default_value_t = 2048)]
-    warm_cache_disk_mib: usize,
+    /// Disk capacity (MiB) of the warm cache; the warm phase uses 2048 when it is not given. In
+    /// scale and inflight warm mode, not giving it sizes the disk budget to the warmed working
+    /// set plus 25%, so the per-reader copies are no bigger than that; giving it fixes the
+    /// budget and the copies.
+    #[arg(long)]
+    warm_cache_disk_mib: Option<usize>,
     /// Fresh child processes in the get phase.
     #[arg(long, default_value_t = 50)]
     get_samples: usize,

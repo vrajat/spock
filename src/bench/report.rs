@@ -64,7 +64,7 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
-/// Rounds, requests and bytes by kind of a counter delta.
+/// Rounds, requests, bytes by kind and retried requests of a counter delta.
 pub fn io_json(c: &Counts) -> Value {
     let mut requests = serde_json::Map::new();
     let mut bytes = serde_json::Map::new();
@@ -79,6 +79,7 @@ pub fn io_json(c: &Counts) -> Value {
         "bytes": bytes,
         "bytes_read": bytes_read(c),
         "bytes_written": c.bytes(Kind::Put),
+        "retries": c.retries(),
     })
 }
 

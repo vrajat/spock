@@ -102,7 +102,8 @@ async fn inner(a: &Args) -> crate::Result<Value> {
                 .await?;
             let now = reader.cache_stats();
             rows.push(json!({"ms": ms(t), "gets": super::report::gets(&io),
-                "bytes": super::report::bytes_read(&io), "io": io_json(&io), "total": r.total,
+                "bytes": super::report::bytes_read(&io), "retries": io.retries(), "throttled": io.retries() > 0,
+                "io": io_json(&io), "total": r.total,
                 "cache": cache_delta(&now, &seen)}));
             seen = now;
         }
@@ -110,7 +111,7 @@ async fn inner(a: &Args) -> crate::Result<Value> {
         return Ok(json!({
             "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms,
             "open": io_json(&open_io),
-            "open_gets": super::report::gets(&open_io), "open_bytes": super::report::bytes_read(&open_io),
+            "open_gets": super::report::gets(&open_io), "open_bytes": super::report::bytes_read(&open_io), "open_retries": open_io.retries(),
             "queries": rows, "open_cache": open_cache, "settings": settings,
             "stack": super::report::stack_info(),
             "peak_rss_bytes": peak_rss_bytes(),

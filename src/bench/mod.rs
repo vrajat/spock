@@ -88,9 +88,10 @@ pub struct Options {
     /// with local disk; G3). In `scale` and `inflight` warm mode it is a pre-warmed base that
     /// each reader process gets a copy of.
     pub warm_cache_dir: Option<PathBuf>,
-    /// Disk capacity (MiB) of that tier. A smaller budget makes the per-reader copies of
-    /// `scale` and `inflight` warm mode cheaper.
-    pub warm_cache_disk_mib: usize,
+    /// Disk capacity (MiB) of that tier. `None` is 2048 for the `warm` phase; in `scale` and
+    /// `inflight` warm mode it sizes the budget (and so each reader's copy) to the warmed
+    /// working set.
+    pub warm_cache_disk_mib: Option<usize>,
     /// Fresh child processes in the `get` phase.
     pub get_samples: usize,
     /// Segment counts of the `segments` phase.

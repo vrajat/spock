@@ -214,6 +214,18 @@ fn every_phase_writes_a_file_and_a_rerun_skips_them() {
             assert!(step["latency_ms"]["p99"].as_f64().unwrap() > 0.0);
             assert!(step["gets_per_s"].is_number() && step["bytes_per_s"].is_number());
             assert!(step.get("box_cpu_busy_fraction").is_some());
+            assert!(step["retries"].is_number() && step["throttled"].is_boolean());
+            if mode == "warm" {
+                assert!(step["warm_copy"]["bytes"].as_u64().unwrap() > 0, "{step}");
+                assert!(step["warm_copy"]["secs"].is_number());
+            } else {
+                assert!(step["warm_copy"].is_null());
+            }
+        }
+        if mode == "warm" {
+            let base = &scale["metrics"]["modes"]["warm"]["warm_base"];
+            assert!(base["disk_mib"].as_u64().unwrap() >= 16, "{base}");
+            assert_eq!(base["sized_to_working_set"], true);
         }
         assert!(
             goal(&scale, &format!("G18.{mode}.n2.qps"))["value"]

@@ -8,6 +8,18 @@ QPS runs: one row per rate, variant and phase (first wave of a fresh reader vs l
 Restart runs: one row per variant and cache state (populated = repeat of populating queries,
 populated-unseen = queries the populating process had not run). Run kinds are told apart by
 the file's `mode`; mixing kinds in one call prints one table per kind.
+
+Cache columns are per query (per request for qps): seg_* for the segments cache (memory hits,
+disk hits, misses, gap blocks) and meta_* for the metadata cache (memory, disk, misses), plus
+the dropped writes of both caches summed over the rows. Results from before the two-cache
+build (cache counters flat: memory_hits, disk_hits, ssd_*, fetched) are read as segments-only:
+memory = memory_hits + ssd_memory_hits, disk = disk_hits + ssd_disk_hits, misses = fetched;
+gap, metadata and dropped writes are blank. Missing fields are blank, never zero.
+
+Retries: `retries_per_q` is the mean number of requests the store retried per query; `throttled`
+counts the rows (steps), waves (qps) or queries (restart) in which any request was retried,
+and is blank for results written before retries were recorded. A nonzero value means the
+latencies include retry backoff.
 """
 import argparse
 import csv
@@ -34,13 +46,56 @@ def spread(groups):
     return {"rep_p50_min": min(p50s) if p50s else "", "rep_p50_max": max(p50s) if p50s else ""}
 
 
+def num(d, *keys):
+    """Sum of the keys present in dict d, or None when none is."""
+    vals = [d[k] for k in keys if isinstance(d, dict) and d.get(k) is not None]
+    return sum(vals) if vals else None
+
+
+def classes(cache):
+    """(segments, metadata, dropped) from a cache counter object of either shape.
+
+    Each class is {memory, disk, misses, gap} with None for a field the shape lacks."""
+    if not cache:
+        return None
+    if "segments" in cache:  # two-cache shape
+        def one(c):
+            return {"memory": num(c, "memory_hits"), "disk": num(c, "disk_hits"),
+                    "misses": num(c, "misses"), "gap": num(c, "gap_blocks")}
+        seg, meta = cache["segments"], cache.get("metadata") or {}
+        dropped = num(seg, "dropped_writes_channel", "dropped_writes_buffer")
+        md = num(meta, "dropped_writes_channel", "dropped_writes_buffer")
+        if md is not None:
+            dropped = (dropped or 0) + md
+        return one(seg), one(meta) if meta else None, dropped
+    # flat shape of builds before the two caches
+    seg = {"memory": num(cache, "memory_hits", "ssd_memory_hits"),
+           "disk": num(cache, "disk_hits", "ssd_disk_hits"),
+           "misses": num(cache, "fetched"), "gap": None}
+    return seg, None, None
+
+
 def cache_per_q(items, n):
-    """Mean block-cache counters per request over items that carry a `cache` delta."""
+    """Mean cache counters per request over items that carry a `cache` delta, and the dropped
+    writes summed. Blank when no item has the field."""
+    parsed = [c for c in (classes(i.get("cache")) for i in items) if c]
     out = {}
-    for key in ("memory_hits", "disk_hits", "ssd_hits", "fetched"):
-        vals = [i["cache"][key] for i in items if i.get("cache")]
-        out[f"cache_{key}_per_q"] = round(sum(vals) / n, 3) if vals else ""
+    for prefix, idx, fields in (("seg", 0, ("memory", "disk", "misses", "gap")),
+                                ("meta", 1, ("memory", "disk", "misses"))):
+        for f in fields:
+            vals = [p[idx][f] for p in parsed if p[idx] and p[idx][f] is not None]
+            out[f"{prefix}_{f}_per_q"] = round(sum(vals) / n, 3) if vals and n else ""
+    drops = [p[2] for p in parsed if p[2] is not None]
+    out["dropped_writes"] = sum(drops) if drops else ""
     return out
+
+
+def retry_cols(items, n):
+    """retries_per_q and the number of items with a retried request, over dicts with `retries`."""
+    vals = [i["retries"] for i in items if i.get("retries") is not None]
+    if not vals or not n:
+        return {"retries_per_q": "", "throttled": ""}
+    return {"retries_per_q": round(sum(vals) / n, 3), "throttled": sum(1 for v in vals if v > 0)}
 
 
 def open_cols(opens):
@@ -95,6 +150,8 @@ def steps(run, name):
                 **spread({rep: [r["query"]["ms"] for r in rows if r["rep"] == rep]
                           for rep in {r["rep"] for r in rows}}),
                 **cache_per_q([{"cache": r["cache"]} for r in rows if r.get("cache")], len(rows)),
+                **retry_cols([r["query"] for r in rows], len(rows)),
+                "refresh_retries_per_step": retry_cols([r["refresh"] for r in rows], len(rows))["retries_per_q"],
                 **open_cols(opens),
             }
 
@@ -122,6 +179,7 @@ def qps(run, name):
                     "gets_per_q": round(sum(w["gets"] for w in waves) / len(lat), 3),
                     "bytes_per_q": round(sum(w["bytes_read"] for w in waves) / len(lat)),
                     **cache_per_q(waves, len(lat)),
+                    **retry_cols(waves, len(lat)),
                     **open_cols(opens),
                 }
 
@@ -141,6 +199,7 @@ def restart(run, name):
                 "first_query_gets": mean([q["gets"] for q in fq]),
                 "first_query_bytes": mean([q["bytes"] for q in fq]),
                 **cache_per_q([q for q in fq], len(fq)),
+                **retry_cols(fq, len(fq)),
             }
 
 

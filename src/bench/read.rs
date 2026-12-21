@@ -209,7 +209,7 @@ pub async fn warm_run(
         cache: super::scale::cache_config(
             opts.warm_cache_mib,
             opts.warm_cache_dir.as_deref(),
-            opts.warm_cache_disk_mib,
+            opts.warm_cache_disk_mib.unwrap_or(2048),
         ),
         ..ReaderConfig::default()
     };
