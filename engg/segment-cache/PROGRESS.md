@@ -1,8 +1,46 @@
 # Segment cache progress
 
-## 2026-12-21 handoff
+Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
-Handoff branch `site-minio-segment-cache-bench`. It includes the SSD metadata and deletion-vector cache, the `livebench` subcommand, the reusable runner, and the smoke results below. The public page marks the W1M comparison as pending. [Public experiment page](../../website/docs/segment-cache.md)
+## 2026-12-21 review, site-minio-segment-cache-bench@1c9c103
+
+Manager review of the handoff below, before the rework. Tests: `cargo test --features bench,server --test cold` passed 11/11.
+
+### Architecture
+
+- Keep: the SSD cache for Iceberg metadata, deletion vectors and segment footers. It turns a restart on an unchanged snapshot into 1 root GET instead of 26. Object names are UUIDs (`catalog.rs`, `snapshot.rs`, `writer.rs`), so caching by URL is safe.
+- Whole-segment fill does not fit the workload. W1M merges to one segment of about 1 GB and a cold query reads about 480 KiB of it. The 4 MiB (or 32 MiB) cutoff never covers the segments that hold the query bytes, and fetching them whole would be about 2,000x the bytes a query needs.
+- Disk reuse of segment bytes already existed: `BlockCache` has a disk tier (`the_disk_cache_serves_a_new_reader`). The new cache added a bound and whole-file prefetch, but as a second parallel cache. With both enabled, segment bytes land on disk twice.
+- A Foyer hit bypassed the 256 MiB RAM block cache (`directory.rs` `BlobHandle::fetch`), and nothing promoted it into RAM. Each hot read built a key string, copied into a new `Vec`, and may read a 64 KiB chunk for a 2 KiB posting. Likely cause of the SSD reader being slightly slower in the QPS sweep (8 segments: p50 29.8 vs 25.8 ms at 12 QPS). Not verified.
+- Fill ran on the refresh path and `insert` waited on `storage().wait()`, which waits for every pending write in the cache. This added 35 to 85 ms to open. The fill budget was per open, and an evicted segment was never refilled, so a long-running reader could fall back to range reads for its whole view.
+- Smaller: a cached suffix too short for meta and hotcache re-downloaded the whole object; crash recovery of Foyer is untested; the refresh assertion in `caches_follow_the_root_and_apply_each_snapshots_deletes` compared a reader with the RAM metadata cache to one without.
+
+### Benchmarks
+
+- The write matrix used a debug build, and the QPS sweep did not record its profile.
+- The baseline mixed two effects. "Ordinary" was the RAM block cache. "SSD" was prefetch plus disk. Zero query GETs came from prefetch, since the 3 MB corpus fit in RAM. No run had the existing `BlockCache` disk tier as a baseline.
+- A fixed 35 ms per request against local MinIO makes bytes free, so the 3 MB vs 47 KB open read was underpriced.
+- One run of 24 queries per cell: p95 is about the second-highest sample. Means mixed first-pass misses with steady state.
+- The QPS sweep warmed both readers before timing and both made zero GETs, so it could only measure hit-path overhead.
+- Open order was fixed (ordinary first). Integrity probes warmed both readers outside the timed steps.
+
+### Insights
+
+- "SSD cut query GETs from 72 to 0" is true but is prefetch, not disk.
+- The restart result (1 GET open) is the strongest one and should be measured on S3 against the 193 ms G1 open.
+- Under writes, refresh is the bottleneck: 162 refresh GETs with or without the cache, about 13.5 GETs and 7 to 8 serial rounds per commit, p95 260 to 300 ms at 35 ms per request. A reader cache cannot help, since new files are always misses. Fewer rounds per snapshot, or a writer that fills the cache on commit, can.
+- With everything in RAM, the cache path costs a little on hits.
+
+### Planned changes
+
+1. Read order RAM block cache, then Foyer, then object store; promote Foyer hits into RAM.
+2. Foyer as the bounded disk tier under `BlockCache`, filled per block on a miss, so large segments benefit.
+3. Whole-segment prefetch only for small segments, off the refresh path.
+4. Benchmarks: release build, latency and bandwidth emulation, baselines RAM-only, `BlockCache` file disk tier and Foyer tier, alternating order, repeats, first pass reported apart from steady state, W1M.
+
+## 2026-12-21 handoff, site-minio-segment-cache-bench@1c9c103
+
+The parts of this entry on whole-segment caching and its benchmarks are qualified by the review above. It includes the SSD metadata and deletion-vector cache, the `livebench` subcommand, the reusable runner, and the smoke results below. The public page marks the W1M comparison as pending. [Public experiment page](../../website/docs/segment-cache.md)
 
 ### Verified
 
