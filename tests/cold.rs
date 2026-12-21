@@ -45,10 +45,10 @@ fn wide_docs(prefix: &str, n: usize) -> Vec<Doc> {
         .collect()
 }
 
-/// A fixture whose segments are wide-vocabulary docs, with a DV on each.
+/// A fixture whose segments are wide-vocabulary docs, with a native delete file on each.
 async fn wide_fixture() -> Fixture {
     let mut f = Fixture::build(&[], None).await;
-    let mut dvs = std::collections::BTreeMap::new();
+    let mut deletes = std::collections::BTreeMap::new();
     for n in 0..3 {
         let seg = write_segment(&f.index, wide_docs(&format!("x{n}"), 4_000)).await;
         SnapshotBuilder::new(&f.catalog, &f.index)
@@ -64,13 +64,13 @@ async fn wide_fixture() -> Fixture {
         .into_iter()
         .map(u64::from)
         .collect();
-        dvs.insert(seg.file.file_path().to_string(), bits);
+        deletes.insert(seg.file.file_path().to_string(), bits);
         f.segs.push(seg);
     }
     SnapshotBuilder::new(&f.catalog, &f.index)
         .await
         .unwrap()
-        .overwrite(vec![], dvs, &batch(4))
+        .overwrite(vec![], deletes, &batch(4))
         .await
         .unwrap();
     f

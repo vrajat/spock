@@ -1,4 +1,4 @@
-//! Block cache for segment and DV objects: a memory LRU with a byte budget, and optionally a
+//! Block cache for segment and delete objects: a memory LRU with a byte budget, and optionally a
 //! disk directory. Objects are immutable, so entries never go stale.
 //!
 //! Reads split into blocks of [`BLOCK`] bytes keyed by (object URL, block). Missing blocks of one

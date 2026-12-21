@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
-use crate::format::dv;
+use crate::format::deletes::{self, DeleteData};
 use crate::format::schema::{
     self, ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
 };
@@ -56,22 +56,22 @@ impl Default for ReaderConfig {
     }
 }
 
-/// The location of a DV blob: it identifies the DV, since DV files are immutable.
+/// The location of a delete blob: path and range identify the immutable native `.del` file.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct DvKey {
+struct DeleteKey {
     path: String,
     offset: i64,
     len: i64,
 }
 
-/// What views of one reader share: the catalog, the cache, and the open segments and DVs.
+/// What views of one reader share: the catalog, cache, open segments and native delete files.
 struct Shared {
     catalog: SpockCatalog,
     index: IndexRef,
     config: ReaderConfig,
     cache: Arc<BlockCache>,
     segments: Mutex<HashMap<String, Arc<OpenSegment>>>,
-    dvs: Mutex<HashMap<DvKey, Arc<RoaringTreemap>>>,
+    deletes: Mutex<HashMap<DeleteKey, Arc<DeleteData>>>,
 }
 
 /// One immutable snapshot of an index, ready to query. A request pins the view it starts on.
@@ -198,7 +198,7 @@ impl Reader {
             config,
             cache,
             segments: Mutex::default(),
-            dvs: Mutex::default(),
+            deletes: Mutex::default(),
         });
         let view = shared.open_head().await?;
         Ok(Reader {
@@ -385,16 +385,16 @@ impl Shared {
             .count_rounds(2, live_segments_at(table, snapshot))
             .await?;
 
-        // Round 5: the suffix of each new segment and each new DV. Segments and DVs that are
-        // already open are cloned now, so a concurrent prune cannot drop them under us.
+        // Round 5: the suffix of each new segment and each new native delete file. Open objects
+        // are cloned now, so a concurrent prune cannot drop them under us.
         let mut held: HashMap<String, Arc<OpenSegment>> = HashMap::new();
-        let mut held_dvs: HashMap<DvKey, Arc<RoaringTreemap>> = HashMap::new();
+        let mut held_deletes: HashMap<DeleteKey, Arc<DeleteData>> = HashMap::new();
         let mut new_segments = vec![];
-        let mut new_dvs = vec![];
-        let dv_keys: Vec<Option<DvKey>> = live
+        let mut new_deletes = vec![];
+        let delete_keys: Vec<Option<DeleteKey>> = live
             .iter()
             .map(|s| {
-                s.dv.as_ref().map(|d| DvKey {
+                s.delete.as_ref().map(|d| DeleteKey {
                     path: d.path.clone(),
                     offset: d.offset,
                     len: d.len,
@@ -403,8 +403,8 @@ impl Shared {
             .collect();
         {
             let known = self.segments.lock().unwrap();
-            let known_dvs = self.dvs.lock().unwrap();
-            for (s, key) in live.iter().zip(&dv_keys) {
+            let known_deletes = self.deletes.lock().unwrap();
+            for (s, key) in live.iter().zip(&delete_keys) {
                 match known.get(&s.path) {
                     Some(seg) => {
                         held.insert(s.path.clone(), seg.clone());
@@ -412,11 +412,11 @@ impl Shared {
                     None => new_segments.push(s),
                 }
                 let Some(key) = key else { continue };
-                match known_dvs.get(key) {
-                    Some(dv) => {
-                        held_dvs.insert(key.clone(), dv.clone());
+                match known_deletes.get(key) {
+                    Some(delete) => {
+                        held_deletes.insert(key.clone(), delete.clone());
                     }
-                    None => new_dvs.push(key.clone()),
+                    None => new_deletes.push(key.clone()),
                 }
             }
         }
@@ -424,10 +424,10 @@ impl Shared {
         let fetch = async {
             futures::try_join!(
                 suffixes,
-                try_join_all(new_dvs.iter().map(|k| self.read_dv(k)))
+                try_join_all(new_deletes.iter().map(|k| self.read_delete(k)))
             )
         };
-        let (heads, dvs) = counters.count_rounds(1, fetch).await?;
+        let (heads, deletes) = counters.count_rounds(1, fetch).await?;
         {
             let mut known = self.segments.lock().unwrap();
             for seg in heads {
@@ -435,30 +435,28 @@ impl Shared {
                 known.insert(seg.url.to_string(), seg.clone());
                 held.insert(seg.url.to_string(), seg);
             }
-            let mut known = self.dvs.lock().unwrap();
-            for (k, dv) in new_dvs.into_iter().zip(dvs) {
-                let dv = Arc::new(dv);
-                known.insert(k.clone(), dv.clone());
-                held_dvs.insert(k, dv);
+            let mut known = self.deletes.lock().unwrap();
+            for (k, delete) in new_deletes.into_iter().zip(deletes) {
+                let delete = Arc::new(delete);
+                known.insert(k.clone(), delete.clone());
+                held_deletes.insert(k, delete);
             }
         }
 
         let mut inputs = vec![];
-        for (s, key) in live.iter().zip(&dv_keys) {
+        for (s, key) in live.iter().zip(&delete_keys) {
             let segment = held
                 .get(&s.path)
                 .cloned()
                 .ok_or_else(|| Error::Invalid(format!("{} was not opened", s.path)))?;
-            let deleted = match key {
-                Some(k) => Some(
-                    held_dvs
-                        .get(k)
-                        .cloned()
-                        .ok_or_else(|| Error::Invalid(format!("DV {} was not read", k.path)))?,
-                ),
-                None => None,
-            };
-            inputs.push(SegmentInput { segment, deleted });
+            let delete =
+                match key {
+                    Some(k) => Some(held_deletes.get(k).cloned().ok_or_else(|| {
+                        Error::Invalid(format!("delete {} was not read", k.path))
+                    })?),
+                    None => None,
+                };
+            inputs.push(SegmentInput { segment, delete });
         }
         inputs.sort_by(|a, b| a.segment.url.cmp(&b.segment.url));
         let searcher = self.build_searcher(&inputs).await?;
@@ -491,8 +489,8 @@ impl Shared {
         })
     }
 
-    async fn read_dv(&self, k: &DvKey) -> Result<RoaringTreemap> {
-        dv::read(self.index.store(), &k.path, k.offset, k.len)
+    async fn read_delete(&self, k: &DeleteKey) -> Result<DeleteData> {
+        deletes::read(self.index.store(), &k.path, k.offset, k.len, None)
             .await
             .map_err(missing)
     }
@@ -531,13 +529,13 @@ impl Shared {
         Ok(Some(searcher))
     }
 
-    /// Drops open segments and DVs that no view holds any more.
+    /// Drops open segments and delete files that no view holds any more.
     fn prune(&self) {
         self.segments
             .lock()
             .unwrap()
             .retain(|_, s| Arc::strong_count(s) > 1);
-        self.dvs
+        self.deletes
             .lock()
             .unwrap()
             .retain(|_, d| Arc::strong_count(d) > 1);

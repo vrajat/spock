@@ -20,7 +20,7 @@ Full-text search indexes that live only on object storage, loaded in batches and
 | Quickwit splits: Tantivy on object storage with a hotcache and async warm-up | Read all open-time bytes in one range; warm each query's terms, postings and docs in parallel rounds |
 | sql.js-httpvfs: SQLite FTS over HTTP range reads | Headline metric: bytes and round trips per query |
 | turbopuffer: namespaces on object storage | Reference cold query: 3–4 object-storage round trips, often ~400 ms; warm BM25 at 1M docs, p50 13 ms |
-| Iceberg v3 deletion vectors | Deletes as bitmaps over row positions, which map one-to-one onto Tantivy doc ids |
+| Iceberg v3 deletion vectors and Puffin files | Immutable, snapshot-associated deletes; spock stores native Tantivy `.del` payloads rather than Iceberg-standard deletion-vector blobs |
 
 ## Roles and workers
 
@@ -99,7 +99,7 @@ Note on G2: a query reads every segment in each of its 3 rounds, so GETs grow wi
 |---|---|---|
 | G14 | Merge to one segment after the 10% batch: wall time, bytes read and written | measured |
 | G15 | Cold and warm query latency vs segment count (1, 2, 5, 10) | measured |
-| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs and 100% up to ties, also when merged segments had DVs (the merge makes their token totals exact; Tantivy would estimate them from quantized fieldnorms) |
+| G16 | Parity with a single in-memory Tantivy index over the same docs: 200 queries, top 10 | Initial load: 100% up to ties. After change batches: mean overlap ≥ 0.9 against an index of the live docs only (BM25 statistics count deleted docs until a merge, so scores equal one index of the same docs with the same deletes); after a merge: the same matching docs and 100% up to ties, also when merged segments had native delete files (the merge makes their token totals exact; Tantivy would estimate them from quantized fieldnorms) |
 | G17 | Readers during 20 loads and merges: errors, mixed-version results | 0, 0 |
 | G18 | Two data points on reads. How much one reader on one machine can do: one process with 1, 2, 4, ... queries in flight until throughput stops growing (queries/s, latency, request rate, what saturates). Whether more independent reader processes scale against the same index (1–16 processes). Both from S3 and warm | measured. A POC check on one box, so warm throughput is bounded by the box's CPUs |
 

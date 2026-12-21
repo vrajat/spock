@@ -9,12 +9,12 @@ Design for PRD.md. Ids (G#, FR#, AC#) refer to it.
 | Index | One Iceberg v3 table under `<root-url>/<namespace>/<index>/`. No catalog service: `metadata/root.json` names the current metadata file, so the index is just an S3 prefix |
 | Namespace | A prefix that groups indexes (a tenant, an app). It has no metadata of its own |
 | Segment | One Tantivy segment = one Iceberg data file: a Puffin file whose blobs are the segment's files, a segment meta and a hotcache. Puffin because a data file must be one object in an Iceberg file format, and Puffin is the only one that holds arbitrary blobs with a range-readable footer |
-| Deletes | Iceberg v3 deletion vectors on the segment's data file (v3 stores DVs in Puffin files); DV position = Tantivy doc id |
+| Deletes | Complete native Tantivy `.del` bytes, footer included, in `spock-tantivy-delete-v1` blobs in `*.del.puffin`; Iceberg `PositionDeletes` entries associate each blob with its segment's data file |
 | Documents | Stored in the segment's doc store (`_source`); no Parquet |
 | Commit | Write `metadata/<uuid>.metadata.json`, then CAS `root.json` (S3 `If-Match`; on local fs, a lock file plus compare and rename). Winning the CAS is the commit |
-| Reader | A read-only Tantivy `Directory` over the snapshot: segment files map to Puffin blob ranges; `meta.json` and `.del` files are built in memory from Iceberg metadata. One `Searcher` spans all segments, so BM25 statistics cover the snapshot |
-| Cold reads | Open in 5 rounds: root → metadata → manifest list → manifests → segment suffixes (footer + hotcache) and DVs. Query: three async rounds (term blocks, postings, docs) |
-| Writer | Two passes over the batch; resolve ids against the head; one new segment per batch; DVs for replaced and deleted docs |
+| Reader | A read-only Tantivy `Directory` over the snapshot: segment files map to Puffin blob ranges; `meta.json` is built from Iceberg metadata and `.del` files expose the stored bytes directly. One `Searcher` spans all segments, so BM25 statistics cover the snapshot |
+| Cold reads | Open in 5 rounds: root → metadata → manifest list → manifests → segment suffixes (footer + hotcache) and native delete blobs. Query: three async rounds (term blocks, postings, docs) |
+| Writer | Two passes over the batch; resolve ids against the head; one new segment per batch; native delete files for replaced and deleted docs |
 | Maintainer | Tantivy merge of chosen segments, committed as a Replace snapshot; expire through the crate; gc by reachability plus grace |
 | IO | One counted opendal store per root (fs, S3); iceberg's `FileIO` runs on it through a spock `StorageFactory` |
 
@@ -29,7 +29,7 @@ Java Iceberg's file-based (Hadoop) tables cannot read this layout. That is accep
 | `tantivy-common` | 0.27.0 | `BitSet` for `.del` files |
 | `lru` | current | Block cache LRU |
 | `opendal` | 0.58 (`services-fs`, `services-s3`) | Range reads, conditional PUT (`if_match`, `if_not_exists`), delimited list, delete |
-| `roaring`, `crc32fast` | 0.11, 1 | Deletion vector bitmaps and framing |
+| `roaring`, `crc32fast` | 0.11, 1 | Roaring bitmaps for resolved in-memory deletes where needed; `crc32fast` validates Tantivy `.del` footers where used |
 | `tokio`, `futures`, `serde_json`, `uuid`, `clap`, `flate2`, `arc-swap` | current | Runtime, CLI, input |
 | `axum` | current, feature `server` only | OpenSearch HTTP |
 
@@ -46,17 +46,17 @@ Two spikes ran against local warehouses; the code is outside the repo. Each line
 | 3 | Optimistic commit | Two committers on one base: one wins, one gets a conflict and can rebase | CAS on the metadata pointer |
 | 4 | Expire snapshots | Metadata only (15 → 2 snapshots); files stay | `Transaction::expire_snapshots()` |
 | 5 | Puffin data files | A Puffin file with `content = Data`, `file_format = Puffin` is planned like any data file | `DataFileBuilder`, `scan().plan_files()` |
-| 6 | Deletion vectors | A spec-framed `deletion-vector-v1` blob in a Puffin file is attached to its data file by planning, with `content_offset` and `content_size_in_bytes` | `FileScanTask::deletes()` |
+| 6 | Previous design: deletion vectors | A spec-framed `deletion-vector-v1` blob in a Puffin file was attached to its data file by planning, with `content_offset` and `content_size_in_bytes` | `FileScanTask::deletes()` |
 | 7 | Tantivy over Puffin blobs | Two segments from two Puffin files open as one index through a read-only `Directory` with an in-memory `meta.json`; `num_docs` = 9,450 as expected | `Index::open(dir)`, `ReloadPolicy::Manual` |
-| 8 | DV → Tantivy deletes | A `.del` file built from the DV (`write_alive_bitset` through `ManagedDirectory` over `RamDirectory`, for Tantivy's footer) hides deleted docs: 50 deleted ids found 0 times; 50 upserted ids found exactly once | `SegmentMeta.deletes` in `meta.json` |
+| 8 | Previous design: DV → Tantivy deletes | A `.del` file built from the DV (`write_alive_bitset` through `ManagedDirectory` over `RamDirectory`, for Tantivy's footer) hid deleted docs: 50 deleted ids found 0 times; 50 upserted ids found exactly once. Native `.del` payloads now replace this conversion | `SegmentMeta.deletes` in `meta.json` |
 | 9 | Global BM25 | One `Searcher` over all segments; per-file indexes with summed statistics also matched a single index exactly | `Searcher`, `Bm25StatisticsProvider` |
 | 10 | Cold reads, W1M sample, 2 segments, no hotcache | Open: 55 range reads, 138 KB. First query: term blocks 20 reads, postings 1, sync search 1, docs 4. Warm repeat: 0 | counted range reads |
-| 11 | Hotcache | The open-time ranges are 50 ranges, 4 KB. Seeding them, a reopen made only 5 reads (2 footers, 2 segment metas, 1 DV) | — |
+| 11 | Hotcache, previous design | The open-time ranges were 50 ranges, 4 KB. Seeding them, a reopen made only 5 reads (2 footers, 2 segment metas, 1 DV) | — |
 | 12 | Merge order | Merging a batch's flushed segments does not keep insertion order (7 flushes → 1 segment, ids out of order) | — |
 
 Consequences:
-- No external row mapping may rely on doc order (#12). spock maps nothing outside the segment: DV positions come from Tantivy doc ids directly.
-- The crate's DV codec is private, so spock writes and reads the DV framing itself (#6, #8).
+- No external row mapping may rely on doc order (#12). spock maps nothing outside the segment: positions in the native Tantivy alive bitset come from Tantivy doc ids directly.
+- The previous spike's DV framing and conversion (#6, #8) are not part of the storage format. `format::deletes` builds, reads and validates complete native Tantivy `.del` files instead.
 - `FileIO` has no `list`, so gc and namespace listing go through opendal.
 - **Conditional writes in opendal 0.58** (checked in source and against MinIO; the run on real S3 waits for the P2.5 EC2 box):
   - The `s3` service supports `write_with_if_match` (it sends `If-Match` on PUT) and `write_with_if_not_exists`.
@@ -85,8 +85,8 @@ src/
   format/
     schema.rs         Tantivy schema, analyzer, document type
     segment.rs        build a segment; Puffin file with segment meta and hotcache
-    puffin.rs         Puffin writer (streaming) and footer reader, shared by segment and DV files
-    dv.rs             DV framing, *.dv.puffin files and their delete-file entries
+    puffin.rs         Puffin writer (streaming) and footer reader, shared by segment and delete files
+    deletes.rs        native Tantivy .del files, *.del.puffin blobs and their delete-file entries
   table/
     snapshot.rs       append / overwrite / replace snapshot builders
   index/
@@ -127,7 +127,7 @@ docs/
         <uuid>-m{0,1}.avro           data and delete manifests
       data/
         <uuid>.seg.puffin            one Tantivy segment
-        <uuid>.dv.puffin             deletion vectors of one commit
+        <uuid>.del.puffin            native delete files of one Overwrite
 ```
 
 - **Namespace:** only a prefix.
@@ -138,9 +138,9 @@ docs/
   - Library: `Root::open(url)?.namespace(ns)?.index(name)?` → `IndexRef`, which the roles take.
 - **Table:** format v3, unpartitioned. Schema `id`, `title`, `body`, `url` (strings) describes the documents; nothing reads segments through it.
 - **Table properties:** `spock.format=1`, `spock.analyzer=default-v1`, `spock.last-batch-id`.
-- A reader refuses a `spock.format` other than `1` (`Unsupported`); a missing one means 1.
-- **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`, and the standard totals `added-data-files` (segments this snapshot adds), `total-records` (docs in the live data files, deleted ones included) and `total-delete-files` (live DV entries).
-- **Manifest lists carry no dead manifests:** a snapshot's list leaves out a manifest with no live (Added or Existing) entry. A Replace or reclaim that would rewrite a manifest into all-Deleted entries writes none, and a delete manifest that loses its last DV is dropped the same way. Old snapshots keep their own lists, so expire and gc reachability are unchanged.
+- A reader refuses a `spock.format` other than `1` (`Unsupported`); a missing one means 1. This POC replaces the delete representation without a migration or dual-format compatibility layer.
+- **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`, and the standard totals `added-data-files` (segments this snapshot adds), `total-records` (docs in the live data files, deleted ones included) and `total-delete-files` (live native delete entries).
+- **Manifest lists carry no dead manifests:** a snapshot's list leaves out a manifest with no live (Added or Existing) entry. A Replace or reclaim that would rewrite a manifest into all-Deleted entries writes none, and a delete manifest that loses its last native delete entry is dropped the same way. Old snapshots keep their own lists, so expire and gc reachability are unchanged.
 
 ### Segment file (`*.seg.puffin`)
 
@@ -157,14 +157,14 @@ docs/
 - **Data file entry:** `content = Data`, `file_format = Puffin`, `record_count = max_doc`; `split_offsets = [offset of the spock-segment-meta-v1 blob]`, so the first read is exactly the suffix.
 - **First read:** one suffix GET of `first_read` bytes (default 1 MiB) gets the footer, meta and hotcache. If they are larger, a second GET reads the rest.
 
-### Deletion vectors (`*.dv.puffin`)
+### Native Tantivy delete files (`*.del.puffin`)
 
-- One blob per touched segment, type `deletion-vector-v1`, properties `referenced-data-file` and `cardinality`.
-- Framing per the Iceberg spec: big-endian length, magic `D1 D3 39 64`, portable 64-bit roaring bitmap, big-endian CRC-32.
-- **Entry:** `content = PositionDeletes`, `file_format = Puffin`, `referenced_data_file`, `content_offset`, `content_size_in_bytes`, `record_count` = cardinality.
-- **One DV per segment per snapshot:** a new DV is the union with the old one, and the old entry is removed in the same snapshot.
-- Blob `fields = [2147483645]` (`_pos`), `snapshot-id` / `sequence-number` -1. One `*.dv.puffin` per Overwrite holds the DVs of every segment that Overwrite touches; untouched segments keep their entries, which point into older DV files.
-- Byte layout identical to iceberg-rust's `frame_dv_blob` and Iceberg Java; keys are written in sorted order.
+- One blob per touched segment, type `spock-tantivy-delete-v1`, properties `referenced-data-file` and `cardinality` (the deleted-document count). The payload is the complete bytes of Tantivy's `<segment>.<opstamp>.del` file, including its footer; there is no Iceberg DV framing or second bitmap encoding.
+- **Entry:** `content = PositionDeletes`, `file_format = Puffin`, `referenced_data_file`, `content_offset`, `content_size_in_bytes`, `record_count` = cardinality. These fields retain Iceberg's immutable addressing and Spock's planning information.
+- **Not an Iceberg deletion vector:** the custom blob is not `deletion-vector-v1`, despite the `PositionDeletes` entry and Puffin container. External engines must not interpret it as an Iceberg-standard deletion vector; other engines already cannot query Spock's custom Tantivy segment blobs.
+- **One delete file per segment per snapshot:** an Overwrite unions new deletes with the current alive set, writes a replacement native `.del` blob for each touched segment, and removes each old entry in the same snapshot. Untouched segments keep their entries, which point into older `*.del.puffin` files.
+- One `*.del.puffin` per Overwrite holds the native delete blobs of every segment that Overwrite touches. `format::deletes` builds, reads and validates the payloads; `DeleteRef` records a segment's current delete reference and is exposed as `LiveSegment.delete`.
+- Old `deletion-vector-v1` snapshots are not migrated or read; this POC has no backward-compatibility requirement.
 
 ## Commit protocol (`catalog/`)
 
@@ -196,8 +196,8 @@ docs/
 
 **spock snapshots (`table/snapshot.rs`)** are built by hand (spike #2) and committed with Commit:
 - Append: keep the base's manifests; add one data manifest (`metadata/<uuid>-m<n>.avro`) with the new segments as `Added`.
-- Overwrite(segments, new deletes per segment): for each touched segment, the new DV is the union with its current one. Write one `*.dv.puffin` and one rewritten delete manifest: untouched DVs `Existing`, replaced DVs `Deleted`, union DVs `Added`. Data manifests are reused. A P1.6 rebase calls it again on a new head.
-- Replace(merged → the DV each was merged with, segment): refuse with `Stale` if a merged segment is gone or its current DV differs from the one given. Otherwise rewrite each touched data manifest (kept segments `Existing` with their original sequence numbers and first row ids; merged segments `Deleted`), drop the merged segments' DVs the same way, and add the merged segment as `Added`.
+- Overwrite(segments, new deletes per segment): for each touched segment, union the new deletes with the current alive set and write a replacement native `.del` file. Write one `*.del.puffin` and one rewritten delete manifest: untouched delete entries `Existing`, replaced entries `Deleted`, union replacements `Added`. Data manifests are reused. A P1.6 rebase calls it again on a new head.
+- Replace(merged → the `DeleteRef` each was merged with, segment): refuse with `Stale` if a merged segment is gone or its current `LiveSegment.delete` differs from the reference given. Otherwise rewrite each touched data manifest (kept segments `Existing` with their original sequence numbers and first row ids; merged segments `Deleted`), drop the merged segments' delete entries the same way, and add the merged segment as `Added`.
 - Each sets `first_row_id = next_row_id` and `added_rows` = new segment docs. A Replace gives the merged segment's docs fresh row ids: a Tantivy segment cannot hold a `_row_id` column, so lineage is not kept across merges. Nothing in spock reads `_row_id` (identity is `_id`); `next_row_id` grows by the merged doc count per merge.
 - `spock.segments` = live data files after the snapshot.
 
@@ -207,11 +207,11 @@ docs/
 2. **Head:** read root and metadata, then open a view and check that it names the same metadata location (re-read if not); resolve and commit both use this base. Refuse `batch_id ≤ spock.last-batch-id` unless forced (FR8): `Invalid` on the first attempt, `LostRace` (exit 3) after a conflict.
 3. **Resolve:** open the head as a view. For each id in the plan, look up `_id` in every segment (`get_async` rounds, ids sorted) → per segment, the doc ids to delete. Skipped when the index is empty.
 4. **Build (pass 2):** stream the batch again and add only each id's last upsert to a Tantivy `IndexWriter` in a temp dir (`heap_mib`, default 256, minimum 46, one thread). 16 MiB is reserved for fixed overhead. Half of the rest is Tantivy's indexing arena; the other half caps the estimated bytes of queued docs (2 × text), because Tantivy's queue of up to 10,000 pending docs is outside its own budget, so the build commits when that cap is reached. Indexing uses `NoMergePolicy`; the flushed segments are then merged in rounds of at most 10 until one remains, so merge memory does not grow with the segment count. Finally the build records the hotcache by opening the segment through a recording directory.
-5. **Upload:** `data/<uuid>.seg.puffin` (multipart). Write `data/<uuid>.dv.puffin` with the union DVs.
+5. **Upload:** `data/<uuid>.seg.puffin` (multipart). Write `data/<uuid>.del.puffin` with replacement native `.del` blobs containing the union of old and new deletes.
 6. **Commit** an Append (segment, no deletes) or an Overwrite (any deletes, or no segment). A delete-only or empty batch commits an empty Overwrite, which advances `spock.last-batch-id`.
 7. **On `Conflict` or `Stale`** (a merge removed a resolved segment): go back to step 2, at most `max_attempts` (32) times, then `Conflict`.
    - If its last batch id is now ≥ ours unless forced, exit with code 3 ("lost race").
-   - Otherwise repeat steps 3, 5 (DVs only) and 6; the new segment is reused.
+   - Otherwise repeat steps 3, 5 (native delete files only) and 6; the new segment is reused.
 8. **On any other commit error:** read the root again. If the head's metadata holds this attempt's snapshot id, the commit won (success). If the root did not move, wait `RECHECK_DELAY` (1 s) and read it once more, because a timed-out conditional PUT can land late; if it still has not moved, the error stands. Otherwise go to the conflict step. The merge's Replace commit settles the same way (`table/settle.rs`). Residual case: a PUT that lands after the second read. The writer then reports an error for an applied batch, and a rerun is refused as `Invalid` by the batch id (`--force` skips the check).
 9. Files of a failed or lost run are orphans for `gc`.
 
@@ -221,15 +221,15 @@ Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the reso
 
 **Open a view** of the head or of a snapshot id. Each operation pins one view for its whole run: a CLI run, a library `Reader::open`, or one server refresh.
 1. Round 1: GET `root.json`. Round 2: GET the metadata it names. The table must have `spock.analyzer = default-v1`; another value or none is `Invalid`.
-2. Round 3: the manifest list. Round 4: the manifests, in parallel. Read the manifest entries directly, not through `plan_files`, because `FileScanTask` drops `split_offsets` → segment path, size, suffix start, DV range.
-3. Round 5: a range GET per segment from `split_offsets[0]` to the end (`first_read` bytes when absent), and a range GET per DV blob, all in parallel.
+2. Round 3: the manifest list. Round 4: the manifests, in parallel. Read the manifest entries directly, not through `plan_files`, because `FileScanTask` drops `split_offsets` → segment path, size, suffix start, native delete range.
+3. Round 5: a range GET per segment from `split_offsets[0]` to the end (`first_read` bytes when absent), and a range GET per native `.del` blob, all in parallel. Cache the immutable delete bytes; do not construct an alive set while opening the reader.
 4. `SnapshotDirectory`:
-   - `meta.json` lists every segment, with `deletes = {num_deleted_docs, opstamp}` where a DV exists;
-   - `<seg>.<opstamp>.del` comes from the DV;
+   - `meta.json` lists every segment, with `deletes = {num_deleted_docs, opstamp}` where `LiveSegment.delete` contains a `DeleteRef`;
+   - `<seg>.<opstamp>.del` serves the referenced stored bytes directly, without conversion;
    - every other path is a blob range in its segment file.
    - Writes are errors; the lock is a no-op; `watch` is empty.
 5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher. `Index::open` runs on `spawn_blocking`.
-- BM25 statistics (doc count, doc freq, token totals) count docs a DV deletes until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes. After a merge they equal an index of the live docs only, including when the merged segments had deletes: the merge makes the token totals exact (see Maintainer, merge). One residue: the per-block maximum scores in the postings skip data of such a merged segment use Tantivy's estimated average field length, so a block's bound can be slightly low and block-WAND could in principle skip a doc that belongs in the top k; scores and the matching docs are unaffected, and W1M parity after a merge with DVs is 100% up to ties.
+- BM25 statistics (doc count, doc freq, token totals) count docs a native delete file hides until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes. After a merge they equal an index of the live docs only, including when the merged segments had deletes: the merge makes the token totals exact (see Maintainer, merge). One residue: the per-block maximum scores in the postings skip data of such a merged segment use Tantivy's estimated average field length, so a block's bound can be slightly low and block-WAND could in principle skip a doc that belongs in the top k; scores and the matching docs are unaffected, and W1M parity after a merge with delete files is 100% up to ties.
 
 A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2).
 
@@ -244,14 +244,14 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 **Get by id (`query/get.rs`):** the same three rounds with `_id`.
 
 **Caches (`index/cache.rs`):**
-- Segment and DV objects are immutable, so cache entries never go stale.
+- Segment and native delete objects are immutable, so cache entries never go stale.
 - Hotcache entries stay in memory while their segment is open.
 - Other reads go through a block cache keyed by (path, 16 KiB block): a memory LRU with a byte budget, and optionally a disk directory.
 - **Coalescing:** a read that misses registers its blocks with the cache and yields once, so the other reads of the same round (the `try_join_all` of a round) register too; then the first to wake takes everything pending for that object and counter scope and plans its GETs (`plan_runs`): adjacent blocks always share a GET, and runs are joined across gaps, smallest gap first, while the gap bytes joined stay within a per-round budget of `max(COALESCE_EXTRA, bytes wanted)` (`COALESCE_EXTRA` = 256 KiB). That is the same as splitting at the largest gaps until the waste fits. Gap blocks are fetched and cached. The budget is a price per GET: a GET costs about as much as 1 MiB of transfer at object-store speeds, so 256 KiB of waste per saved GET is cheap, and tying the budget to the bytes asked for keeps the waste within 2x of what the round needed. A round makes one GET per segment when its runs lie within the budget of each other, and more when they are further apart (term-dictionary blocks of different terms in a large segment, stored docs far apart); then the GETs per round are bounded by the distinct places read, not by the budget. A query makes at least one GET per segment per round (rounds are 3), so G2's 20 GETs holds up to about 3 segments of W1M size (measured p50 GETs 12, 17, 28, 47 at 1, 2, 5, 10 segments; the top-10 stored docs alone take up to 10 GETs, as they lie hundreds of MiB apart), and maintenance keeps segment counts there. On W1M the budget saves little (about 3% of GETs, 15% more bytes) because the runs of a round are MiB apart; it pays on small segments, where a whole file is within the budget. A cancelled read still flushes what it registered.
 - **In-flight dedupe:** a block that another read is fetching (same object, same block) is waited for, not fetched again, so concurrent identical cold queries make the requests of one. Fetches run as spawned tasks, so a cancelled reader does not strand the waiters.
 - **Parked reads:** a read that registered blocks and is then neither polled nor dropped would leave its blocks unfetched and stall the reads that wait on them. Each pending registration arms a timer (`FLUSH_AFTER`, 50 ms) that flushes it if the normal flush has not; the server also never parks request futures (hyper polls them on the connection task; a disconnect drops them).
 - **No blocking I/O on async workers:** the disk tier is read (`block_on_disk`) and written on `spawn_blocking`, and `SegmentReader::inverted_index` and posting reads run there too (`SnapshotSearcher::open_inverted`, `read_docs`). `BlockCache::housekeeping(dir)` removes files of older layouts (`<hash>-<n>.blk`, other block sizes, temp files older than an hour) and nothing else; the server runs it at startup.
-- **Block size.** G2 asks for at most 2 MiB, 20 GETs and 3 rounds per cold query. Measured on a fresh reader per query, 19 queries over the test fixtures (a 3 x 4,000 wide-vocabulary index with DVs, and 3 x 3,000 docs with deletes), gap 64 KiB:
+- **Block size.** G2 asks for at most 2 MiB, 20 GETs and 3 rounds per cold query. Before the native-delete replacement, this was measured on a fresh reader per query, 19 queries over the previous-design test fixtures (a 3 x 4,000 wide-vocabulary index with DVs, and 3 x 3,000 docs with deletes), gap 64 KiB:
 
   | BLOCK | mean GETs | worst GETs | mean bytes | worst bytes | worst rounds |
   |-------|-----------|------------|------------|-------------|--------------|
@@ -273,14 +273,14 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 
 **Merge (`merge.rs`):**
 1. Pick segments: default all, when there is more than one segment or more than 10% of docs are deleted. If every picked doc is deleted, the Replace adds no segment (reclaim); its checks and retries are the same.
-2. Download them into a temp dir, then write their `.del` files and a `meta.json`.
+2. Download the segments into a temp dir, copy each referenced stored `.del` payload unchanged to its Tantivy path, and write a `meta.json`. Deleted counts come from delete metadata or the native alive set; no DV conversion or delete re-encoding occurs.
 3. `IndexWriter::merge(ids)` gives one segment without deleted docs. Write it as a Puffin file and upload it.
 4. Commit a Replace snapshot.
-5. On `Conflict`, re-read the root. Rebuild the Replace on the new head with the same `merged → DV` map. `Stale` (a merged segment got a new DV or is gone) means: discard and start over (bounded retries).
+5. On `Conflict`, re-read the root. Rebuild the Replace on the new head with the same `merged → DeleteRef` map. `Stale` (a merged segment got a new native delete file or is gone) means: discard and start over (bounded retries).
 
 **Expire (`expire.rs`):** `expire_snapshots().expire_older_than_ms(now − older_than).retain_last(n)` through `SpockCatalog` (default 1 h, keep 3). Then delete `reach(before) − reach(after)`.
-- `reach` = metadata files in the log, manifest lists, manifests, segment files and DV files referenced by the snapshots.
-- A DV file goes only when none of its blobs is referenced.
+- `reach` = metadata files in the log, manifest lists, manifests, segment files and `*.del.puffin` files referenced by the snapshots.
+- A native delete Puffin file goes only when none of its blobs is referenced.
 
 **gc (`gc.rs`):**
 - LIST the index prefix.
@@ -300,7 +300,7 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 
 | Race | Detected by | Outcome |
 |---|---|---|
-| Writer vs writer | Root CAS | Loser re-reads the root; it re-resolves ids and rewrites DVs, or exits "lost race" if its batch id is no longer greater |
+| Writer vs writer | Root CAS | Loser re-reads the root; it re-resolves ids and rewrites native delete files, or exits "lost race" if its batch id is no longer greater |
 | Writer vs maintainer, writer loses | Root CAS | Writer re-resolves ids against the merged segment and recommits |
 | Maintainer vs writer, maintainer loses | Root CAS | Rebase if only new segments arrived; otherwise redo the merge |
 | Expire vs anyone | Root CAS, crate retry in `Transaction::commit` | Re-applied on the new head |

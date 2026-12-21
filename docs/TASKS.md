@@ -43,21 +43,21 @@ Every task is done when, besides its own checks:
   - the hotcache covers every range read by open + searcher + probe term lookups (a reopen from it makes no other reads);
   - peak heap stays at or below 1.1 × `heap_mib` for a 50k-doc build, and for 1,500 docs of about 40 KB at `heap_mib` 48 whose build merges more than 10 flushed segments in rounds.
 
-### P1.4 Snapshots and deletion vectors
-- **Does:** DV framing and `*.dv.puffin` files; Append, Overwrite and Replace v3 snapshots with row lineage; the one-DV-per-segment union rule.
-- **Files:** `src/format/dv.rs`, `src/format/puffin.rs`, `src/table/snapshot.rs`, `tests/snapshot.rs`.
+### P1.4 Snapshots and native delete files
+- **Does:** native Tantivy `.del` serialization and `*.del.puffin` files; Append, Overwrite and Replace v3 snapshots with row lineage; the one-delete-file-per-segment union rule.
+- **Files:** `src/format/deletes.rs` (`format::deletes`), `src/format/puffin.rs`, `src/table/snapshot.rs`, `tests/snapshot.rs`.
 - **Done when** tests show that, after Append → Overwrite → Overwrite on the same segment → Replace:
-  - `plan_files` returns the expected segments, each with exactly its current DV;
-  - DVs round-trip;
+  - `plan_files` returns the expected segments, each with exactly its current delete file;
+  - complete `.del` bytes, including the Tantivy footer, round-trip through `spock-tantivy-delete-v1` blobs;
   - `next_row_id` advances by the added docs;
-  - a Replace whose merged segments' DVs changed since the merge read them is refused with `Stale`.
+  - a Replace whose merged segments' `DeleteRef`s changed since the merge read them is refused with `Stale`.
 
 ### P1.5 Reader: snapshot directory, query, get (built and reviewed together with P1.7)
-- **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json` and `.del`), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
+- **Does:** `SnapshotDirectory` (blob ranges, in-memory `meta.json`, and stored `.del` bytes exposed directly), view open at the head or a snapshot id, sync query with filters, get by id, memory cache.
 - **Files:** `src/index/directory.rs`, `src/query/{search,get}.rs`, `src/reader.rs`, `tests/reader.rs`.
 - **Done when** tests show that:
   - 3 segments give the same top 10 and scores as one in-memory Tantivy index over the same docs (G16 initial case);
-  - 3 segments with DVs give the same top 10 and scores as one in-memory Tantivy index over the same docs with the same docs deleted and not merged, and the same matching docs as an index of the live docs only;
+  - 3 segments with native delete files give the same top 10 and scores as one in-memory Tantivy index over the same docs with the same docs deleted and not merged, and the same matching docs as an index of the live docs only;
   - deleted docs never appear;
   - a view pinned to an old snapshot is unchanged by later commits.
 - **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
@@ -65,7 +65,7 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.3:** `SegmentHead::read` checks the footer magic and that every blob range lies inside the file size.
 
 ### P1.6 Writer
-- **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, DVs, commit, conflict rebase, exit code 3), and the library `Writer`.
+- **Does:** the full load (pass 1, head and batch-id check, resolve, pass 2, upload, native delete files, commit, conflict rebase, exit code 3), and the library `Writer`.
 - **Files:** `src/writer.rs`, `tests/writer.rs`.
 - **Done when** tests show that:
   - a failure injected at each step before the commit leaves readers on the old snapshot (AC2);
@@ -83,13 +83,13 @@ Every task is done when, besides its own checks:
 - **Deferred from P1.3:** turn fieldnorms off for `_id` and `attrs` (only `title`/`body` need them); about 3.5 B/doc today makes the suffix exceed 1 MiB above about 300k docs.
 
 ### P1.8 Maintainer: merge (built and reviewed together with P1.9)
-- **Does:** segment choice, download, `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict; uses `SnapshotBuilder::live()` to pick segments and passes the `merged → DV` map it applied to `replace`.
+- **Does:** segment choice, download, unchanged `.del` materialization, Tantivy merge, Puffin write, Replace commit, rebase or redo on conflict; uses `SnapshotBuilder::live()` to pick segments and passes the `merged → DeleteRef` map from `LiveSegment.delete` that it applied to `replace`.
 - **Files:** `src/maintainer/merge.rs`, `tests/merge.rs`.
 - **Done when** tests show that:
-  - after a merge of segments without DVs, top 10 and scores equal one in-memory index over the live docs exactly; after a merge of segments with DVs, the matching docs are the same and scores are within 1% on the fixture (G16 merged case);
+  - after a merge of segments without delete files, top 10 and scores equal one in-memory index over the live docs exactly; after a merge of segments with delete files, the matching docs are the same and scores are within 1% on the fixture (G16 merged case);
   - a writer committing during a merge loses nothing (AC7);
   - deleted docs are gone from the merged segment.
-- **Deferred from P1.7:** a merge leaves deleted docs counted in the statistics of unmerged segments; compare with the live-docs reference only when no DV remains.
+- **Deferred from P1.7:** a merge leaves deleted docs counted in the statistics of unmerged segments; compare with the live-docs reference only when no delete file remains.
 - **Deferred from P1.6:** test that a writer whose resolved segment is merged away before its commit gets `Stale`, rebases on the merged segment and loses no doc.
 
 ### P1.9 Maintainer: expire and gc (built and reviewed together with P1.8)
@@ -99,7 +99,7 @@ Every task is done when, besides its own checks:
   - after load → change → merge → expire → gc, every file a kept snapshot references exists, and leftovers of a failed writer and a losing committer's metadata file are removed after the grace period but not before (AC8);
   - a view on a kept snapshot still answers.
 - **Deferred note:** gc removes `root.json.tmp-*` leftovers older than the grace period, and never deletes `root.json` or `root.json.lock`.
-- **Deferred from P1.4:** a `*.dv.puffin` is reachable while any `Existing`/`Added` entry in a kept snapshot points at it (one file holds DVs for several segments).
+- **Deferred from P1.4:** a `*.del.puffin` is reachable while any `Existing`/`Added` entry in a kept snapshot points at it (one file holds native delete blobs for several segments).
 
 ### P1.10 CLI and end-to-end test
 - **Does:** `ls`, `create`, `load`, `query`, `get`, `merge`, `expire`, `gc` and `info` (snapshots, segments, deleted ratio, bytes by kind); `--root`, `--namespace`, `--index` or `--index-url`; env `SPOCK_ROOT`, `SPOCK_NAMESPACE`.
@@ -156,12 +156,12 @@ Every task is done when, besides its own checks:
 - **Done (P2.4a), deferred from P1.7:** count rounds, requests and bytes per request, not store-wide.
 - **Done (P2.4a), deferred from P2.1:** a multipart upload counts as one PUT, but it is at least 3 S3 requests (initiate, parts, complete); count the parts.
 - **Done (P2.4a), deferred from P1.10:** a Replace or reclaim leaves a data manifest with only Deleted entries that later snapshots carry forever; drop manifests with no live entries when building the next snapshot's list.
-- **Done (P2.4c), deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with DVs (≥ 0.99); if it misses, make merged token totals exact. Strict overlap was 0.975 on W1M; merged token totals are now exact (`maintainer::tokens`), overlap up to ties is 1.0 and the gate is 100% up to ties.
+- **Done (P2.4c), deferred from P1.8:** the parity phase measures mean top-10 overlap after a merge with delete files (≥ 0.99); if it misses, make merged token totals exact. Strict overlap was 0.975 on W1M; merged token totals are now exact (`maintainer::tokens`), overlap up to ties is 1.0 and the gate is 100% up to ties.
 - **Done (P2.4b):** `spock-bench` with every TRD phase, per-phase JSON, resume by phase file (an interrupted `change-*` or `merge` rebuilds `main` unmeasured), cold/get probes on per-request counters. Still to check on real data: G2 GETs at realistic segment counts (a round can make more than one GET per segment when its runs are more than 64 KiB apart) and the 16 KiB `BLOCK` choice.
-- **Done (P2.4c), G16:** a merge of segments with deleted docs writes exact token totals (stored total minus the analyzer's count over the deleted docs' `_source`, patched into the merged `.idx` with its checksum); `merge_drops_deleted_docs_and_leaves_no_dv` now compares top 10 and every score with an index of the live docs (1e-5); no format change, older segments read as before.
+- **Done (P2.4c), G16:** a merge of segments with deleted docs writes exact token totals (stored total minus the analyzer's count over the deleted docs' `_source`, patched into the merged `.idx` with its checksum); `merge_drops_deleted_docs_and_leaves_no_delete_file` compares top 10 and every score with an index of the live docs (1e-5).
 - **Done (P2.4c), G2:** coalescing joins runs across the smallest gaps within `max(256 KiB, bytes wanted)` per object per round (`plan_runs`), splitting at the largest gaps. On the W1M segments the runs of a round are MiB apart, so p50 GETs barely move (12, 17, 28, 47 at 1, 2, 5, 10 segments; bytes up about 15%): GETs grow by 3 to 4 per segment plus up to 10 for the stored docs. PRD G2 now notes that the 20-GET target holds up to about 3 segments of W1M size; segment counts must stay there (merge policy, P3).
 - **Done (P2.4c), G12:** the bench reports `held_bytes` / `peak_held_bytes` (macOS `phys_footprint`, Linux `RssAnon`, sampled) next to `peak_rss_bytes`; G12 uses the held peak. W1M load: held 315 MiB against 360 MiB allowed (peak RSS 1,177 MiB was file-backed pages); merge: held 236 MiB for a 256 MiB heap. No writer or merge change was needed.
-- **Deferred from P2.4c:** a multi-round merge test (more than MERGE_FANIN inputs with DVs); measure or remove the block-max residue under the exact average; gap blocks are not registered in-flight, so concurrent runs can fetch the same gap twice (bytes only); on the P2.5 box measure merge wall (12.7 to 16.1 s on W1M locally, partly re-analysis of deleted docs), validate the Linux RssAnon sampler against a cgroup peak, and re-check G2 bytes on S3.
+- **Deferred from P2.4c:** a multi-round merge test (more than MERGE_FANIN inputs with delete files); measure or remove the block-max residue under the exact average; gap blocks are not registered in-flight, so concurrent runs can fetch the same gap twice (bytes only); on the P2.5 box measure merge wall (12.7 to 16.1 s on W1M locally, partly re-analysis of deleted docs), validate the Linux RssAnon sampler against a cgroup peak, and re-check G2 bytes on S3.
 - **Deferred from P2.4c:** the G2 GET count past 3 segments needs a different read plan (for example fewer, larger segments by merge policy, or a block-level term-dictionary index kept in the hotcache); coalescing cannot close MiB gaps within 2 MiB per query.
 
 ### P2.5 EC2 runner

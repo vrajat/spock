@@ -86,7 +86,7 @@ async fn state(index: &IndexRef) -> BTreeMap<String, Value> {
     docs
 }
 
-async fn live(index: &IndexRef) -> BTreeMap<String, Option<spock::table::snapshot::DvRef>> {
+async fn live(index: &IndexRef) -> BTreeMap<String, Option<spock::table::snapshot::DeleteRef>> {
     let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
     spock::table::snapshot::SnapshotBuilder::new(&catalog, index)
         .await
@@ -96,8 +96,8 @@ async fn live(index: &IndexRef) -> BTreeMap<String, Option<spock::table::snapsho
         .unwrap()
 }
 
-/// Done when (G16 merged case): after a merge that leaves no DV, top 10 and scores equal one
-/// in-memory index over the live docs exactly. Segments without DVs merge exactly.
+/// Done when (G16 merged case): after a merge that leaves no delete file, top 10 and scores equal
+/// one in-memory index over the live docs exactly. Segments without deletes merge exactly.
 #[tokio::test(flavor = "multi_thread")]
 async fn merged_segment_equals_an_index_of_the_live_docs() {
     let f = Fixture::build(&[400, 300, 250], None).await;
@@ -118,11 +118,11 @@ async fn merged_segment_equals_an_index_of_the_live_docs() {
     }
 }
 
-/// Segments with DVs merge into one segment with no DV and without the deleted docs. The merged
+/// Segments with delete files merge into one segment with no deletes and without deleted docs. The merged
 /// token totals are exact (Tantivy would estimate them), so top 10 and every score equal one
 /// in-memory index over the live docs, and the matching docs are exactly the live ones.
 #[tokio::test(flavor = "multi_thread")]
-async fn merge_drops_deleted_docs_and_leaves_no_dv() {
+async fn merge_drops_deleted_docs_and_leaves_no_delete_file() {
     let f = Fixture::build(&[400, 300, 250], Some(7)).await;
     assert!(f.deleted.len() > 100);
     let pinned = Reader::open(&f.index, ReaderConfig::default())
@@ -138,7 +138,10 @@ async fn merge_drops_deleted_docs_and_leaves_no_dv() {
 
     let after = live(&f.index).await;
     assert_eq!(after.len(), 1, "one merged segment");
-    assert!(after.values().all(Option::is_none), "no DV remains");
+    assert!(
+        after.values().all(Option::is_none),
+        "no delete file remains"
+    );
 
     let reference = Reference::new(&f.live_docs(), &HashSet::new());
     let reader = Reader::open(&f.index, ReaderConfig::default())
@@ -329,7 +332,7 @@ async fn a_writer_changing_merged_docs_during_a_merge_restarts_it() {
         assert_eq!(docs[&format!("a-{i}")]["fields"]["version"], want);
     }
     // The stale attempt's segment is not left behind: the old two segments, the update
-    // segment, its DV file, and the merged segment.
+    // segment, its delete Puffin, and the merged segment.
     let files: BTreeSet<_> = std::fs::read_dir(dir.path().join("ns/idx/data"))
         .unwrap()
         .map(|e| e.unwrap().file_name())

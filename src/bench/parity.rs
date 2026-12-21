@@ -212,7 +212,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
     let changed = measure(&index, &reference, &queries).await?;
 
     let before = segments_of(&index).await?;
-    let had_dvs = before["deleted"].as_u64().unwrap_or(0) > 0;
+    let had_deletes = before["deleted"].as_u64().unwrap_or(0) > 0;
     let (m, _, _) = merge_all(opts, &index).await?;
     let merged = measure(&index, &reference, &queries).await?;
 
@@ -224,7 +224,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
         ),
         goal_ge("G16.changes_overlap", changed.mean_overlap, 0.9),
     ];
-    // Merged token totals are exact even when segments had DVs, so a merge matches an index of
+    // Merged token totals are exact even with deleted docs, so a merge matches an index of
     // the live docs up to ties either way.
     goals.push(goal_ge(
         "G16.merge_overlap_up_to_ties",
@@ -245,7 +245,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
         "metrics": {
             "queries_requested": queries.len(),
             "initial": initial.json, "after_changes": changed.json,
-            "before_merge": before, "merged_segments_had_dvs": had_dvs,
+            "before_merge": before, "merged_segments_had_deletes": had_deletes,
             "merge": m, "after_merge": merged.json,
         },
         "goals": goals,

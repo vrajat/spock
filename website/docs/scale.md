@@ -86,11 +86,11 @@ flowchart LR
     r1["Reader 1<br/>own cache"] --> S3
     r2["Reader 2<br/>own cache"] --> S3
     r3["Reader N<br/>own cache"] --> S3
-    S3[("Object storage<br/>root.json: one small pointer<br/>metadata, segment and DV files:<br/>immutable, never rewritten")]
+    S3[("Object storage<br/>root.json: one small pointer<br/>metadata, segment and delete files:<br/>immutable, never rewritten")]
 ```
 
 * There is nothing between the readers and storage. Readers do not talk to each other, to a cluster or to a catalog service.
-* A segment or deletion-vector file is never changed after it is written. A cache entry never goes stale, and any reader can cache any block.
+* A segment or native Tantivy delete file is never changed after it is written. A cache entry never goes stale, and any reader can cache any block.
 * A reader reads `root.json` once when it opens. A long-lived reader reads it again on a timer (the server: at most once per refresh interval, 1 s by default).
 * A reader works on a pinned snapshot while a batch commits or a merge runs.
 * S3 serves each reader as an independent client.

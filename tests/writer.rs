@@ -437,7 +437,7 @@ async fn conflict_rebases_when_the_batch_id_is_still_newest() {
         .count();
     assert_eq!(
         segments, 3,
-        "two segments and one DV file: the rebase uploaded nothing"
+        "two segments and one delete Puffin: the rebase uploaded nothing"
     );
 }
 

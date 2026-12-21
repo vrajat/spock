@@ -31,23 +31,25 @@ The query `iceberg OR storage` can return A and B′, but neither C nor old B. A
 
 ## Deletes and Updates in Spock
 
-Spock uses Iceberg to manage segments and their delete vectors as one consistent unit. In this design, each delete vector **is** the segment's Tantivy `.del` file.
+Spock uses Iceberg to manage segments and their native Tantivy delete files as one consistent unit. Each `spock-tantivy-delete-v1` blob in a `*.del.puffin` object contains one complete `<segment-id>.<delete-opstamp>.del` file, including Tantivy's footer.
 
 ```text
 Iceberg snapshot
-├── segment S1 ── S1.<opstamp>.del
-├── segment S2 ── S2.<opstamp>.del
+├── segment S1 ── S1.<opstamp>.del in a *.del.puffin blob
+├── segment S2 ── S2.<opstamp>.del in a *.del.puffin blob
 └── segment S3 ── no delete companion
 ```
 
 | Layer | Responsibility |
 | --- | --- |
 | **Tantivy** | Serializes and reads the `.del` payload; excludes deleted documents during search. |
-| **Iceberg** | Associates each segment with its delete vector and publishes them through snapshots. |
+| **Iceberg** | Associates each segment with its delete file through Puffin `PositionDeletes` entries and publishes them through snapshots. |
 | **Spock** | Resolves updates and deletes to segment-local IDs, writes companions, and connects Iceberg snapshots to Tantivy readers. |
 
+- **Spock-specific payload:** manifest entries retain the referenced data file, blob range, and deleted-document cardinality for planning. The blobs are not Iceberg-standard `deletion-vector-v1` payloads, and external engines must not interpret them as standard deletion vectors.
 - **Atomic visibility:** a new snapshot publishes the deletes and B′ together. An old reader keeps its view while its files are retained.
-- **One format:** writer and reader use the same Tantivy `.del` serialization; Iceberg does not introduce another bitmap encoding.
+- **One format:** writer and reader use the same Tantivy `.del` serialization. Readers serve the stored bytes directly; Iceberg does not introduce another bitmap encoding.
+- **Replacement:** an Overwrite unions new deletes with the current alive set, writes replacement per-segment `.del` blobs, and removes the old entries in the same snapshot.
 - **[BM25 statistics](bm25.md):** deleted documents can remain in counts and token totals until merge, even though they cannot appear in results.
-- **Merge:** writes live-only replacement segments, so the next snapshot drops the old segments and delete companions.
+- **Merge:** copies stored `.del` bytes unchanged into the local Tantivy directory, then writes live-only replacement segments. The next snapshot drops the old segments and delete companions.
 - **Expiration and garbage collection:** remove old files later; neither is needed to hide a deleted document.

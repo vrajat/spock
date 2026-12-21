@@ -22,7 +22,7 @@ pub use info::{BytesByKind, IndexInfo, SegmentInfo, SnapshotInfo, info};
 pub use merge::{MergeConfig, MergeReport, Merger};
 
 /// The keys of every file that `table` keeps: its metadata file and the log of earlier ones,
-/// and for each snapshot its manifest list, manifests, and the segments and DV files that
+/// and for each snapshot its manifest list, manifests, and the segments and delete files that
 /// its live (`Existing` or `Added`) entries point at.
 pub async fn reach(index: &IndexRef, table: &Table) -> Result<BTreeSet<String>> {
     let store = index.store();

@@ -1,5 +1,5 @@
 //! The writer: one full load of one batch file into an index (pass 1, head and batch-id
-//! check, resolve, pass 2, upload, DVs, commit, rebase on conflict).
+//! check, resolve, pass 2, upload, native delete files, commit, rebase on conflict).
 //!
 //! Readers see the batch only when the root CAS succeeds; files of a failed run are orphans.
 

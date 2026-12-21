@@ -41,13 +41,13 @@ async fn three_segments_match_one_in_memory_index() {
     }
 }
 
-/// Done when: 3 segments with DVs give the same top 10 and scores as one in-memory index over
+/// Done when: 3 segments with delete files give the same top 10 and scores as one in-memory index over
 /// the same docs with the same docs deleted, and deleted docs never appear.
 ///
 /// The reference holds the deleted docs and deletes them: Tantivy's BM25 counts deleted docs
 /// until a merge, for both. The matching docs also equal those of an index of the live docs.
 #[tokio::test(flavor = "multi_thread")]
-async fn segments_with_dvs_match_the_reference_and_hide_deleted_docs() {
+async fn segments_with_deletes_match_the_reference_and_hide_deleted_docs() {
     let f = Fixture::build(&[400, 300, 250], Some(7)).await;
     assert!(f.deleted.len() > 100);
     let reference = Reference::new(&f.all_docs(), &f.deleted);
@@ -349,7 +349,7 @@ async fn missing_referenced_files_are_unexpected() {
     };
     let try_open = || Reader::open(&f.index, ReaderConfig::default());
 
-    // The files the head references: every segment and manifest, the DV file, the metadata
+    // The files the head references: every segment and manifest, the delete file, the metadata
     // file the root names and the current snapshot's manifest list. Older metadata files and
     // lists are not read.
     let root_json: serde_json::Value =
@@ -368,7 +368,7 @@ async fn missing_referenced_files_are_unexpected() {
         .unwrap();
     let list_path = snapshot["manifest-list"].as_str().unwrap();
     let mut referenced = list("data", ".seg.puffin");
-    referenced.extend(list("data", ".dv.puffin"));
+    referenced.extend(list("data", ".del.puffin"));
     referenced.extend(list("metadata", ".avro").into_iter().filter(|p| {
         let name = p.file_name().unwrap().to_string_lossy();
         name.contains("-m")
@@ -396,11 +396,12 @@ async fn missing_referenced_files_are_unexpected() {
     assert!(matches!(err, Error::NotFound(_)), "{err:?}");
 }
 
-/// The snapshot directory lists `meta.json` with the DV's deletes, serves the `.del` file and
-/// segment blobs, and refuses every write.
+/// The snapshot directory lists `meta.json` with the native delete count, serves the stored
+/// `.del` bytes unchanged with the segment blobs, and refuses every write.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_directory_is_read_only() {
     use roaring::RoaringTreemap;
+    use spock::format::deletes;
     use spock::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
     use spock::index::cache::BlockCache;
     use spock::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
@@ -417,6 +418,8 @@ async fn the_directory_is_read_only() {
         .unwrap();
     let segment_id = head.meta.segment_id.clone();
     let deleted: RoaringTreemap = [2u64, 5].into_iter().collect();
+    let delete_bytes = deletes::encode(head.meta.max_doc, &deleted).unwrap();
+    let delete = deletes::decode(&delete_bytes, Some(head.meta.max_doc)).unwrap();
     let input = SegmentInput {
         segment: Arc::new(OpenSegment {
             url: Arc::from(file.file_path()),
@@ -424,7 +427,7 @@ async fn the_directory_is_read_only() {
             size,
             head,
         }),
-        deleted: Some(Arc::new(deleted)),
+        delete: Some(Arc::new(delete)),
     };
     let cache = BlockCache::new(1 << 20, None).unwrap();
     let dir =
@@ -439,6 +442,7 @@ async fn the_directory_is_read_only() {
         meta["segments"][0]["deletes"]["opstamp"]
     );
     assert!(dir.exists(Path::new(&del)).unwrap());
+    assert_eq!(dir.atomic_read(Path::new(&del)).unwrap(), delete_bytes);
     assert!(
         dir.exists(Path::new(&format!("{segment_id}.term")))
             .unwrap()
@@ -450,8 +454,9 @@ async fn the_directory_is_read_only() {
     assert!(dir.delete(Path::new(&del)).is_err());
     assert!(dir.get_file_handle(Path::new("other.term")).is_err());
 
-    // A DV position past the segment is refused when the directory is built.
+    // A native delete file whose max_doc differs from the segment is refused.
     let bad: RoaringTreemap = [30u64].into_iter().collect();
+    let bad = deletes::decode(&deletes::encode(31, &bad).unwrap(), None).unwrap();
     let again = SegmentInput {
         segment: Arc::new(OpenSegment {
             url: Arc::from(file.file_path()),
@@ -466,7 +471,7 @@ async fn the_directory_is_read_only() {
             .await
             .unwrap(),
         }),
-        deleted: Some(Arc::new(bad)),
+        delete: Some(Arc::new(bad)),
     };
     let err = SnapshotDirectory::new(store, &cache, tokio::runtime::Handle::current(), &[again]);
     assert!(matches!(err, Err(Error::Invalid(_))));

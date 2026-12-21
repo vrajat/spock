@@ -15,7 +15,7 @@ use iceberg::table::Table;
 use roaring::RoaringTreemap;
 
 use crate::catalog::{Head, IndexRef, SpockCatalog};
-use crate::format::dv;
+use crate::format::deletes;
 use crate::{Error, Result};
 
 /// Table property: the id of the last committed batch.
@@ -29,15 +29,15 @@ pub struct Batch {
     pub deletes: u64,
 }
 
-/// Where a segment's DV lives: its `*.dv.puffin` and the blob range.
+/// Where a segment's native delete lives: its `*.del.puffin` and the blob range.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DvRef {
+pub struct DeleteRef {
     pub path: String,
     pub offset: i64,
     pub len: i64,
 }
 
-/// A live segment of a snapshot: its file, where the suffix starts, and its current DV.
+/// A live segment of a snapshot: its file, where the suffix starts, and its current delete.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSegment {
     pub path: String,
@@ -46,7 +46,7 @@ pub struct LiveSegment {
     pub records: u64,
     /// `split_offsets[0]` of the data file: where the segment's suffix starts.
     pub suffix_start: Option<u64>,
-    pub dv: Option<DvRef>,
+    pub delete: Option<DeleteRef>,
 }
 
 /// One base manifest and its live entries.
@@ -96,7 +96,7 @@ impl<'a> SnapshotBuilder<'a> {
         &self.table
     }
 
-    /// Live segments of the base with their sizes and current DVs.
+    /// Live segments of the base with their sizes and current native deletes.
     pub async fn live_segments(&self) -> Result<Vec<LiveSegment>> {
         let Some(snapshot) = self.table.metadata().current_snapshot() else {
             return Ok(vec![]);
@@ -104,13 +104,13 @@ impl<'a> SnapshotBuilder<'a> {
         live_segments_at(&self.table, snapshot).await
     }
 
-    /// Live segments of the base and their current DV.
-    pub async fn live(&self) -> Result<BTreeMap<String, Option<DvRef>>> {
+    /// Live segments of the base and their current native delete.
+    pub async fn live(&self) -> Result<BTreeMap<String, Option<DeleteRef>>> {
         Ok(self
             .live_segments()
             .await?
             .into_iter()
-            .map(|s| (s.path, s.dv))
+            .map(|s| (s.path, s.delete))
             .collect())
     }
 
@@ -128,9 +128,9 @@ impl<'a> SnapshotBuilder<'a> {
     }
 
     /// Adds `segments` and deletes the doc ids in `deletes` (segment path → doc ids). A
-    /// touched segment's new DV is the union with its old one, which this snapshot removes.
-    /// A segment that is not live is `Stale`; a doc id past a segment's `record_count` is
-    /// `Invalid`.
+    /// touched segment's new native delete is the union with its old one, which this snapshot
+    /// removes. A segment that is not live is `Stale`; a doc id past a segment's `record_count`
+    /// is `Invalid`.
     pub async fn overwrite(
         self,
         segments: Vec<DataFile>,
@@ -140,7 +140,7 @@ impl<'a> SnapshotBuilder<'a> {
         let base = self.base().await?;
         let live = record_counts(&base);
         let (data, old_deletes) = split(base);
-        let old = dvs_by_segment(&old_deletes);
+        let old = deletes_by_segment(&old_deletes);
         let store = self.index.store();
         let mut unions = vec![];
         for (segment, mut ids) in deletes {
@@ -149,59 +149,68 @@ impl<'a> SnapshotBuilder<'a> {
             };
             if let Some(max) = ids.max().filter(|m| m >= records) {
                 return Err(Error::Invalid(format!(
-                    "{segment}: DV position {max} is not below its {records} docs"
+                    "{segment}: delete position {max} is not below its {records} docs"
                 )));
             }
+            let max_doc = u32::try_from(*records).map_err(|_| {
+                Error::Invalid(format!(
+                    "{segment}: {records} docs exceed Tantivy's doc id range"
+                ))
+            })?;
             if let Some(entry) = old.get(&segment) {
-                ids |= dv::read_entry(store, entry.data_file()).await?;
+                let old = deletes::read_entry(store, entry.data_file(), Some(max_doc)).await?;
+                ids |= old.to_roaring()?;
             }
-            unions.push((segment, ids));
+            unions.push((segment, max_doc, ids));
         }
-        let new_dvs = if unions.is_empty() {
+        let new_deletes = if unions.is_empty() {
             vec![]
         } else {
             let key = format!(
-                "{}data/{}.dv.puffin",
+                "{}data/{}{}",
                 self.index.prefix(),
-                uuid::Uuid::new_v4()
+                uuid::Uuid::new_v4(),
+                deletes::DELETE_FILE_SUFFIX
             );
-            dv::write_dv_file(store, &key, &unions).await?
+            deletes::write_delete_file(store, &key, &unions).await?
         };
-        let touched = unions.into_iter().map(|(s, _)| s).collect();
+        let touched = unions.into_iter().map(|(s, _, _)| s).collect();
         let data = data.into_iter().map(|m| m.file).collect();
         let mut this = self;
-        let deletes = this.rewrite_deletes(old_deletes, &touched, new_dvs).await?;
+        let deletes = this
+            .rewrite_deletes(old_deletes, &touched, new_deletes)
+            .await?;
         this.finish(Operation::Overwrite, data, segments, deletes, Some(batch))
             .await
     }
 
-    /// Replaces the `merged` segments with `segment` and drops their DVs. `merged` maps each
-    /// segment to the DV it was merged with; `Stale` if one is gone or its DV changed.
+    /// Replaces the `merged` segments with `segment` and drops their native deletes. `merged`
+    /// maps each segment to the delete it was merged with; `Stale` if one is gone or changed.
     pub async fn replace(
         self,
-        merged: &BTreeMap<String, Option<DvRef>>,
+        merged: &BTreeMap<String, Option<DeleteRef>>,
         segment: DataFile,
     ) -> Result<Table> {
         self.replace_with(merged, Some(segment)).await
     }
 
-    /// Drops the fully deleted `merged` segments and their DVs with a Replace that adds no
+    /// Drops the fully deleted `merged` segments and their deletes with a Replace that adds no
     /// segment; the checks are those of [`SnapshotBuilder::replace`].
-    pub async fn reclaim(self, merged: &BTreeMap<String, Option<DvRef>>) -> Result<Table> {
+    pub async fn reclaim(self, merged: &BTreeMap<String, Option<DeleteRef>>) -> Result<Table> {
         self.replace_with(merged, None).await
     }
 
     async fn replace_with(
         mut self,
-        merged: &BTreeMap<String, Option<DvRef>>,
+        merged: &BTreeMap<String, Option<DeleteRef>>,
         segment: Option<DataFile>,
     ) -> Result<Table> {
         let base = self.base().await?;
         let live = live_map(&base);
-        for (path, dv) in merged {
+        for (path, delete) in merged {
             match live.get(path) {
-                Some(current) if current == dv => {}
-                Some(_) => return Err(Error::Stale(format!("{path} has a new DV"))),
+                Some(current) if current == delete => {}
+                Some(_) => return Err(Error::Stale(format!("{path} has a new delete"))),
                 None => return Err(Error::Stale(format!("{path} is not a live segment"))),
             }
         }
@@ -257,7 +266,7 @@ impl<'a> SnapshotBuilder<'a> {
     }
 
     /// Keeps the delete manifests as they are when nothing changes; otherwise writes one
-    /// delete manifest without the DVs of `drop` and with `add`.
+    /// delete manifest without the deletes of `drop` and with `add`.
     async fn rewrite_deletes(
         &mut self,
         base: Vec<BaseManifest>,
@@ -432,25 +441,29 @@ async fn load_manifests(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<Bas
     .await
 }
 
-/// The live segments of `snapshot` with their DVs. A DV without a blob range is `Invalid`.
+/// The live segments of `snapshot` with their native deletes. A delete without a blob range is
+/// `Invalid`.
 pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<LiveSegment>> {
     let base = load_manifests(table, snapshot).await?;
-    let dvs = dvs_by_segment(&base);
+    let deletes = deletes_by_segment(&base);
     base.iter()
         .flat_map(|m| &m.entries)
         .filter(|e| e.data_file().content_type() == DataContentType::Data)
         .map(|e| {
             let f = e.data_file();
             let path = f.file_path().to_string();
-            let dv = match dvs.get(&path) {
+            let delete = match deletes.get(&path) {
                 None => None,
                 Some(d) => {
                     let d = d.data_file();
                     let (Some(offset), Some(len)) = (d.content_offset(), d.content_size_in_bytes())
                     else {
-                        return Err(Error::Invalid(format!("{} has no DV range", d.file_path())));
+                        return Err(Error::Invalid(format!(
+                            "{} has no delete range",
+                            d.file_path()
+                        )));
                     };
-                    Some(DvRef {
+                    Some(DeleteRef {
                         path: d.file_path().to_string(),
                         offset,
                         len,
@@ -466,7 +479,7 @@ pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<V
                 size: f.file_size_in_bytes(),
                 records: f.record_count(),
                 suffix_start,
-                dv,
+                delete,
             })
         })
         .collect()
@@ -477,21 +490,21 @@ fn split(base: Vec<BaseManifest>) -> (Vec<BaseManifest>, Vec<BaseManifest>) {
         .partition(|m| m.file.content == ManifestContentType::Data)
 }
 
-fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DvRef>> {
-    // Data entries have no referenced data file, so this sees only the DVs.
-    let dvs = dvs_by_segment(base);
+fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DeleteRef>> {
+    // Data entries have no referenced data file, so this sees only the native deletes.
+    let deletes = deletes_by_segment(base);
     live_segments(base)
         .into_iter()
         .map(|s| {
-            let dv = dvs.get(&s).map(|e| {
+            let delete = deletes.get(&s).map(|e| {
                 let d = e.data_file();
-                DvRef {
+                DeleteRef {
                     path: d.file_path().to_string(),
                     offset: d.content_offset().unwrap_or(-1),
                     len: d.content_size_in_bytes().unwrap_or(-1),
                 }
             });
-            (s, dv)
+            (s, delete)
         })
         .collect()
 }
@@ -518,7 +531,7 @@ fn live_segments(base: &[BaseManifest]) -> BTreeSet<String> {
         .collect()
 }
 
-fn dvs_by_segment(deletes: &[BaseManifest]) -> BTreeMap<String, ManifestEntryRef> {
+fn deletes_by_segment(deletes: &[BaseManifest]) -> BTreeMap<String, ManifestEntryRef> {
     deletes
         .iter()
         .flat_map(|m| &m.entries)

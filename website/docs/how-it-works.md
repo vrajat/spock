@@ -18,7 +18,7 @@ An index lives at `<root>/<namespace>/<index>/`. A namespace is only a prefix. I
         <uuid>-m<n>.avro             data and delete manifests
       data/
         <uuid>.seg.puffin            one Tantivy segment
-        <uuid>.dv.puffin             deletion vectors of one commit
+        <uuid>.del.puffin            native delete files of one Overwrite
 ```
 
 ```mermaid
@@ -26,10 +26,10 @@ flowchart LR
     root["root.json<br/>names the current metadata.<br/>Winning its swap is the commit"] --> meta["table metadata<br/>one per commit attempt"]
     meta --> snap["Snapshot<br/>one batch, merge or expire.<br/>Readers pin one"]
     snap --> seg["Segment *.seg.puffin<br/>one Tantivy segment as one<br/>Iceberg data file"]
-    snap --> dv["Deletion vector *.dv.puffin<br/>bitmap of deleted rows<br/>per segment"]
+    snap --> del["Delete file *.del.puffin<br/>complete native Tantivy .del<br/>payload per touched segment"]
 ```
 
-Table properties are `spock.format=1`, `spock.analyzer=default-v1` and `spock.last-batch-id`. A reader refuses a format it does not know.
+Table properties are `spock.format=1`, `spock.analyzer=default-v1` and `spock.last-batch-id`. This POC uses the native delete representation without a migration or dual-format reader.
 
 ### Segment files
 
@@ -47,11 +47,12 @@ flowchart LR
 - Hotcache: every byte range that opening the segment reads, plus the term-dictionary index of each field and all fieldnorms. One suffix GET of the file's tail gets the footer, the meta and the hotcache, so opening a segment costs one request.
 - Documents are in Tantivy's doc store (`_source`). There is no Parquet.
 
-### Deletion vectors
+### Native Tantivy delete files
 
-- An upsert or delete of an existing id marks the old document deleted in its segment. The marker is a position in an Iceberg v3 deletion vector, and the position is the Tantivy doc id.
-- Each touched segment has one DV blob per snapshot. A new DV is the union with the old one, which is removed in the same snapshot.
-- At query time the reader builds Tantivy's `.del` file from the DV in memory, so deleted documents never appear.
+- An upsert or delete of an existing id clears the old document's bit in its segment's Tantivy alive bitset; the bit position is the Tantivy doc id.
+- Each `spock-tantivy-delete-v1` blob contains the complete bytes of one native `.del` file, including Tantivy's footer. A `PositionDeletes` manifest entry retains the referenced data file, blob range and deleted-document cardinality for Spock planning, but the payload is not an Iceberg-standard `deletion-vector-v1`. External engines must not interpret it as one.
+- Each touched segment has one current delete blob per snapshot. An Overwrite unions new deletes with the old alive set, writes a replacement `.del` file and removes the old entry in the same snapshot.
+- At query time the reader serves the stored `.del` bytes directly, without building an alive bitset or converting another format, so deleted documents never appear.
 
 ## Write path
 
@@ -60,7 +61,7 @@ flowchart LR
     B[/"Batch file"/] --> P["Plan: validate,<br/>last line wins"]
     P --> R["Resolve ids<br/>in current segments"]
     R --> S["Build one segment<br/>(Puffin file)"]
-    R --> D["Write deletion vectors<br/>for replaced and deleted docs"]
+    R --> D["Write native .del files<br/>for replaced and deleted docs"]
     S --> M["Write metadata:<br/>manifests, snapshot"]
     D --> M
     M --> C{"Swap root.json"}
@@ -77,7 +78,7 @@ sequenceDiagram
     participant W as Writer
     participant S as Storage
     W->>S: GET root.json (version N, ETag)
-    W->>S: PUT segment and DV files (unique names)
+    W->>S: PUT segment and native delete files (unique names)
     W->>S: PUT metadata/uuid.metadata.json (unique name)
     W->>S: PUT root.json {N+1, new location} If-Match: ETag
     alt condition holds
@@ -107,8 +108,8 @@ All data and metadata files have unique names, so no write collides.
 
 ```mermaid
 flowchart LR
-    ww["Writer vs writer"] --> o1["Loser re-resolves ids and rewrites DVs,<br/>or exits lost race (code 3)<br/>if its batch id is no longer greater"]
-    wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new DV"]
+    ww["Writer vs writer"] --> o1["Loser re-resolves ids and rewrites delete files,<br/>or exits lost race (code 3)<br/>if its batch id is no longer greater"]
+    wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new delete file"]
     rd["Reader vs anyone"] --> o3["Readers never write.<br/>A view's files are immutable<br/>until expire and gc run"]
 ```
 
@@ -125,7 +126,7 @@ sequenceDiagram
     R->>S: 2. metadata file it names
     R->>S: 3. manifest list
     R->>S: 4. manifests (parallel)
-    R->>S: 5. segment suffix (footer, meta, hotcache) and DV blobs, one range GET each (parallel)
+    R->>S: 5. segment suffix (footer, meta, hotcache) and native .del blobs, one range GET each (parallel)
     Note over R,S: Query: 3 rounds
     R->>S: 1. term-dictionary blocks of each term, each segment
     R->>S: 2. postings (with positions for phrases)
@@ -135,7 +136,7 @@ sequenceDiagram
 
 - After round 5 the search step runs on cached blocks and makes no request.
 - One Tantivy searcher spans all segments, so BM25 statistics cover the whole snapshot.
-- Statistics count documents a DV deletes until a merge drops them. After a merge they equal an index of the live documents only.
+- Statistics count documents a native delete file hides until a merge drops them. After a merge they equal an index of the live documents only.
 - A cold start is 5 + 3 = 8 rounds. A get by id uses the same three query rounds.
 
 ### Block cache
@@ -149,7 +150,7 @@ flowchart LR
     Dk -->|"miss"| C["Coalesce with the<br/>round's other reads"] --> G["Range GET on S3"] --> Done
 ```
 
-- Segment and DV objects are immutable, so cache entries never go stale. The cache is keyed by (object, 16 KiB block), with a byte budget.
+- Segment and native delete objects are immutable, so cache entries never go stale. The cache is keyed by (object, 16 KiB block), with a byte budget.
 - Coalescing: reads of one round for one object are planned together. Adjacent blocks share one GET, and runs are joined across gaps, smallest gap first, while the wasted bytes stay within a per-round budget.
 - In-flight dedupe: a block another read is already fetching is waited for, not fetched again. Concurrent identical cold queries make the requests of one.
 - A GET per segment per round is the floor, so GETs per query grow with the segment count. Merging keeps it small.
@@ -160,7 +161,7 @@ A long-lived library reader reads `root.json` every `reload_secs` (default 10); 
 
 ## Writer steps
 
-The [write path](#write-path) in order: plan (stream the batch once, validate every line, keep the last line per id), head and check (read the root, refuse a batch id not greater than `spock.last-batch-id` unless forced), resolve (look each id up in every segment), build (stream the batch again into one segment), upload and commit (upload the segment and DV file, then swap the root; on a lost swap, go back to the head check).
+The [write path](#write-path) in order: plan (stream the batch once, validate every line, keep the last line per id), head and check (read the root, refuse a batch id not greater than `spock.last-batch-id` unless forced), resolve (look each id up in every segment), build (stream the batch again into one segment), upload and commit (upload the segment and native delete file, then swap the root; on a lost swap, go back to the head check).
 
 ## Maintenance
 
@@ -173,6 +174,7 @@ flowchart LR
     m --> e --> g
 ```
 
+- Merge copies each input's stored `.del` bytes unchanged into its local Tantivy directory before merging; it does not decode and re-encode another delete format.
 - `grace` must exceed the longest time from a writer's upload to its commit: a segment uploaded but not yet committed looks unreachable.
 - A view older than the `expire` age may lose files, so a server's views live at most its refresh interval plus its longest request.
 - Segment counts matter: a query makes at least one GET per segment per round, so merge keeps them low.

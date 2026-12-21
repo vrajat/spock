@@ -1,4 +1,4 @@
-//! Merge: pick live segments, download them with their DVs as `.del` files, merge them with
+//! Merge: pick live segments, download them with their native `.del` files, merge them with
 //! Tantivy (deleted docs are dropped), upload the result and commit a Replace snapshot.
 //!
 //! The heap and the merge rounds follow `build_segment`: at most `MERGE_FANIN` segments per merge.
@@ -12,15 +12,15 @@ use tantivy::indexer::NoMergePolicy;
 use tokio::io::AsyncWriteExt;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
-use crate::format::dv;
+use crate::format::deletes;
 use crate::format::schema;
 use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
-use crate::index::directory::{DELETE_OPSTAMP, alive_file};
+use crate::index::directory::DELETE_OPSTAMP;
 use crate::maintainer::tokens;
 use crate::table::settle::settle;
-use crate::table::snapshot::{DvRef, LiveSegment, SnapshotBuilder};
+use crate::table::snapshot::{DeleteRef, LiveSegment, SnapshotBuilder};
 use crate::writer::{Failpoint, Step};
 use crate::{Error, Result};
 
@@ -77,8 +77,8 @@ struct Picked {
     segments: Vec<LiveSegment>,
     /// The suffix of each segment, in the same order.
     heads: Vec<SegmentHead>,
-    /// The `merged → DV` map that `replace` checks.
-    map: BTreeMap<String, Option<DvRef>>,
+    /// The `merged → delete file` map that `replace` checks.
+    map: BTreeMap<String, Option<DeleteRef>>,
     /// Every doc is deleted: the segments are dropped and nothing replaces them.
     reclaim: bool,
     /// Deleted docs in the picked segments.
@@ -104,7 +104,7 @@ impl Merger {
 
     /// Merges the live segments if there is more than one or enough docs are deleted.
     /// A `Conflict` rebuilds the Replace on the new head with the same map; `Stale` (a merged
-    /// segment got a new DV or is gone) starts over, up to `max_attempts`.
+    /// segment got a new delete file or is gone) starts over, up to `max_attempts`.
     pub async fn merge(&self) -> Result<MergeReport> {
         arena_bytes(self.config.heap_mib)?;
         for attempt in 1..=self.config.max_attempts {
@@ -173,7 +173,7 @@ impl Merger {
     async fn commit(
         &self,
         mut builder: SnapshotBuilder<'_>,
-        map: &BTreeMap<String, Option<DvRef>>,
+        map: &BTreeMap<String, Option<DeleteRef>>,
         file: Option<&DataFile>,
     ) -> Result<i64> {
         for _ in 0..self.config.max_commit_attempts {
@@ -224,10 +224,15 @@ impl Merger {
         let mut heads = vec![];
         for s in &segments {
             let head = open_head(&self.index, s).await?;
-            total += u64::from(head.meta.max_doc);
+            let max_doc = head.meta.max_doc;
+            total += u64::from(max_doc);
             heads.push(head);
-            if let Some(d) = &s.dv {
-                deleted += dv::read(store, &d.path, d.offset, d.len).await?.len();
+            if let Some(d) = &s.delete {
+                deleted += u64::from(
+                    deletes::read(store, &d.path, d.offset, d.len, Some(max_doc))
+                        .await?
+                        .deleted,
+                );
             }
         }
         let wanted = match segments.len() {
@@ -272,14 +277,19 @@ impl Merger {
                 out.flush().await?;
             }
             let mut count = 0;
-            if let Some(d) = &s.dv {
-                let bits = dv::read(store, &d.path, d.offset, d.len).await?;
-                let bytes = alive_file(head.meta.max_doc, &bits)
-                    .map_err(|e| Error::Invalid(format!("{}: {e}", s.path)))?;
+            if let Some(d) = &s.delete {
+                let delete =
+                    deletes::read(store, &d.path, d.offset, d.len, Some(head.meta.max_doc)).await?;
+                if delete.max_doc != head.meta.max_doc {
+                    return Err(Error::Invalid(format!(
+                        "{}: delete file has {} docs, segment has {}",
+                        s.path, delete.max_doc, head.meta.max_doc
+                    )));
+                }
                 let name = format!("{}.{DELETE_OPSTAMP}.del", head.meta.segment_id);
-                tokio::fs::write(dir.path().join(name), bytes).await?;
-                count = bits.len() as u32;
-                dropped += bits.len();
+                tokio::fs::write(dir.path().join(name), delete.bytes.as_slice()).await?;
+                count = delete.deleted;
+                dropped += u64::from(delete.deleted);
                 with_deletes.insert(head.meta.segment_id.clone());
             }
             listed.push((head.meta.clone(), count));
