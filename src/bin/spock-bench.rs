@@ -178,6 +178,9 @@ enum Command {
         queries_file: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         query_count: usize,
+        /// Open and close a throwaway cache in a temp dir before the real one.
+        #[arg(long)]
+        prewarm_cache: bool,
     },
     /// One reader process of the scale phase: open, report ready, run queries in a closed loop
     /// from the start time on, write a result file.
@@ -262,6 +265,7 @@ async fn run_main() -> ExitCode {
         query_skip,
         queries_file,
         query_count,
+        prewarm_cache,
     }) = cli.command
     {
         let report = probe::run(&probe::Args {
@@ -277,6 +281,7 @@ async fn run_main() -> ExitCode {
             queries_file,
             query_count,
             query_skip,
+            prewarm_cache,
         })
         .await;
         println!("{report}");

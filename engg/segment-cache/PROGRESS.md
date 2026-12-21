@@ -2,6 +2,14 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 open-time instrumentation, open-timing@UNCOMMITTED
+
+Code only; no box run yet. `SegmentCache::open_timings()` (`src/index/segment_cache.rs`) returns `OpenTimings`: lock spawn/lock/legacy clean, and per class (`segments`, `metadata`) blocking-pool spawn, `prepare_dir`, device build, Foyer `build()` and the class total. `spock-bench probe` prints them as `open_phases.cache_open` next to `cache_open_ms` and `reader_open_ms`; `--prewarm-cache` first opens and closes a throwaway 16 MiB memory + 64 MiB disk cache in a temp dir (`open_phases.prewarm_ms`). `SPOCK_CACHE_DIRECT=1` opens the disk tier with `O_DIRECT | O_NOATIME` (Linux only; Foyer's `with_direct` does not exist elsewhere); default unchanged.
+
+Laptop (macOS, file:// root, 20k docs, 4 segments, 4 GiB disk, 256 MiB memory, release, 3 fresh processes each), indicative only: empty cache 42-47 ms; populated 21-26 ms; populated + prewarm 27-61 ms (prewarm itself 40-92 ms). Everything outside Foyer's `build()` is under 1 ms (lock, prepare_dir, device, blocking-pool spawn); `build()` is 10-35 ms per class. Foyer's `build()` creates one file per block and recovers every block (see report); on a laptop the prewarm did not remove the cost, so it is not obviously first-in-process work here. The box must decide.
+
+Box commands: in the report that handed this off; results go in a new entry.
+
 ## 2026-12-21 NQ results and review, segment-cache-review@f08d7ce
 
 Box run of `~/box-nq.sh` (build `f1dc8fa`, 13:48 to 14:45 UTC): first 10,000 NQ-open questions, one pass in order, 8 segments, 256 MiB memory. All runs passed, 0 retries, 0 dropped writes. Raw JSON and `open-time.log`: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m-nq/f1dc8fa/`. Per-1,000 windows are in `website/data/cache-w1m-s3.json` (`scripts/cache_extract.py <results> <nq-results>`), on `website/docs/benchmarks/segment-cache.md`.

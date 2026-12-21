@@ -456,6 +456,51 @@ pub struct ClassStats {
     pub dropped_writes_buffer: u64,
 }
 
+/// Milliseconds spent in each phase of opening one cache class (see
+/// [`SegmentCache::open_timings`]). Phases that a class does not have are 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ClassOpenTimings {
+    /// Handing `prepare_dir` to the blocking pool until it starts: the cost of the first
+    /// blocking thread, or of waiting for one.
+    pub prepare_spawn_ms: f64,
+    /// `prepare_dir` itself: create the directory, read the marker, wipe or keep, write it.
+    pub prepare_dir_ms: f64,
+    /// `FsDeviceBuilder::build`.
+    pub device_ms: f64,
+    /// Foyer's `HybridCacheBuilder::build`: the block engine (one file per block created and
+    /// sized, flushers started, write buffers allocated) and the recovery scan of every block.
+    pub foyer_build_ms: f64,
+    /// The whole `Class::build`.
+    pub total_ms: f64,
+}
+
+/// Milliseconds spent opening a [`SegmentCache`], by phase.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct OpenTimings {
+    /// Handing the lock and legacy cleanup to the blocking pool until it starts.
+    pub lock_spawn_ms: f64,
+    /// `lock_dir` (create the directory, take the lock).
+    pub lock_ms: f64,
+    /// `clean_legacy_root`.
+    pub clean_legacy_ms: f64,
+    pub segments: ClassOpenTimings,
+    pub metadata: ClassOpenTimings,
+    /// The whole `SegmentCache::build`.
+    pub total_ms: f64,
+}
+
+fn elapsed_ms(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+/// Whether `SPOCK_CACHE_DIRECT=1` asks for direct I/O on the disk tier. Foyer offers it on
+/// Linux only (`O_DIRECT | O_NOATIME`); elsewhere the variable is ignored. Its buffers and block sizes are
+/// page-aligned (blocks are at least 1 MiB), so no setting here has to change with it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn direct_io() -> bool {
+    std::env::var("SPOCK_CACHE_DIRECT").is_ok_and(|v| v == "1")
+}
+
 /// One Foyer hybrid cache: a class of objects with its own budgets.
 #[derive(Debug)]
 struct Class {
@@ -478,7 +523,9 @@ impl Class {
         memory_bytes: usize,
         disk: Option<(PathBuf, usize)>,
         tuning: Tuning,
-    ) -> io::Result<Class> {
+    ) -> io::Result<(Class, ClassOpenTimings)> {
+        let t_total = std::time::Instant::now();
+        let mut timings = ClassOpenTimings::default();
         let registry = CounterRegistry::default();
         let counters = registry.counters.clone();
         // Foyer splits the memory budget over its shards: a small cache gets one.
@@ -497,11 +544,12 @@ impl Class {
             .with_weighter(|_: &CacheKey, value: &Bytes| ENTRY_OVERHEAD + value.len())
             .storage();
         let (cache, capacity, has_disk) = match disk {
-            None => (
-                builder.build().await.map_err(io::Error::other)?,
-                memory_bytes as u64,
-                false,
-            ),
+            None => {
+                let t = std::time::Instant::now();
+                let cache = builder.build().await.map_err(io::Error::other)?;
+                timings.foyer_build_ms = elapsed_ms(t);
+                (cache, memory_bytes as u64, false)
+            }
             Some((dir, disk_bytes)) => {
                 if disk_bytes < MIN_DISK_BYTES {
                     return Err(io::Error::new(
@@ -515,38 +563,53 @@ impl Class {
                     disk_bytes,
                 };
                 let prepared = dir.clone();
-                tokio::task::spawn_blocking(move || prepare_dir(&prepared, &want))
-                    .await
-                    .map_err(io::Error::other)??;
-                let device = FsDeviceBuilder::new(&dir)
-                    .with_capacity(disk_bytes)
-                    .build()
-                    .map_err(io::Error::other)?;
+                let t_spawn = std::time::Instant::now();
+                let (spawn_ms, prepare_ms) = tokio::task::spawn_blocking(move || {
+                    let spawn_ms = elapsed_ms(t_spawn);
+                    let t = std::time::Instant::now();
+                    prepare_dir(&prepared, &want).map(|_| (spawn_ms, elapsed_ms(t)))
+                })
+                .await
+                .map_err(io::Error::other)??;
+                timings.prepare_spawn_ms = spawn_ms;
+                timings.prepare_dir_ms = prepare_ms;
+                let t = std::time::Instant::now();
+                let device = FsDeviceBuilder::new(&dir).with_capacity(disk_bytes);
+                #[cfg(target_os = "linux")]
+                let device = device.with_direct(direct_io());
+                let device = device.build().map_err(io::Error::other)?;
+                timings.device_ms = elapsed_ms(t);
                 let engine = BlockEngineConfig::new(device)
                     .with_block_size(tuning.block_size)
                     .with_recover_concurrency(RECOVER_CONCURRENCY)
                     .with_flushers(FLUSHERS)
                     .with_buffer_pool_size(tuning.buffer_pool)
                     .with_submit_queue_size_threshold(tuning.submit_queue);
+                let t = std::time::Instant::now();
                 let cache = builder
                     .with_io_engine_config(PsyncIoEngineConfig::new())
                     .with_engine_config(engine)
                     .build()
                     .await
                     .map_err(io::Error::other)?;
+                timings.foyer_build_ms = elapsed_ms(t);
                 (cache, disk_bytes as u64, true)
             }
         };
-        Ok(Class {
-            cache,
-            capacity,
-            has_disk,
-            counters,
-            writes: Mutex::new(()),
-            memory_hits: AtomicU64::new(0),
-            disk_hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        })
+        timings.total_ms = elapsed_ms(t_total);
+        Ok((
+            Class {
+                cache,
+                capacity,
+                has_disk,
+                counters,
+                writes: Mutex::new(()),
+                memory_hits: AtomicU64::new(0),
+                disk_hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            },
+            timings,
+        ))
     }
 
     fn dropped_writes(&self) -> DroppedWrites {
@@ -646,6 +709,7 @@ pub struct SegmentCache {
     inflight: InflightMap,
     /// The directory lock, held until [`SegmentCache::close`] or the last clone is dropped.
     lock: Arc<Mutex<Option<File>>>,
+    timings: OpenTimings,
 }
 
 /// Removes a metadata fetch from the in-flight map when its last waiter leaves, or when it
@@ -673,17 +737,29 @@ impl Drop for InflightGuard {
 
 impl SegmentCache {
     async fn build(config: &CacheConfig, tuning: Tuning) -> io::Result<Self> {
+        let t_total = std::time::Instant::now();
+        let mut timings = OpenTimings::default();
         let mut lock = None;
         let (seg_dir, meta_dir) = match &config.disk_dir {
             Some(dir) => {
                 // Lock before anything is wiped: a directory in use is left alone.
                 let root = dir.clone();
-                let (file, legacy) = tokio::task::spawn_blocking(move || {
-                    let file = lock_dir(&root)?;
-                    clean_legacy_root(&root).map(|n| (file, n))
-                })
-                .await
-                .map_err(io::Error::other)??;
+                let t_spawn = std::time::Instant::now();
+                let (file, legacy, spawn_ms, lock_ms, clean_ms) =
+                    tokio::task::spawn_blocking(move || {
+                        let spawn_ms = elapsed_ms(t_spawn);
+                        let t = std::time::Instant::now();
+                        let file = lock_dir(&root)?;
+                        let lock_ms = elapsed_ms(t);
+                        let t = std::time::Instant::now();
+                        clean_legacy_root(&root)
+                            .map(|n| (file, n, spawn_ms, lock_ms, elapsed_ms(t)))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                timings.lock_spawn_ms = spawn_ms;
+                timings.lock_ms = lock_ms;
+                timings.clean_legacy_ms = clean_ms;
                 if legacy > 0 {
                     eprintln!(
                         "cache: removed {legacy} legacy .blk file(s) of the old file tier from {}",
@@ -699,20 +775,30 @@ impl SegmentCache {
             }
             None => (None, None),
         };
-        let segments = Class::build("segments", config.memory_bytes, seg_dir, tuning).await?;
-        let metadata = Class::build(
+        let (segments, seg_timings) =
+            Class::build("segments", config.memory_bytes, seg_dir, tuning).await?;
+        let (metadata, meta_timings) = Class::build(
             "metadata",
             config.metadata_memory_bytes,
             meta_dir,
             Tuning::for_disk(config.metadata_disk_bytes, METADATA_POOL_FLOOR),
         )
         .await?;
+        timings.segments = seg_timings;
+        timings.metadata = meta_timings;
+        timings.total_ms = elapsed_ms(t_total);
         Ok(Self {
             segments: Arc::new(segments),
             metadata: Arc::new(metadata),
             inflight: Arc::default(),
             lock: Arc::new(Mutex::new(lock)),
+            timings,
         })
+    }
+
+    /// Where the time of opening this cache went, by phase.
+    pub fn open_timings(&self) -> OpenTimings {
+        self.timings
     }
 
     /// Whether segment blocks missing from memory can be on a disk tier.
