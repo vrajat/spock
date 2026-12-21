@@ -192,8 +192,12 @@ func main() {
 	// No transparent gzip: it would add a header and change what a Range request returns.
 	proxy.Transport = &http.Transport{
 		DisableCompression:  true,
+		// Reuse a bounded pool to MinIO. Without a cap, bursts above the idle pool open new
+		// connections faster than the listen backlog (macOS somaxconn 128) accepts them, and
+		// dials time out as 502s. Requests beyond the cap wait for a free connection.
 		MaxIdleConns:        512,
 		MaxIdleConnsPerHost: 512,
+		MaxConnsPerHost:     512,
 		IdleConnTimeout:     60 * time.Second,
 	}
 	// The incoming Host header is kept (the default of the reverse proxy), which is what the
