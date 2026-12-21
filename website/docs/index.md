@@ -2,35 +2,33 @@
 
 This project explores the cost of serving a slow-changing search index.
 
-spock makes the following assumptions:
-
-* Documents are ingested in batches, every 15 minutes or less often.
-* Readers are ephemeral and scale with the workload.
-* The index size is unbounded. The benchmarks test one size: 1M documents, about 1 GB.
-
-Benchmarks on a POC (1M documents, W1M, on S3) show that:
-
 <div class="grid cards" markdown>
+
+-   <span class="stat">$141 a month</span>
+
+    to serve 100M documents at 10 queries a second, with 100,000 changes a day. The reader machine is 92% of it. [Cost](cost.md)
+
+-   <span class="stat">35 ms</span>
+
+    per real question (p50) once a reader's disk cache has warmed. [Segment cache](benchmarks/segment-cache.md)
 
 -   <span class="stat">326 ms</span>
 
-    for the first query from a fresh process (p50), reading the index straight from S3.
-
--   <span class="stat">$0.0069</span>
-
-    in S3 GET requests per 1,000 cold queries.
-
--   <span class="stat">2.0 ms</span>
-
-    per query (p50) once a reader has a warm disk cache, with no S3 requests.
+    for a fresh process to open the index on S3 and answer its first query (p50). [Reads](benchmarks/reads.md)
 
 -   <span class="stat">0.2 s</span>
 
-    for a committed batch to become visible to readers, with no errors or mixed versions while 4 readers queried through 20 loads and 10 merges.
+    from commit until readers see a batch, with no errors or mixed versions. [Writes](benchmarks/writes.md)
 
 </div>
 
-Adding readers scales: 16 reader processes on S3 answered 15.7 times as many queries per second as one, with the same latency. See [Do reads scale?](scale.md).
+Adding readers scales too: 16 reader processes on S3 answered 15.7 times as many queries per second as one, with the same latency. See [Do reads scale?](scale.md).
+
+spock makes the following assumptions:
+
+* Documents are ingested in batches, every 15 minutes or less often.
+* Readers are ephemeral and scale with the workload. Each keeps a cache of the blocks it has read, in memory and on local disk.
+* The index size is unbounded. The benchmarks ran on 1M documents, about 1 GB, on S3.
 
 ## Architecture
 
@@ -71,13 +69,15 @@ flowchart LR
 * A 1% batch (10,001 ops) took 2.1 s on S3, a 10% batch took 19.0 s, and the initial load of 1M documents took 95 s.
 * After a commit, a fresh reader sees the batch's last operation about 0.2 s later (213 ms for the 1% batch, 224 ms for the 10% batch).
 
-## Cold and warm queries
+## Queries
 
-A cold query runs in a fresh process with empty caches: open the index, then query. A warm query runs in a long-lived reader that has filled its cache.
+A fresh process with empty caches opens the index and answers its first query in 326 ms at p50 and 459 ms at p99.
 
---8<-- "snippets/charts/cold-vs-warm.html"
+A reader that stays up fills its cache as it goes. Over 10,000 [Natural Questions](benchmarks/segment-cache.md#real-questions), a reader with a 1 GiB disk cache went from 12.5 GETs to 0.75 GETs a question, and its p50 from 78 ms to 35 ms. A question that needs nothing from S3 still takes about 27 ms, because spock scores every matching document.
 
-Cold, the p50 is 326 ms and the p99 is 459 ms. Warm, the p50 is 2.0 ms and the p99 is 14.1 ms, from 10,000 measured queries with 0 S3 requests. The axis is logarithmic. Details are on the [benchmarks](benchmarks/index.md) page.
+--8<-- "snippets/charts/cache-nq-ends.html"
+
+More in [Benchmarks](benchmarks/index.md).
 
 ## Try it
 
@@ -134,33 +134,4 @@ A name (a namespace and an index) is a path under a root: `<root>/<namespace>/<i
 
     See [OpenSearch API](opensearch.md). The server is built with the `server` feature and never writes.
 
-`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works/index.md).
-
-### Batch format
-
-A batch is one file: `.jsonl`, `.jsonl.gz`, or standard input. The first line decides the format.
-
-=== "JSONL"
-
-    ```json
-    {"op":"upsert","id":"a1","title":"Iceberg on S3","body":"Tables without a catalog.","url":"https://example.com/a1","fields":{"lang":"en","year":2026}}
-    {"op":"delete","id":"a0"}
-    ```
-
-    - `id`, `title`, `body` and `url` are strings. `id` is not empty.
-    - `fields` is an object of flat values (string, number or bool). They become exact-match attributes.
-    - Unknown keys and blank lines are errors.
-
-=== "_bulk"
-
-    ```json
-    {"index":{"_id":"a1"}}
-    {"title":"Iceberg on S3","body":"Tables without a catalog.","url":"https://example.com/a1","lang":"en","year":2026}
-    {"delete":{"_id":"a0"}}
-    ```
-
-    - A file whose first line is an OpenSearch bulk action (`index`, `create`, `delete`) is read as `_bulk` NDJSON.
-    - `title`, `body` and `url` are document fields. Every other key becomes an attribute.
-    - `update` is rejected.
-
-The whole batch is validated before anything is written, and the first bad line is reported by number. For one `id`, the last line wins. An upsert replaces the whole document, and deleting a missing `id` is not an error.
+`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works/index.md). The batch file format is in [Writes and commits](how-it-works/writes.md#batch-format).

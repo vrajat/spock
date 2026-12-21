@@ -64,3 +64,32 @@ flowchart LR
     wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new DV"]
     rd["Reader vs anyone"] --> o3["Readers never write.<br/>A view's files are immutable<br/>until expire and gc run"]
 ```
+
+## Batch format
+
+A batch is one file: `.jsonl`, `.jsonl.gz`, or standard input. The first line decides the format.
+
+=== "JSONL"
+
+    ```json
+    {"op":"upsert","id":"a1","title":"Iceberg on S3","body":"Tables without a catalog.","url":"https://example.com/a1","fields":{"lang":"en","year":2026}}
+    {"op":"delete","id":"a0"}
+    ```
+
+    - `id`, `title`, `body` and `url` are strings. `id` is not empty.
+    - `fields` is an object of flat values (string, number or bool). They become exact-match attributes.
+    - Unknown keys and blank lines are errors.
+
+=== "_bulk"
+
+    ```json
+    {"index":{"_id":"a1"}}
+    {"title":"Iceberg on S3","body":"Tables without a catalog.","url":"https://example.com/a1","lang":"en","year":2026}
+    {"delete":{"_id":"a0"}}
+    ```
+
+    - A file whose first line is an OpenSearch bulk action (`index`, `create`, `delete`) is read as `_bulk` NDJSON.
+    - `title`, `body` and `url` are document fields. Every other key becomes an attribute.
+    - `update` is rejected.
+
+The whole batch is validated before anything is written, and the first bad line is reported by number. For one `id`, the last line wins. An upsert replaces the whole document, and deleting a missing `id` is not an error.
