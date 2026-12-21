@@ -2,6 +2,31 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 NQ results and review, segment-cache-review@f08d7ce
+
+Box run of `~/box-nq.sh` (build `f1dc8fa`, 13:48 to 14:45 UTC): first 10,000 NQ-open questions, one pass in order, 8 segments, 256 MiB memory. All runs passed, 0 retries, 0 dropped writes. Raw JSON and `open-time.log`: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m-nq/f1dc8fa/`. Per-1,000 windows are in `website/data/cache-w1m-s3.json` (`scripts/cache_extract.py <results> <nq-results>`), on `website/docs/benchmarks/segment-cache.md`.
+
+Results, recomputed by the lead from the JSON:
+- No disk tier: flat after the first 1,000 at about 8 GETs/q, p50 70–74 ms. 256 MiB disk: flat at 6.5–6.8 GETs/q, p50 64–70 ms; S3 bytes 1,670 MiB against 2,010 MiB with no disk tier, so blocks are refetched (capacity misses).
+- 1 GiB disk: not flat. GETs/q per window 12.5, 4.3, 3.0, 2.3, 1.8, 1.5, 1.2, 1.1, 0.9, 0.75; p50 78 to 35 ms; questions with no GET 1% to 56%. 4 GiB is identical to the count (29,375 GETs, 46,408 misses, 0 dropped): no eviction, every miss is a first touch. The stream read 725 MiB of distinct blocks (784 with gap blocks), 75% of the 971 MiB of segments, so W1M cannot separate 1 GiB from 4 GiB.
+- A question with no GET takes 27 ms at p50 (luceneutil replay: 4.7 ms). Latency follows the match count (`total`): 15 ms under 0.5M matches, 29 ms over 0.9M; median 0.87M of 1M. `Warmed::collect` (`src/query/search.rs`) collects `(Count, TopDocs)`, so the exact count rules out block-max WAND. Likely CPU in scoring; not measured. One miss round adds about 24 ms (1-GET p50 51 ms).
+- The disk tier runs through the OS page cache: Foyer's `FsDeviceBuilder` defaults to `direct: false` and the code never sets it; less than 1 GB written on a 16 GiB box.
+- Pairing memory and foyer in one process is not a confound (order alternates per step; p50 differs by under 1 ms by position).
+- The bench refreshes before every query: 1 GET each, 10,000 refresh GETs against 29,375 query GETs (5,000 against 5,455 in the last half). Cost figures must state it.
+
+Cache open: `open_time_by_disk_size` on the box's NVMe: 64 MiB empty 127 ms / populated 58 ms; 1 GiB 70 / 16; 4 GiB 70 / 9. The test runs the same code as the restart (`CacheConfig::with_disk`, both classes, same buffer pools, lock, prepare, one file per device block), so the restart's 170–280 ms is not disk size, the second cache, buffer pools or recovery. It matches first-in-process cost: the test's first open took 127 ms, NQ runs' first opens 120–134 ms, a second open in `nq-disk256` 91 ms; reader open is about 210 ms first and 114 ms second in a process. Not yet timed by phase.
+
+Corrections: my status note said the windows were flat after 1,000 for every tier; that holds only for no disk tier and 256 MiB.
+
+Site: segment-cache.md rewritten around the NQ curve; improvements.md restates the open-cost item and adds "Count matches only when asked"; cache.md notes how long real questions keep touching new blocks.
+
+Next (none started):
+1. Time each phase of `SegmentCache::build` and reader open in fresh `spock-bench probe` processes at 4 GiB, 5x empty and 5x populated, plus a variant that first opens a throwaway 16 MiB cache.
+2. Split warm (block reads) from collect (scoring) time per query; one run with `TopDocs` only on the zero-GET NQ questions.
+3. Disk tier with direct I/O, or label disk hits as page-cache backed (done on the site).
+4. A disk tier smaller than the touched set (e.g. 512 MiB) or a larger index, to make disk size matter.
+5. Earlier open items: summarizer refresh split, `cost.md` rewrite, the `f1dc8fa` review's minor items.
+
 ## 2026-12-21 workloads, segment-cache-review@7440bc1
 
 The replayed luceneutil passes only measure a fully warm cache. Two candidate realistic workloads were checked.

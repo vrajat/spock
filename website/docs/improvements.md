@@ -11,7 +11,8 @@ The POC stops at the benchmarks. The measurements point to a few changes that wo
 | [Term filters per segment](#term-filters-per-segment) | Lookups by id visit every segment | Lucene, Cassandra | Id lookups read one segment |
 | [Spread keys across S3 prefixes](#spread-keys-across-s3-prefixes) | About 500 cold queries per second per index before S3 throttles | Standard S3 practice | Request limit grows with the number of prefixes |
 | [Size upload parts by segment](#size-upload-parts-by-segment) | Segments over about 78 GiB cannot be uploaded | S3 multipart guidance | Up to S3's 5 TB object limit |
-| [Open the disk cache faster](#open-the-disk-cache-faster) | Opening a 4 GiB disk cache takes about 200 ms, so a restart is slower with it than without | Foyer recovery options | A restart that is faster, not only cheaper |
+| [Open the disk cache faster](#open-the-disk-cache-faster) | Opening the disk cache takes about 200 ms in a new process, so a restart is slower with it than without | | A restart that is faster, not only cheaper |
+| [Count matches only when asked](#count-matches-only-when-asked) | Every query scores every matching document to return an exact count | Lucene and OpenSearch (`track_total_hits`) | Questions of common words skip most of their matches |
 | [Time out requests](#time-out-requests) | One stuck GET stalls a query. Retries are built | Every S3 client | Bounded tail latency |
 
 ## Where the cost goes
@@ -117,11 +118,21 @@ flowchart LR
 
 ## Open the disk cache faster
 
-**Problem.** A reader restarted on a filled 4 GiB disk cache opened the index with 1 GET instead of 19, but took 284 ms against 205 ms with no disk tier. Opening the cache itself took about 180 to 230 ms, whether the cache was empty or full. The disk cache makes a restart cheaper, not faster.
+**Problem.** A reader restarted on a filled 4 GiB disk cache opened the index with 1 GET instead of 19, but took 284 ms against 205 ms with no disk tier. Opening the cache itself took 170 to 280 ms in a new process, whether the cache was empty or full. The same open, run as a test, took 70 ms empty and 9 to 16 ms populated at 1 GiB and 4 GiB, so the size of the disk is not the cause. Most of the cost looks like work a new process does once.
 
-**Change.** First find where the time goes: run the cache open at several disk sizes, empty and full, with and without the metadata disk tier. Then either tune Foyer's recovery, or open the cache in the background and serve the first queries from S3 until it is ready.
+**Change.** First time each part of opening the cache in a new process. Then move that work out of the way, for example by opening the cache in the background and serving the first queries from S3 until it is ready.
 
 **Expected effect.** A restart on a filled cache that is both cheaper and faster than a cold one. Until it is measured, this is the one place where the disk tier costs latency.
+
+## Count matches only when asked
+
+**Problem.** spock returns an exact count of matching documents with every result, so it scores every match. Real questions are ORs of common words: on W1M the median Natural Questions question matches 870,000 of the 1M documents, and takes 27 ms even when nothing comes from S3. The time grows with the number of matches, from 15 ms under 500,000 to 29 ms over 900,000.
+
+**Change.** Count exactly only up to a limit, or when the request asks for it, and otherwise collect only the top results. Then the search can skip blocks of documents whose best possible score cannot reach the top 10.
+
+**Prior art.** Lucene's block-max WAND skips documents that cannot make the top k when the total is not needed. OpenSearch counts exactly only up to 10,000 by default (`track_total_hits`).
+
+**Expected effect.** Cached questions of common words get much faster. How much is not measured: the first step is to time scoring separately from reading blocks.
 
 ## Time out requests
 

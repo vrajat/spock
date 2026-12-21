@@ -55,7 +55,7 @@ flowchart LR
 - Segment reads are cached in 16 KiB blocks of an object, under one byte budget.
 - Coalescing: reads of one round for one object are planned together. Adjacent blocks share one GET, and runs are joined across gaps, smallest gap first, while the wasted bytes stay within a per-round budget.
 - In-flight dedupe: a block another read is already fetching is waited for, not fetched again. Concurrent identical cold queries on one reader make the requests of one. Readers in one process share the cache, so a block one reader has fetched is a hit for the others, but the in-flight dedupe is per reader: two readers that miss the same block at the same moment both fetch it. Concurrent reads of one metadata file also share one fetch.
-- A GET per segment per round is the floor on a miss, so a cold query's GETs grow with the segment count. Merging keeps it small. A warm reader whose disk tier holds its working set made no GETs per query at 1 and at 8 segments on W1M.
+- A GET per segment per round is the floor on a miss, so a cold query's GETs grow with the segment count. Merging keeps it small. A warm reader whose disk tier holds its working set made no GETs per query at 1 and at 8 segments on W1M. Real questions keep touching new blocks for a long time: over 10,000 Natural Questions, the share of questions with no GET was still rising, from 6% to 56%.
 
 ## Disk tier and restarts
 

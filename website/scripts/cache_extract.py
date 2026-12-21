@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Summarize one segment-cache box run into data/cache-w1m-s3.json.
 
-Usage: python3 scripts/cache_extract.py <results-dir>
+Usage: python3 scripts/cache_extract.py <results-dir> [<nq-results-dir>]
 
 <results-dir> holds the livebench JSON files of one build (restart-1seg.json,
 restart-8seg.json, steps-1seg-b32.json, steps-8seg-b32.json, qps-8seg-b32.json,
 write-8seg-b32.json), as written by the box scripts. Rows come from
 scripts/bench/summarize-live.py, except the per-commit refresh costs, which it
-does not split out.
+does not split out. <nq-results-dir> holds nq-disk256.json, nq-disk1024.json and
+nq-disk4096.json: one pass of Natural Questions, summarized per 1,000 queries.
 """
 import csv, io, json, pathlib, statistics, subprocess, sys
 
@@ -25,7 +26,27 @@ def num(r, k):
     return round(float(r[k]), 2)
 
 
-def main(src):
+def nq_windows(path, variant, size=1000):
+    """Per window of `size` consecutive steps of a single-pass stream: nearest-rank
+    p50/p90/p99, mean GETs and KiB per query, and the share of queries with no GET."""
+    rs = [r for r in json.loads(path.read_text())["rows"] if r["variant"] == variant]
+    rs.sort(key=lambda r: r["step"])
+    out = []
+    for i in range(0, len(rs), size):
+        w = rs[i:i + size]
+        ms = sorted(r["query"]["ms"] for r in w)
+        pick = lambda p: round(ms[min(len(ms) - 1, max(0, -(-p * len(ms) // 100) - 1))], 2)
+        out.append({
+            "first": i + 1, "n": len(w),
+            "p50": pick(50), "p90": pick(90), "p99": pick(99),
+            "gets_per_q": round(sum(r["query"]["gets"] for r in w) / len(w), 2),
+            "kib_per_q": round(sum(r["query"]["bytes"] for r in w) / len(w) / 1024, 1),
+            "zero_get_share": round(sum(1 for r in w if r["query"]["gets"] == 0) / len(w), 3),
+        })
+    return out
+
+
+def main(src, nq=None):
     src = pathlib.Path(src)
     data = {"commit": None, "steps": {}, "qps": [], "restart": {}, "refresh": {}}
     for segs in (1, 8):
@@ -74,9 +95,17 @@ def main(src):
             "poll_ms_median": round(statistics.median(x["ms"] for x in poll), 1),
             "poll_gets_median": statistics.median(x["gets"] for x in poll),
         }
+    if nq:
+        nq = pathlib.Path(nq)
+        data["nq"] = {
+            "none": nq_windows(nq / "nq-disk256.json", "memory"),
+            "256 MiB": nq_windows(nq / "nq-disk256.json", "foyer"),
+            "1 GiB": nq_windows(nq / "nq-disk1024.json", "foyer"),
+            "4 GiB": nq_windows(nq / "nq-disk4096.json", "foyer"),
+        }
     out = ROOT / "data" / "cache-w1m-s3.json"
     out.write_text(json.dumps(data, indent=1) + "\n")
     print("wrote", out)
 
 
-main(sys.argv[1])
+main(*sys.argv[1:3])
