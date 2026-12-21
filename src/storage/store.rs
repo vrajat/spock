@@ -94,6 +94,11 @@ impl Counters {
         (out, counters.snapshot())
     }
 
+    /// A point-in-time copy of the enclosing [`Counters::scope`]'s counters, if any.
+    pub fn scope_snapshot() -> Option<Counts> {
+        current_scope().map(|s| s.snapshot())
+    }
+
     fn total(&self) -> u64 {
         self.requests
             .iter()
