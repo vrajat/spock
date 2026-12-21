@@ -522,17 +522,36 @@ impl SegmentHead {
     /// Reads the footer, meta and hotcache with one suffix GET of `first_read` bytes; more
     /// range GETs only if they do not fit. `size` comes from the manifest.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<SegmentHead> {
+        Self::read_via(key, size, first_read, |r| store.read_range(key, r)).await
+    }
+
+    /// [`SegmentHead::read`] with the range reads done by `read`, so a caller can serve them
+    /// from a cache before the store.
+    pub async fn read_via<F, Fut>(
+        key: &str,
+        size: u64,
+        first_read: u64,
+        read: F,
+    ) -> Result<SegmentHead>
+    where
+        F: Fn(Range<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<Bytes>>,
+    {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
-        let mut tail = Tail::read(store, key, size, first_read).await?;
+        let mut tail = Tail::read_via(key, size, first_read, &read).await?;
         let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?.clone();
         let hot = tail
             .find(HOTCACHE_BLOB)
             .ok_or_else(|| bad(HOTCACHE_BLOB))?
             .clone();
-        tail.extend_to(store, key, meta.offset.min(hot.offset))
-            .await?;
-        let meta: SegmentMeta = serde_json::from_slice(&tail.blob(&meta)?)?;
-        let hotcache = Hotcache::decode(tail.blob(&hot)?)?;
+        tail.extend_via(meta.offset.min(hot.offset), &read).await?;
+        Self::decode(key, &tail, &meta, &hot)
+    }
+
+    fn decode(key: &str, tail: &Tail, meta: &BlobMeta, hot: &BlobMeta) -> Result<Self> {
+        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
+        let meta: SegmentMeta = serde_json::from_slice(&tail.blob(meta)?)?;
+        let hotcache = Hotcache::decode(tail.blob(hot)?)?;
         let files = tail
             .blobs
             .iter()

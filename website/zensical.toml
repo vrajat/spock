@@ -7,12 +7,26 @@ site_dir = "site"
 repo_url = "https://github.com/vrajat/spock"
 repo_name = "vrajat/spock"
 extra_css = ["stylesheets/extra.css"]
+extra_javascript = ["javascripts/cost-calculator.js"]
 nav = [
   {"Home" = "index.md"},
   {"What it costs to serve" = "cost.md"},
   {"Do reads scale?" = "scale.md"},
-  {"How it works" = "how-it-works.md"},
-  {"Benchmarks" = "benchmarks.md"},
+  {"How it works" = [
+    "how-it-works/index.md",
+    {"Storage layout" = "how-it-works/layout.md"},
+    {"Writes and commits" = "how-it-works/writes.md"},
+    {"Reads" = "how-it-works/reads.md"},
+    {"Cache" = "how-it-works/cache.md"},
+    {"Maintenance" = "how-it-works/maintenance.md"},
+  ]},
+  {"Benchmarks" = [
+    "benchmarks/index.md",
+    {"Reads" = "benchmarks/reads.md"},
+    {"Writes" = "benchmarks/writes.md"},
+    {"Segment cache" = "benchmarks/segment-cache.md"},
+    {"Method and all numbers" = "benchmarks/method.md"},
+  ]},
   {"What could be better" = "improvements.md"},
   {"OpenSearch API" = "opensearch.md"},
 ]
@@ -20,7 +34,7 @@ nav = [
 [project.theme]
 features = [
   "navigation.instant",
-  "navigation.sections",
+  "navigation.indexes",
   "navigation.top",
   "content.code.copy",
   "content.tabs.link",

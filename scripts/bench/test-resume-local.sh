@@ -152,7 +152,7 @@ fi
 grep -q "was staged with other hashes" "$T/stale.log" || { cat "$T/stale.log"; fail "no staged-hashes error"; }
 echo "ok: a prefix staged with other hashes is rejected"
 
-echo "== S3 mode passes --warm-disk-cache and --queries (stub aws and spock-bench)"
+echo "== S3 mode passes --warm-cache-dir and --queries (stub aws and spock-bench)"
 mkdir -p "$T/s3/bin" "$T/s3/remote"
 cat > "$T/s3/bin/aws" <<'AWS'
 #!/usr/bin/env bash
@@ -190,7 +190,7 @@ STUB_REMOTE="$T/s3/remote" STUB_ARGS="$T/s3/args.log" PATH="$T/s3/bin:$PATH" SPO
   SPOCK_S3_BASE=s3://stub SPOCK_BENCH_BIN="$T/s3/bin/stub-bench" SPOCK_WORK="$T/s3/work" \
   SPOCK_BENCH_ROOT="file://$T/s3/sroot" SPOCK_PHASES=warm SPOCK_RUN=s3r \
   bash "$SELF_DIR/box-run.sh" > "$T/s3.log" 2>&1 || { cat "$T/s3.log"; fail "S3 mode stub run failed"; }
-grep -q -- "--warm-disk-cache $T/s3/work/warm-cache" "$T/s3/args.log" || { cat "$T/s3/args.log"; fail "S3 mode lost --warm-disk-cache"; }
+grep -q -- "--warm-cache-dir $T/s3/work/warm-cache" "$T/s3/args.log" || { cat "$T/s3/args.log"; fail "S3 mode lost --warm-cache-dir"; }
 grep -q -- "--queries $T/s3/work/data/queries/lq-smoke.jsonl" "$T/s3/args.log" || fail "S3 mode lost --queries"
 echo "ok: both flags reach spock-bench in S3 mode"
 

@@ -4,7 +4,6 @@
 //! [`Reader`] swaps its current view with `ArcSwap`; a request in flight keeps its view.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,11 +24,12 @@ use crate::format::schema::{
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
+use crate::index::{CacheConfig, SegmentCache};
 use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
-use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
+use crate::query::search::{Hit, SearchRequest, SearchResult, SearchTimings, SnapshotSearcher};
 use crate::storage::{Counters, Counts};
-use crate::table::snapshot::{LiveSegment, live_segments_at};
+use crate::table::snapshot::{LiveSegment, live_segments_at_counted};
 use crate::{Error, Result};
 
 /// Reader settings.
@@ -37,10 +37,11 @@ use crate::{Error, Result};
 pub struct ReaderConfig {
     /// Bytes of the first suffix read of a segment file; a longer suffix costs a second read.
     pub first_read: u64,
-    /// Memory budget of the block cache.
-    pub cache_bytes: usize,
-    /// Directory for the block cache's disk tier, if any.
-    pub disk_cache: Option<PathBuf>,
+    /// The one cache: a Foyer hybrid cache whose memory tier is the RAM cache and whose
+    /// optional disk tier is the SSD cache. It holds segment blocks (a segment's suffix is
+    /// read through it), immutable Iceberg metadata and deletion vectors. Clones of the
+    /// config, and so every reader and server index built from them, share one opened cache.
+    pub cache: CacheConfig,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
 }
@@ -49,8 +50,7 @@ impl Default for ReaderConfig {
     fn default() -> Self {
         ReaderConfig {
             first_read: DEFAULT_FIRST_READ,
-            cache_bytes: 256 << 20,
-            disk_cache: None,
+            cache: CacheConfig::default(),
             reload_secs: 10,
         }
     }
@@ -69,6 +69,7 @@ struct Shared {
     catalog: SpockCatalog,
     index: IndexRef,
     config: ReaderConfig,
+    foyer: SegmentCache,
     cache: Arc<BlockCache>,
     segments: Mutex<HashMap<String, Arc<OpenSegment>>>,
     deletes: Mutex<HashMap<DeleteKey, Arc<DeleteData>>>,
@@ -119,6 +120,28 @@ impl View {
     /// [`View::search`] with the rounds, requests and bytes of this call alone.
     pub async fn search_with_counts(&self, req: &SearchRequest) -> Result<(SearchResult, Counts)> {
         scoped(self.search(req)).await
+    }
+
+    /// [`View::search_with_counts`] with the time of each phase; `count` false skips the exact
+    /// match count (see [`SnapshotSearcher::search_timed`], which describes `mark`).
+    pub async fn search_timed_with_counts<M>(
+        &self,
+        req: &SearchRequest,
+        count: bool,
+        mark: &(dyn Fn() -> M + Sync),
+    ) -> Result<(SearchResult, SearchTimings, [M; 4], Counts)> {
+        let ((result, timings, marks), io) = scoped(async {
+            match &self.searcher {
+                Some(s) => s.search_timed(req, count, mark).await,
+                None => Ok((
+                    SearchResult::default(),
+                    SearchTimings::default(),
+                    [mark(), mark(), mark(), mark()],
+                )),
+            }
+        })
+        .await?;
+        Ok((result, timings, marks, io))
     }
 
     /// Runs an OpenSearch `_search` request (see [`crate::query::opensearch`]) on this view.
@@ -180,6 +203,7 @@ async fn scoped<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<
 pub struct Reader {
     shared: Arc<Shared>,
     current: ArcSwap<View>,
+    refresh_lock: tokio::sync::Mutex<()>,
     follower: Mutex<Option<JoinHandle<()>>>,
     last_error: Mutex<Option<String>>,
 }
@@ -187,15 +211,15 @@ pub struct Reader {
 impl Reader {
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
-        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
-        let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
-        let cache = crate::storage::spawn_blocking(move || BlockCache::new(bytes, disk))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        let foyer = config.cache.open().await?;
+        let catalog =
+            SpockCatalog::for_reader(Root::from_store(index.store().clone()), foyer.clone());
+        let cache = BlockCache::new(foyer.clone());
         let shared = Arc::new(Shared {
             catalog,
             index: index.clone(),
             config,
+            foyer,
             cache,
             segments: Mutex::default(),
             deletes: Mutex::default(),
@@ -204,6 +228,7 @@ impl Reader {
         Ok(Reader {
             shared,
             current: ArcSwap::from_pointee(view),
+            refresh_lock: tokio::sync::Mutex::default(),
             follower: Mutex::default(),
             last_error: Mutex::default(),
         })
@@ -270,6 +295,7 @@ impl Reader {
     /// Reads the root (one GET); if it names a new metadata file, opens a view of it and
     /// swaps it in. Returns whether the view changed.
     pub async fn refresh(&self) -> Result<bool> {
+        let _guard = self.refresh_lock.lock().await;
         let s = &self.shared;
         let counters = s.index.store().counters();
         let head = counters
@@ -327,10 +353,13 @@ impl Shared {
     /// Reads the root and the metadata it names: rounds 1 and 2.
     async fn head(&self) -> Result<Table> {
         let counters = self.index.store().counters();
-        let (_, table) = counters
-            .count_rounds(2, self.catalog.head(&self.index))
-            .await?;
-        Ok(table)
+        let head = counters
+            .count_rounds(1, self.index.root_file().read())
+            .await?
+            .ok_or_else(|| Error::NotFound(self.index.url()))?;
+        counters
+            .count_rounds(1, self.catalog.table_at(&self.index, &head))
+            .await
     }
 
     async fn open_head(&self) -> Result<View> {
@@ -381,9 +410,7 @@ impl Shared {
 
         // Rounds 3 and 4: the manifest list, then the manifests.
         let counters = self.index.store().counters();
-        let live = counters
-            .count_rounds(2, live_segments_at(table, snapshot))
-            .await?;
+        let live = live_segments_at_counted(table, snapshot, Some(counters)).await?;
 
         // Round 5: the suffix of each new segment and each new native delete file. Open objects
         // are cloned now, so a concurrent prune cannot drop them under us.
@@ -469,20 +496,31 @@ impl Shared {
         })
     }
 
-    /// Reads the suffix of `seg`: from its `split_offsets[0]`, else `first_read` bytes.
+    /// Opens a segment selected by the snapshot's manifests. With the SSD tier the suffix is
+    /// read through the block cache (RAM, then Foyer, then the store), so a restart that
+    /// finds the blocks in Foyer opens the segment without a GET.
     async fn open_segment(&self, seg: &LiveSegment) -> Result<OpenSegment> {
         let (url, size) = (seg.path.as_str(), seg.size);
         let store = self.index.store();
         let key = store.key_of(url)?.to_string();
+        let url: Arc<str> = Arc::from(url);
         let first_read = seg
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        let head = SegmentHead::read(store, &key, size, first_read)
+        // The head is read through the block cache, so its blocks are cached like any other.
+        let read = |r: std::ops::Range<u64>| {
+            let (cache, url, key) = (self.cache.clone(), url.clone(), key.clone());
+            async move {
+                let b = cache.read(store, &url, &key, size, r).await?;
+                Ok(bytes::Bytes::copy_from_slice(b.as_slice()))
+            }
+        };
+        let head = SegmentHead::read_via(&key, size, first_read, read)
             .await
             .map_err(missing)?;
         Ok(OpenSegment {
-            url: Arc::from(url),
+            url,
             key,
             size,
             head,
@@ -490,9 +528,23 @@ impl Shared {
     }
 
     async fn read_delete(&self, k: &DeleteKey) -> Result<DeleteData> {
-        deletes::read(self.index.store(), &k.path, k.offset, k.len, None)
+        let cache = &self.foyer;
+        let size = u64::try_from(k.len)
+            .map_err(|_| Error::Invalid("negative delete file length".into()))?;
+        let key = format!("del:{}:{}", k.offset, k.path);
+        if size <= cache.capacity()
+            && let Some(bytes) = cache.read(&key, size, 0..size).await
+        {
+            return deletes::decode(&bytes, None);
+        }
+        let bytes = deletes::read_bytes(self.index.store(), &k.path, k.offset, k.len)
             .await
-            .map_err(missing)
+            .map_err(missing)?;
+        let deleted = deletes::decode(&bytes, None)?;
+        if size <= cache.capacity() {
+            cache.insert(&key, &bytes);
+        }
+        Ok(deleted)
     }
 
     /// Opens the Tantivy index over `inputs` on a blocking thread: opening reads the hotcache
@@ -529,7 +581,10 @@ impl Shared {
         Ok(Some(searcher))
     }
 
-    /// Drops open segments and delete files that no view holds any more.
+    /// Drops open segments and delete files that no view holds any more. This forgets the in-memory
+    /// handles only: the cache entries stay, keyed by the immutable object, because a new
+    /// snapshot does not rewrite segments and the next snapshot reads the same ones. Nothing
+    /// removes cache entries because a snapshot appeared; Foyer evicts by its own budget.
     fn prune(&self) {
         self.segments
             .lock()

@@ -352,7 +352,7 @@ impl Writer {
     /// resolved against exactly the snapshot the commit is based on.
     async fn base(&self, batch_id: u64, first: bool) -> Result<(SnapshotBuilder<'_>, Arc<View>)> {
         let config = ReaderConfig {
-            cache_bytes: self.config.resolve_cache_mib << 20,
+            cache: crate::index::CacheConfig::memory(self.config.resolve_cache_mib << 20),
             ..ReaderConfig::default()
         };
         for _ in 0..self.config.max_attempts {

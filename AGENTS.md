@@ -10,7 +10,7 @@ Keep `main` and all shared branches in sync across all applicable remotes. When 
 
 For each project or experiment, use a dedicated directory under `engg/<project>/`. Put the problem, scope, and acceptance criteria in a PRD and implementation choices and validation in a TRD. Combine them in `DESIGN.md` when a single document is easier to follow. Link to existing canonical documents when they already cover the design.
 
-Keep a short `PROGRESS.md` in the project directory. Read it and check the current branch and worktree before resuming. Update it at useful checkpoints and before handing off. Record:
+Keep a short `PROGRESS.md` in the project directory. Read it and check the current branch and worktree before resuming. Update it at useful checkpoints and before handing off. Add entries newest first, each headed with the date, the kind of entry, and `branch@sha` for the commit it describes, adding `+ uncommitted` for work not yet committed. A review cites the commit it reviewed. Mark an entry that a later one overturns as superseded rather than rewriting it. Record:
 
 - The current branch or commit, including relevant uncommitted work.
 - What changed and why, with links to the relevant files.
@@ -40,6 +40,6 @@ The agents in `.opencode/agents/` fix a model for each role. `explore` runs on a
 
 ## Benchmarks and docs
 
-Use local MinIO for cache experiments unless the task calls for cloud measurements. Record sample count, build profile, dataset, cache configuration, and simulated latency. Report reader open, refresh, and query costs separately. Label what the run measured and what still needs verification.
+Use local MinIO for cache experiments unless the task calls for cloud measurements. Put the latency proxy in [scripts/bench](scripts/bench/) in front of it to emulate S3 request latency and per-connection bandwidth. Benchmark release builds. Record sample count, build profile, dataset, cache configuration, and the emulated latency and bandwidth. Report reader open, refresh, and query costs separately. Label what the run measured and what still needs verification.
 
 The Spock public site is under `website/`. The separate learning site is under `howsearchengineswork/`. Use the site and preview port appropriate to the task. Keep benchmark pages focused on the result, with diagrams and compact tables where they help.

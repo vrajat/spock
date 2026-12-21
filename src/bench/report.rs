@@ -5,11 +5,52 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::index::cache::CacheStats;
 use crate::storage::{Counts, Kind};
 
 /// The git commit this binary was built from, or "unknown".
 pub fn git_commit() -> &'static str {
     option_env!("SPOCK_GIT_COMMIT").unwrap_or("unknown")
+}
+
+/// Block-cache counters as JSON. The one place that names `CacheStats` fields; extend it when
+/// the struct grows (or serialize it directly).
+pub fn cache_json(s: &CacheStats) -> Value {
+    serde_json::to_value(s).unwrap_or(Value::Null)
+}
+
+/// Counters accumulated between two readings of the same cache: every numeric field, at any
+/// depth (the counters are grouped by cache class).
+pub fn cache_delta(after: &CacheStats, before: &CacheStats) -> Value {
+    fn delta(a: Value, b: &Value) -> Value {
+        match a {
+            Value::Object(a) => Value::Object(
+                a.into_iter()
+                    .map(|(k, v)| {
+                        let d = delta(v, &b[&k]);
+                        (k, d)
+                    })
+                    .collect(),
+            ),
+            Value::Number(n) => {
+                let now = n.as_u64().unwrap_or(0);
+                json!(now.saturating_sub(b.as_u64().unwrap_or(0)))
+            }
+            other => other,
+        }
+    }
+    delta(cache_json(after), &cache_json(before))
+}
+
+/// The stack description written by `minio-up.sh` (`SPOCK_BENCH_STACK`, default
+/// `target/bench-tools/stack.json`), or null when absent or unreadable.
+pub fn stack_info() -> Value {
+    let path = std::env::var("SPOCK_BENCH_STACK")
+        .unwrap_or_else(|_| "target/bench-tools/stack.json".into());
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn kind_name(k: Kind) -> &'static str {
@@ -23,7 +64,7 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
-/// Rounds, requests and bytes by kind of a counter delta.
+/// Rounds, requests, bytes by kind and retried requests of a counter delta.
 pub fn io_json(c: &Counts) -> Value {
     let mut requests = serde_json::Map::new();
     let mut bytes = serde_json::Map::new();
@@ -38,6 +79,7 @@ pub fn io_json(c: &Counts) -> Value {
         "bytes": bytes,
         "bytes_read": bytes_read(c),
         "bytes_written": c.bytes(Kind::Put),
+        "retries": c.retries(),
     })
 }
 

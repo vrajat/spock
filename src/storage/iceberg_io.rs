@@ -15,11 +15,22 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::store::{Store, StoreWriter};
 use crate::Error;
+use crate::index::SegmentCache;
 
 /// A `FileIO` whose every request goes through `store` and its counters.
 pub fn file_io(store: &Store) -> FileIO {
+    build_file_io(store, None)
+}
+
+/// Cache immutable Iceberg metadata reads in the reader's cache.
+pub(crate) fn reader_file_io(store: &Store, cache: SegmentCache) -> FileIO {
+    build_file_io(store, Some(cache))
+}
+
+fn build_file_io(store: &Store, cache: Option<SegmentCache>) -> FileIO {
     FileIOBuilder::new(Arc::new(SpockStorageFactory {
         store: store.clone(),
+        cache,
     }))
     .build()
 }
@@ -28,6 +39,7 @@ pub fn file_io(store: &Store) -> FileIO {
 #[derive(Clone, Debug)]
 pub struct SpockStorageFactory {
     store: Store,
+    cache: Option<SegmentCache>,
 }
 
 #[typetag::serde]
@@ -35,6 +47,7 @@ impl StorageFactory for SpockStorageFactory {
     fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
         Ok(Arc::new(SpockStorage {
             store: self.store.clone(),
+            cache: self.cache.clone(),
         }))
     }
 }
@@ -43,6 +56,7 @@ impl StorageFactory for SpockStorageFactory {
 #[derive(Clone, Debug)]
 pub struct SpockStorage {
     store: Store,
+    cache: Option<SegmentCache>,
 }
 
 impl SpockStorage {
@@ -67,10 +81,19 @@ impl Storage for SpockStorage {
     }
 
     async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
-        self.store
-            .read(self.key(path)?)
-            .await
-            .map_err(|e| file_error(e, path))
+        let key = self.key(path)?;
+        let read = async { self.store.read(key).await.map_err(|e| file_error(e, path)) };
+        // Spock writes metadata JSON, manifest lists, and manifests under new names.
+        // The mutable root pointer is read separately through RootFile.
+        let immutable = key.rsplit_once('/').is_some_and(|(dir, name)| {
+            dir.ends_with("/metadata")
+                && (name.ends_with(".metadata.json") || name.ends_with(".avro"))
+        });
+        match &self.cache {
+            // Concurrent reads of one object share a single GET.
+            Some(cache) if immutable => cache.metadata_or_fetch(path, || read).await,
+            _ => read.await,
+        }
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {

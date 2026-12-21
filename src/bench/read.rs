@@ -20,7 +20,8 @@ const GET_PRICE_PER_1K: f64 = 0.0004;
 
 /// Runs the probe binary once and parses its JSON line.
 fn spawn_probe(opts: &Options, index: &str, args: &[&str]) -> Result<Value> {
-    let out = Command::new(&opts.exe)
+    let mut command = Command::new(&opts.exe);
+    command
         .args([
             "probe",
             "--root",
@@ -30,8 +31,21 @@ fn spawn_probe(opts: &Options, index: &str, args: &[&str]) -> Result<Value> {
             "--index",
             index,
         ])
-        .args(args)
-        .output()?;
+        .args(args);
+    let mut fresh = None;
+    if let Some(dir) = &opts.cold_cache_dir {
+        std::fs::create_dir_all(dir)?;
+        let path = if opts.cold_cache_reuse {
+            dir
+        } else {
+            fresh.insert(tempfile::tempdir_in(dir)?).path()
+        };
+        command
+            .arg("--cache-dir")
+            .arg(path)
+            .args(["--ssd-mib", &opts.cold_cache_disk_mib.to_string()]);
+    }
+    let out = command.output()?;
     if !out.status.success() {
         return Err(Error::Invalid(format!(
             "probe failed: {}",
@@ -84,6 +98,7 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
     let (mut open_rounds, mut query_rounds, mut query_gets, mut query_bytes) =
         (vec![], vec![], vec![], vec![]);
     let (mut open_gets, mut open_requests, mut query_requests) = (vec![], vec![], vec![]);
+    let (mut open_bytes, mut total_bytes) = (vec![], vec![]);
     let mut gets_total = vec![];
     let mut rss: f64 = 0.0;
     for q in spread(queries, n) {
@@ -105,6 +120,9 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
         query_rounds.push(num(&r, &["query", "rounds"]));
         query_gets.push(gets_of(&r["query"]["requests"]));
         query_bytes.push(num(&r, &["query", "bytes_read"]));
+        let open_bytes_read = num(&r, &["open", "bytes_read"]);
+        open_bytes.push(open_bytes_read);
+        total_bytes.push(open_bytes_read + num(&r, &["query", "bytes_read"]));
         open_gets.push(gets_of(&r["open"]["requests"]));
         open_requests.push(num(&r, &["open", "requests", "total"]));
         query_requests.push(num(&r, &["query", "requests", "total"]));
@@ -131,7 +149,8 @@ pub async fn cold_run(opts: &Options, index: &str, queries: &[Query], n: usize) 
             "open_rounds": pcts(&open_rounds), "query_rounds": pcts(&query_rounds),
             "open_gets": pcts(&open_gets), "query_gets": pcts(&query_gets),
             "open_requests": pcts(&open_requests), "query_requests": pcts(&query_requests),
-            "query_bytes_read": pcts(&query_bytes),
+            "open_bytes_read": pcts(&open_bytes), "query_bytes_read": pcts(&query_bytes),
+            "total_bytes_read": pcts(&total_bytes),
             "gets_per_query_mean": gets_mean,
             "get_cost_per_1000_queries_usd": gets_mean * GET_PRICE_PER_1K,
             "child_peak_rss_bytes_max": rss,
@@ -187,11 +206,14 @@ pub async fn warm_run(
 ) -> Result<WarmRun> {
     let index = opts.index(index)?;
     let config = ReaderConfig {
-        cache_bytes: opts.warm_cache_mib << 20,
-        disk_cache: opts.warm_disk_cache.clone(),
+        cache: super::scale::cache_config(
+            opts.warm_cache_mib,
+            opts.warm_cache_dir.as_deref(),
+            opts.warm_cache_disk_mib.unwrap_or(2048),
+        ),
         ..ReaderConfig::default()
     };
-    let reader = Reader::open(&index, config).await?;
+    let reader = Reader::open(&index, config.clone()).await?;
     let picked = spread(queries, opts.warm_queries.min(queries.len().max(1)));
     let mut usable = vec![];
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
@@ -226,6 +248,8 @@ pub async fn warm_run(
     }
     let io = counters.snapshot().since(&before);
     let cache = reader.cache_stats();
+    drop(reader);
+    config.cache.close().await?;
     let json = json!({
         "index": index.name(), "queries": usable.len(), "iterations": iterations.max(1),
         "skipped_by_category": skipped, "ms": pcts(&all),

@@ -1,7 +1,9 @@
-//! The block cache over a real local store: block splitting, coalescing, eviction and disk.
+//! The block fetcher over a real local store: block splitting, coalescing, eviction and disk.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use spock::index::CacheConfig;
 use spock::index::cache::{BLOCK, BlockCache, COALESCE_EXTRA, plan_runs};
 use spock::storage::{Kind, Store};
 use tempfile::TempDir;
@@ -23,12 +25,23 @@ fn range_gets(store: &Store) -> u64 {
     store.counters().snapshot().requests(Kind::RangeGet)
 }
 
+/// A cache of `memory` bytes, with a 32 MiB disk tier in `disk` if given. Close the config's
+/// cache before another one opens the same directory.
+async fn cache_with(memory: usize, disk: Option<&Path>) -> (CacheConfig, Arc<BlockCache>) {
+    let config = match disk {
+        Some(dir) => CacheConfig::with_disk(memory, dir, 32 << 20),
+        None => CacheConfig::memory(memory),
+    };
+    let cache = BlockCache::new(config.open().await.unwrap());
+    (config, cache)
+}
+
 #[tokio::test]
 async fn reads_split_into_blocks_and_coalesce_misses() {
     let dir = TempDir::new().unwrap();
     let size = 5 * BLOCK + 123;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, None).unwrap();
+    let (_config, cache) = cache_with(64 << 20, None).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
     // A read across three blocks is one range GET; the bytes are right.
@@ -85,14 +98,16 @@ async fn the_memory_budget_evicts_the_least_recently_used_block() {
     let dir = TempDir::new().unwrap();
     let size = 6 * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(2 * BLOCK as usize, None).unwrap();
+    // Foyer weighs an entry as its key plus its value: room for two blocks and their keys.
+    let budget = 2 * BLOCK as usize + 1024;
+    let (_config, cache) = cache_with(budget, None).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
     let block = |i: u64| i * BLOCK..(i + 1) * BLOCK;
 
     for i in 0..3 {
         cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
     }
-    assert!(cache.memory_bytes() <= 2 * BLOCK as usize);
+    assert!(cache.memory_bytes() <= budget);
     // Blocks 1 and 2 stay; block 0 was evicted.
     assert!(cache.get(&url, size, block(0)).is_none());
     assert!(cache.get(&url, size, block(1)).is_some());
@@ -101,10 +116,10 @@ async fn the_memory_budget_evicts_the_least_recently_used_block() {
     assert!(cache.get(&url, size, block(2)).is_none());
     assert!(cache.get(&url, size, block(1)).is_some());
     assert!(cache.get(&url, size, block(3)).is_some());
-    assert!(cache.memory_bytes() <= 2 * BLOCK as usize);
+    assert!(cache.memory_bytes() <= budget);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_disk_tier_survives_a_new_cache() {
     let dir = TempDir::new().unwrap();
     let disk = TempDir::new().unwrap();
@@ -112,34 +127,28 @@ async fn the_disk_tier_survives_a_new_cache() {
     let store = store_with_object(&dir, size);
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
-    let first = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+    let (config, first) = cache_with(8 << 20, Some(disk.path())).await;
     first.read(&store, &url, KEY, size, 0..size).await.unwrap();
-    assert_eq!(first.stats().fetched, 3);
+    assert_eq!(first.stats().segments.misses, 3);
+    config.close().await.unwrap();
 
     let before = range_gets(&store);
-    let second = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+    let (config, second) = cache_with(8 << 20, Some(disk.path())).await;
     let got = second
         .read(&store, &url, KEY, size, 10..size - 10)
         .await
         .unwrap();
     assert_eq!(got.as_slice(), expected(10..size - 10));
     assert_eq!(range_gets(&store), before);
-    assert_eq!(second.stats().disk_hits, 3);
-    assert_eq!(second.stats().fetched, 0);
+    assert_eq!(second.stats().segments.disk_hits, 3);
+    assert_eq!(second.stats().segments.misses, 0);
 
-    // A damaged block file is ignored and fetched again.
-    for e in std::fs::read_dir(disk.path()).unwrap() {
-        std::fs::write(e.unwrap().path(), b"short").unwrap();
-    }
-    let third = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
-    let got = third.read(&store, &url, KEY, size, 0..size).await.unwrap();
-    assert_eq!(got.as_slice(), expected(0..size));
-    assert_eq!(third.stats().fetched, 3);
+    config.close().await.unwrap();
 }
 
 /// Reads issued together merge while their gaps fit the extra-bytes budget, so a round makes one
 /// GET per run; a block that two reads want is fetched once.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_reads_merge_across_small_gaps_and_share_blocks() {
     merge_across_small_gaps(false).await;
     merge_across_small_gaps(true).await;
@@ -152,7 +161,7 @@ async fn merge_across_small_gaps(disk: bool) {
     let (a, b, c) = (1, 1 + 1 + gap, 1 + 1 + gap + 1 + gap + 1);
     let size = (c + 3) * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, disk.then(|| disk_dir.path().to_path_buf())).unwrap();
+    let (_config, cache) = cache_with(64 << 20, disk.then(|| disk_dir.path())).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
     let block = |i: u64| i * BLOCK + 3..i * BLOCK + 9;
 
@@ -204,7 +213,7 @@ fn plan_runs_joins_within_the_gap_budget_and_splits_at_the_largest_gaps() {
 
 /// A read that is polled once and then parked (neither polled nor dropped) has registered
 /// blocks that other reads wait on; the timer flush fetches them, so those reads finish.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_parked_read_cannot_stall_another() {
     parked_read(false).await;
     parked_read(true).await;
@@ -215,7 +224,7 @@ async fn parked_read(disk: bool) {
     let disk_dir = TempDir::new().unwrap();
     let size = 4 * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, disk.then(|| disk_dir.path().to_path_buf())).unwrap();
+    let (_config, cache) = cache_with(64 << 20, disk.then(|| disk_dir.path())).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
     let r = BLOCK / 2..2 * BLOCK;
@@ -250,7 +259,7 @@ async fn round_of_distinct_blocks() {
 
     for iteration in 0..20 {
         let _ = std::fs::remove_dir_all(disk.path());
-        let cache = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+        let (config, cache) = cache_with(64 << 20, Some(disk.path())).await;
         let before = range_gets(&store);
         let reads = (0..32).map(|i| {
             let (cache, store, url) = (cache.clone(), store.clone(), url.clone());
@@ -263,7 +272,8 @@ async fn round_of_distinct_blocks() {
         assert_eq!(range_gets(&store), before + 1, "iteration {iteration}");
 
         // A second cache over the same directory serves the same round from disk.
-        let second = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+        config.close().await.unwrap();
+        let (config, second) = cache_with(64 << 20, Some(disk.path())).await;
         let before = range_gets(&store);
         let reads = (0..32).map(|i| {
             let (cache, store, url) = (second.clone(), store.clone(), url.clone());
@@ -274,7 +284,8 @@ async fn round_of_distinct_blocks() {
             assert_eq!(g.as_slice(), expected(block(i as u64)));
         }
         assert_eq!(range_gets(&store), before, "iteration {iteration}");
-        assert_eq!(second.stats().fetched, 0);
+        assert_eq!(second.stats().segments.misses, 0);
+        config.close().await.unwrap();
     }
 }
 
@@ -288,31 +299,172 @@ async fn a_round_with_a_disk_tier_is_one_get_on_a_current_thread_runtime() {
     round_of_distinct_blocks().await;
 }
 
-/// Housekeeping removes the files of older layouts and leftover temp files, and nothing else.
-#[test]
-fn housekeeping_removes_only_stale_cache_files() {
+/// A cache dropped without `close` (a crash) leaves a directory that reopens: every block
+/// read returns the right bytes, from disk if it was written and from the store if not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_reopens_after_a_cache_is_dropped_without_close() {
     let dir = TempDir::new().unwrap();
-    let current = format!("00000000000000ff-{BLOCK}-7.blk");
-    let stale = [
-        "00000000000000ff-7.blk".to_string(),
-        "00000000000000ff-65536-7.blk".to_string(),
-    ];
-    let keep = [
-        current.clone(),
-        "notes.txt".to_string(),
-        "short-7.blk".to_string(),
-        // A recent temp file may belong to a write in progress.
-        format!("00000000000000ff-{BLOCK}-7.tmp-abc"),
-    ];
-    for n in stale.iter().chain(&keep) {
-        std::fs::write(dir.path().join(n), b"x").unwrap();
+    let disk = TempDir::new().unwrap();
+    let size = 40 * BLOCK + 77;
+    let store = store_with_object(&dir, size);
+    let url: Arc<str> = Arc::from(store.url_of(KEY));
+    let block = |i: u64| i * BLOCK..((i + 1) * BLOCK).min(size);
+
+    {
+        let (config, cache) = cache_with(256 << 10, Some(disk.path())).await;
+        for i in 0..=40 {
+            cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
+        }
+        // No close: the caches and the config go away with writes possibly still queued.
+        drop(cache);
+        drop(config);
     }
-    std::fs::create_dir(dir.path().join("00000000000000ff-9.blk.d")).unwrap();
-    assert_eq!(BlockCache::housekeeping(dir.path()).unwrap(), stale.len());
-    for n in &stale {
-        assert!(!dir.path().join(n).exists(), "{n}");
+
+    let (config, cache) = cache_with(256 << 10, Some(disk.path())).await;
+    for i in 0..=40 {
+        let got = cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
+        assert_eq!(got.as_slice(), expected(block(i)), "block {i}");
     }
-    for n in &keep {
-        assert!(dir.path().join(n).exists(), "{n}");
+    let stats = cache.stats().segments;
+    assert_eq!(stats.memory_hits + stats.disk_hits + stats.misses, 41);
+    config.close().await.unwrap();
+}
+
+/// Each block of a read is counted once: hits where they hit, misses for the blocks the read
+/// asked for that were not cached, and the blocks a coalesced GET added apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_block_is_counted_once_and_gap_blocks_apart() {
+    let dir = TempDir::new().unwrap();
+    let size = 20 * BLOCK;
+    let store = store_with_object(&dir, size);
+    let (_config, cache) = cache_with(64 << 20, None).await;
+    let url: Arc<str> = Arc::from(store.url_of(KEY));
+    let block = |i: u64| i * BLOCK + 1..i * BLOCK + 5;
+
+    // Blocks 2 and 5 wanted: one GET covers 2..=5, so 3 and 4 are gap blocks.
+    let reads = [2, 5].map(|i| {
+        let (cache, store, url) = (cache.clone(), store.clone(), url.clone());
+        async move { cache.read(&store, &url, KEY, size, block(i)).await.unwrap() }
+    });
+    futures::future::join_all(reads).await;
+    assert_eq!(range_gets(&store), 1);
+    let s = cache.stats().segments;
+    assert_eq!(
+        (s.memory_hits, s.disk_hits, s.misses, s.gap_blocks),
+        (0, 0, 2, 2)
+    );
+
+    // A read of blocks 3..=5 is three memory hits, however it is looked up.
+    assert!(cache.get(&url, size, 3 * BLOCK..6 * BLOCK).is_some());
+    cache
+        .read(&store, &url, KEY, size, 3 * BLOCK..6 * BLOCK)
+        .await
+        .unwrap();
+    let s = cache.stats().segments;
+    assert_eq!((s.memory_hits, s.misses, s.gap_blocks), (6, 2, 2));
+    // A failed sync lookup counts nothing; the read that follows counts each block once.
+    assert!(cache.get(&url, size, 5 * BLOCK..8 * BLOCK).is_none());
+    cache
+        .read(&store, &url, KEY, size, 5 * BLOCK..8 * BLOCK)
+        .await
+        .unwrap();
+    let s = cache.stats().segments;
+    assert_eq!((s.memory_hits, s.misses, s.gap_blocks), (7, 4, 2));
+}
+
+#[cfg(feature = "server")]
+mod retry {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::IntoResponse;
+    use spock::storage::{RetryPolicy, StoreOptions};
+
+    /// Serves the test object with range support; the first `fail_first` requests are 503s.
+    async fn serve(data: Vec<u8>, fail_first: u64) -> (String, Arc<AtomicU64>) {
+        let hits = Arc::new(AtomicU64::new(0));
+        let seen = hits.clone();
+        let data = Arc::new(data);
+        let app = Router::new().fallback(move |headers: HeaderMap| {
+            let (seen, data) = (seen.clone(), data.clone());
+            async move {
+                if seen.fetch_add(1, Ordering::SeqCst) < fail_first {
+                    let body = "<Error><Code>SlowDown</Code></Error>";
+                    return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+                }
+                let range = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("bytes="))
+                    .and_then(|v| v.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+                match range {
+                    Some((from, to)) => {
+                        let to = to.min(data.len() - 1);
+                        let content_range = format!("bytes {from}-{to}/{}", data.len());
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(header::CONTENT_RANGE, content_range)],
+                            data[from..=to].to_vec(),
+                        )
+                            .into_response()
+                    }
+                    None => data.to_vec().into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Two readers of one block while the store throttles: both get the right bytes, the block
+    /// is fetched once, and the retries are counted once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn throttled_reads_of_one_block_share_one_fetch_and_its_retries() {
+        let size = 4 * BLOCK + 9;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let (endpoint, hits) = serve(data, 2).await;
+        let store = Store::open_with(
+            "s3://bucket/prefix",
+            &StoreOptions {
+                retry: RetryPolicy {
+                    max_attempts: 5,
+                    base_delay: Duration::from_millis(1),
+                    max_delay: Duration::from_millis(10),
+                },
+                s3_endpoint: Some(endpoint),
+                s3_credentials: Some(("key".into(), "secret".into())),
+            },
+        )
+        .unwrap();
+        let (_config, cache) = cache_with(8 << 20, None).await;
+        let url: Arc<str> = Arc::from(store.url_of(KEY));
+        let r = BLOCK + 5..BLOCK + 50;
+        let reads = [0, 1].map(|_| {
+            let (cache, store, url, r) = (cache.clone(), store.clone(), url.clone(), r.clone());
+            async move { cache.read(&store, &url, KEY, size, r).await.unwrap() }
+        });
+        for got in futures::future::join_all(reads).await {
+            assert_eq!(got.as_slice(), expected(r.clone()));
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "two throttled attempts, one success"
+        );
+        let counts = store.counters().snapshot();
+        assert_eq!(counts.requests(Kind::RangeGet), 3);
+        assert_eq!(counts.retries(), 2);
+        let s = cache.stats().segments;
+        assert_eq!(
+            (s.misses, s.gap_blocks),
+            (2, 0),
+            "both readers missed; one GET"
+        );
     }
 }

@@ -35,8 +35,8 @@
 #   SPOCK_BENCH_BIN        prebuilt spock-bench binary; skips install and build
 #   SPOCK_BENCH_ARGS       extra arguments for every spock-bench call (sizing knobs); --queries <file>
 #                          here overrides the dataset's query file from the sources file. In S3 mode
-#                          "--warm-disk-cache $SPOCK_WORK/warm-cache" is added too (emptied before the
-#                          warm and segments phases); a --warm-disk-cache of your own replaces it
+#                          "--warm-cache-dir $SPOCK_WORK/warm-cache" is added too (emptied before the
+#                          warm and segments phases); a --warm-cache-dir of your own replaces it
 #   SPOCK_INSTALL_DEPS     1 to install the aws cli, rustup, gcc, pkg-config when missing (default 1 in S3 mode, 0 in local mode)
 #   SPOCK_RUN_S3_TESTS     1 to run tests/s3.rs once per run against <base>/p2-1-test/<run>/ (S3 mode only)
 #   SPOCK_NAMESPACE        bench namespace (default bench)
@@ -370,8 +370,8 @@ run_dataset() {
   # S3 mode: the warm reader gets a disk cache on the work dir, emptied before every warm and
   # segments phase so a measured reader never starts pre-warmed by an earlier attempt.
   case " $SPOCK_BENCH_ARGS " in
-    *" --warm-disk-cache "*|*" --warm-disk-cache="*) ;;
-    *) if [ "$MODE" = s3 ]; then warm="$SPOCK_WORK/warm-cache"; qargs+=(--warm-disk-cache "$warm"); fi ;;
+    *" --warm-cache-dir "*|*" --warm-cache-dir="*) ;;
+    *) if [ "$MODE" = s3 ]; then warm="$SPOCK_WORK/warm-cache"; qargs+=(--warm-cache-dir "$warm"); fi ;;
   esac
   if [ -n "$qf" ]; then
     [ -f "$SPOCK_WORK/data/queries/$qf" ] || die "query file queries/$qf of dataset $d is not in the data dir"

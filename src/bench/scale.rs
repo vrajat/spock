@@ -42,7 +42,9 @@ pub struct ReaderArgs {
     pub reader: usize,
     pub readers: usize,
     pub cache_mib: usize,
-    pub disk_cache: Option<PathBuf>,
+    /// Directory of the reader's cache disk tier, and its capacity in MiB.
+    pub cache_dir: Option<PathBuf>,
+    pub cache_disk_mib: usize,
     /// Queries in flight inside this process: that many tasks share the one `Reader`. Task `i`
     /// starts at this reader's offset plus `i * len / concurrency`.
     pub concurrency: usize,
@@ -63,7 +65,7 @@ pub struct ChildResult {
     /// Queries the parser rejects: not run, not timed.
     pub skipped: u64,
     pub errors: u64,
-    /// Errors whose text shows S3 throttling (HTTP 503 SlowDown).
+    /// Queries that failed with S3 throttling (HTTP 503 SlowDown) after the store's retries.
     pub throttles: u64,
     pub error_samples: Vec<String>,
     /// Latency of every query in microseconds.
@@ -71,6 +73,10 @@ pub struct ChildResult {
     /// GET, ranged GET and HEAD requests during the window.
     pub gets: u64,
     pub bytes_read: u64,
+    /// Requests the store retried (throttled or failed reads that were tried again) during the
+    /// window. A throttle that a retry absorbed is counted here, not in `throttles`.
+    #[serde(default)]
+    pub retries: u64,
     pub io: Value,
     pub peak_rss_bytes: u64,
     pub peak_held_bytes: u64,
@@ -208,8 +214,7 @@ pub async fn run_reader(a: &ReaderArgs) -> Result<()> {
         .namespace(&a.namespace)?
         .index(&a.index)?;
     let config = ReaderConfig {
-        cache_bytes: a.cache_mib << 20,
-        disk_cache: a.disk_cache.clone(),
+        cache: cache_config(a.cache_mib, a.cache_dir.as_deref(), a.cache_disk_mib),
         ..ReaderConfig::default()
     };
     let reader = Reader::open(&index, config).await?;
@@ -280,10 +285,11 @@ pub async fn run_reader(a: &ReaderArgs) -> Result<()> {
     let io = io_end.since(&before);
     r.gets = report::gets(&io);
     r.bytes_read = report::bytes_read(&io);
+    r.retries = io.retries();
     r.io = io_json(&io);
-    r.cache_memory_hits = cache_end.memory_hits - cache_before.memory_hits;
-    r.cache_disk_hits = cache_end.disk_hits - cache_before.disk_hits;
-    r.cache_fetched = cache_end.fetched - cache_before.fetched;
+    r.cache_memory_hits = cache_end.segments.memory_hits - cache_before.segments.memory_hits;
+    r.cache_disk_hits = cache_end.segments.disk_hits - cache_before.segments.disk_hits;
+    r.cache_fetched = cache_end.segments.misses - cache_before.segments.misses;
     r.peak_rss_bytes = report::peak_rss_bytes();
     r.peak_held_bytes = report::peak_held_bytes();
     r.cache = format!("{cache_end:?}");
@@ -306,6 +312,7 @@ pub struct Step {
     pub bytes_per_s: f64,
     pub errors: u64,
     pub throttles: u64,
+    pub retries: u64,
     pub skipped: u64,
     pub peak_rss_bytes_max: u64,
     pub peak_held_bytes_max: u64,
@@ -346,6 +353,7 @@ pub fn aggregate(children: &[ChildResult], secs: f64) -> Step {
         bytes_per_s: bytes_read as f64 / secs,
         errors: children.iter().map(|c| c.errors).sum(),
         throttles: children.iter().map(|c| c.throttles).sum(),
+        retries: children.iter().map(|c| c.retries).sum(),
         skipped: children.iter().map(|c| c.skipped).sum(),
         peak_rss_bytes_max: children.iter().map(|c| c.peak_rss_bytes).max().unwrap_or(0),
         peak_held_bytes_max: children
@@ -387,20 +395,61 @@ fn busy_fraction(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Value {
     }
 }
 
-/// Hard-links every file of `from` under `to` (blocks are immutable and the disk tier writes a
-/// temp file and renames it, so a reader never writes into a shared inode).
-fn link_dir(from: &Path, to: &Path) -> Result<()> {
+/// The reader cache: `memory_mib` of memory, plus a disk tier of `disk_mib` in `dir` if given.
+pub(crate) fn cache_config(
+    memory_mib: usize,
+    dir: Option<&Path>,
+    disk_mib: usize,
+) -> crate::index::CacheConfig {
+    match dir {
+        Some(dir) => crate::index::CacheConfig::with_disk(memory_mib << 20, dir, disk_mib << 20),
+        None => crate::index::CacheConfig::memory(memory_mib << 20),
+    }
+}
+
+/// Copies every file of `from` under `to` and returns the bytes copied. Foyer writes one file
+/// per partition in its directory and only one process may have the directory open, so each
+/// reader gets a copy of the warmed directory; a hard link would let the readers write into
+/// one inode.
+fn copy_dir(from: &Path, to: &Path) -> Result<u64> {
     std::fs::create_dir_all(to)?;
+    let mut bytes = 0;
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let target = to.join(e.file_name());
         if e.file_type()?.is_dir() {
-            link_dir(&e.path(), &target)?;
+            bytes += copy_dir(&e.path(), &target)?;
         } else {
-            std::fs::hard_link(e.path(), target)?;
+            bytes += std::fs::copy(e.path(), target)?;
         }
     }
-    Ok(())
+    Ok(bytes)
+}
+
+/// Bytes the files under `dir` occupy on disk (allocated blocks on unix, so holes in sparse
+/// files do not count; file lengths elsewhere).
+pub(crate) fn allocated_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => allocated_bytes(&e.path()),
+            Ok(m) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    m.blocks() * 512
+                }
+                #[cfg(not(unix))]
+                {
+                    m.len()
+                }
+            }
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 fn stderr_of(path: &Path) -> String {
@@ -425,7 +474,7 @@ pub(crate) async fn step(
     n: usize,
     concurrency: usize,
     qfile: &Path,
-    warm_base: Option<&Path>,
+    warm_base: Option<&WarmBase>,
 ) -> Result<(Step, Value)> {
     let dir = scratch(opts, &format!("{tag}-{mode}-{n}-{concurrency}"))?;
     let res = step_in(opts, n, concurrency, qfile, warm_base, &dir).await;
@@ -438,22 +487,26 @@ async fn step_in(
     n: usize,
     concurrency: usize,
     qfile: &Path,
-    warm_base: Option<&Path>,
+    warm_base: Option<&WarmBase>,
     dir: &Path,
 ) -> Result<(Step, Value)> {
     let secs = opts.scale_secs;
     // Every cache dir is built before anything is spawned, so a failure spawns nothing.
     let mut caches: Vec<(usize, Option<PathBuf>)> = vec![];
+    let (mut copy_bytes, copy_started) = (0u64, Instant::now());
     for i in 0..n {
         caches.push(match warm_base {
             Some(base) => {
                 let d = dir.join(format!("cache-{i}"));
-                link_dir(base, &d)?;
+                copy_bytes += copy_dir(&base.dir, &d)?;
                 (opts.warm_cache_mib, Some(d))
             }
             None => (S3_CACHE_MIB + concurrency.saturating_sub(1), None),
         });
     }
+    let copy_json = warm_base.map(
+        |_| json!({"bytes": copy_bytes, "secs": copy_started.elapsed().as_secs_f64(), "copies": n}),
+    );
     let mut children: Vec<Child> = vec![];
     for (i, (cache_mib, disk)) in caches.into_iter().enumerate() {
         let mut cmd = Command::new(&opts.exe);
@@ -472,7 +525,10 @@ async fn step_in(
             .arg("--out")
             .arg(dir.join(format!("out-{i}.json")));
         if let Some(d) = &disk {
-            cmd.arg("--disk-cache").arg(d);
+            cmd.arg("--cache-dir").arg(d).args([
+                "--cache-disk-mib",
+                &warm_base.map_or(0, |b| b.disk_mib).to_string(),
+            ]);
         }
         let err = std::fs::File::create(dir.join(format!("stderr-{i}")))?;
         match cmd
@@ -523,6 +579,10 @@ async fn step_in(
         "bytes_per_s": s.bytes_per_s,
         "errors": s.errors,
         "throttles": s.throttles,
+        "retries": s.retries,
+        "retries_per_query": if s.queries > 0 { s.retries as f64 / s.queries as f64 } else { 0.0 },
+        "throttled": s.retries > 0 || s.throttles > 0,
+        "warm_copy": copy_json,
         "error_samples": samples,
         "skipped_queries": s.skipped,
         "child_peak_rss_bytes_max": s.peak_rss_bytes_max,
@@ -534,7 +594,7 @@ async fn step_in(
         },
         "children": results.iter().map(|r| json!({
             "reader": r.reader, "queries": r.queries, "errors": r.errors,
-            "throttles": r.throttles, "gets": r.gets, "bytes_read": r.bytes_read,
+            "throttles": r.throttles, "retries": r.retries, "gets": r.gets, "bytes_read": r.bytes_read,
             "peak_rss_bytes": r.peak_rss_bytes, "peak_held_bytes": r.peak_held_bytes,
             "cache": r.cache,
         })).collect::<Vec<_>>(),
@@ -607,17 +667,46 @@ async fn drive(opts: &Options, n: usize, dir: &Path, children: &mut [Child]) -> 
     Ok(cpu)
 }
 
-/// One unmeasured pass over the queries by one reader with its own disk tier: the base that
-/// each warm reader's cache dir is hard-linked from.
-pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> Result<PathBuf> {
-    let base = scratch(opts, &format!("{tag}-warm-base"))?;
+/// The least disk (MiB) a cache directory can have (see `MIN_DISK_BYTES` in the segment cache).
+const MIN_DISK_MIB: usize = 16;
+/// Disk (MiB) of the sizing pass when `--warm-cache-disk-mib` is not given: the most the warmed
+/// working set can be before readers' copies stop being sized to it.
+const AUTO_DISK_MIB: usize = 2048;
+/// Headroom added to the measured working set when sizing the disk tier.
+const WARM_HEADROOM: f64 = 1.25;
+
+/// A directory warmed by one unmeasured pass, and the disk budget its copies must be opened
+/// with: Foyer wipes a directory opened with another capacity or block size.
+pub(crate) struct WarmBase {
+    pub dir: PathBuf,
+    /// Disk budget (MiB) of the segments cache of the base and of each copy.
+    pub disk_mib: usize,
+    /// Bytes the segments cache directory occupied on disk after the pass.
+    pub used_bytes: u64,
+    /// True when the budget was sized to the working set (no `--warm-cache-disk-mib`).
+    pub auto: bool,
+    pub warm_secs: f64,
+}
+
+impl WarmBase {
+    pub fn json(&self) -> Value {
+        json!({
+            "disk_mib": self.disk_mib,
+            "used_bytes_after_pass": self.used_bytes,
+            "sized_to_working_set": self.auto,
+            "warm_secs": self.warm_secs,
+        })
+    }
+}
+
+/// One unmeasured pass over the queries by one reader with a disk tier of `disk_mib` in `base`.
+async fn warm_pass(opts: &Options, base: &Path, disk_mib: usize, queries: &[Query]) -> Result<()> {
     let index = opts.index(MAIN)?;
     let config = ReaderConfig {
-        cache_bytes: opts.warm_cache_mib << 20,
-        disk_cache: Some(base.clone()),
+        cache: cache_config(opts.warm_cache_mib, Some(base), disk_mib),
         ..ReaderConfig::default()
     };
-    let reader = Reader::open(&index, config).await?;
+    let reader = Reader::open(&index, config.clone()).await?;
     for q in queries {
         match reader.search(&SearchRequest::new(&q.q, q.top_k)).await {
             Ok(_) => {}
@@ -626,9 +715,59 @@ pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> R
         }
     }
     drop(reader);
-    // The disk tier is written by blocking tasks that may still be finishing.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    Ok(base)
+    // Foyer finishes its queued disk writes on close.
+    config.cache.close().await?;
+    Ok(())
+}
+
+/// Bytes the segments cache of a warmed directory occupies.
+fn segments_used(base: &Path) -> u64 {
+    let seg = base.join("segments");
+    allocated_bytes(if seg.is_dir() { &seg } else { base })
+}
+
+/// The base that each warm reader's cache dir is copied from. With `--warm-cache-disk-mib` the
+/// pass uses that budget. Without it a first pass with a large budget measures the working set,
+/// and a second pass warms a directory whose budget is that working set plus headroom (at least
+/// the cache's minimum): a copy must be opened with the capacity it was warmed with, and
+/// smaller copies are cheaper to make. If the working set fills the large budget, the first
+/// pass is the base.
+pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> Result<WarmBase> {
+    let started = Instant::now();
+    let base = scratch(opts, &format!("{tag}-warm-base"))?;
+    if let Some(mib) = opts.warm_cache_disk_mib {
+        warm_pass(opts, &base, mib, queries).await?;
+        return Ok(WarmBase {
+            used_bytes: segments_used(&base),
+            dir: base,
+            disk_mib: mib,
+            auto: false,
+            warm_secs: started.elapsed().as_secs_f64(),
+        });
+    }
+    warm_pass(opts, &base, AUTO_DISK_MIB, queries).await?;
+    let used = segments_used(&base);
+    let sized = (((used as f64 * WARM_HEADROOM) / f64::from(1 << 20)).ceil() as usize)
+        .clamp(MIN_DISK_MIB, AUTO_DISK_MIB);
+    if sized * 10 >= AUTO_DISK_MIB * 9 {
+        return Ok(WarmBase {
+            dir: base,
+            disk_mib: AUTO_DISK_MIB,
+            used_bytes: used,
+            auto: true,
+            warm_secs: started.elapsed().as_secs_f64(),
+        });
+    }
+    super::clean(&base);
+    let base = scratch(opts, &format!("{tag}-warm-base"))?;
+    warm_pass(opts, &base, sized, queries).await?;
+    Ok(WarmBase {
+        used_bytes: segments_used(&base),
+        dir: base,
+        disk_mib: sized,
+        auto: true,
+        warm_secs: started.elapsed().as_secs_f64(),
+    })
 }
 
 /// G18: reads against `main` from N independent reader processes.
@@ -657,7 +796,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
         let mut steps = vec![];
         let mut qps1: Option<f64> = None;
         for &n in &opts.scale_readers {
-            let (s, mut json) = step(opts, "scale", mode, n, 1, &qfile, base.as_deref()).await?;
+            let (s, mut json) = step(opts, "scale", mode, n, 1, &qfile, base.as_ref()).await?;
             println!(
                 "scale {mode} n={n}: {:.1} q/s, p50 {:.2} ms, p99 {:.2} ms, {:.1} GET/s, {} errors",
                 s.qps, s.latency_ms.p50, s.latency_ms.p99, s.gets_per_s, s.errors
@@ -678,19 +817,29 @@ pub async fn run(opts: &Options) -> Result<Value> {
             goals.push(goal_measured(&id("errors"), s.errors as f64));
             steps.push(json);
         }
+        let warm_info = base.as_ref().map_or(Value::Null, WarmBase::json);
         if let Some(b) = base {
-            super::clean(&b);
+            super::clean(&b.dir);
         }
         let note = match mode.as_str() {
             "s3" => format!(
                 "each reader: {S3_CACHE_MIB} MiB block cache, no disk tier, so nearly every query reads from storage; throughput can be bounded by the box's network (m6gd.xlarge: 1.25 Gbps baseline, bursts up to 10 Gbps on credits that 10 x 60 s steps can use up); compare bytes_per_s"
             ),
             _ => format!(
-                "each reader: {} MiB block cache plus its own disk tier; one unmeasured pass by one reader warmed a base dir, which was hard-linked per reader before each step; the disk tier is served from the OS page cache; the memory tier is empty at window start (the disk tier is warm)",
-                opts.warm_cache_mib
+                "each reader: {} MiB cache memory plus its own disk tier of {} MiB ({}); one unmeasured pass by one reader warmed a base dir that was copied per reader before each step (a Foyer directory has one owner; copy bytes and seconds are in each step's warm_copy); the memory tier is empty at window start and the disk tier is warm; whether disk-tier reads are served from the OS page cache was not verified",
+                opts.warm_cache_mib,
+                warm_info["disk_mib"],
+                if warm_info["sized_to_working_set"] == json!(true) {
+                    "sized to the warmed working set"
+                } else {
+                    "set by --warm-cache-disk-mib"
+                }
             ),
         };
-        modes.insert(mode.clone(), json!({"note": note, "steps": steps}));
+        modes.insert(
+            mode.clone(),
+            json!({"note": note, "warm_base": warm_info, "steps": steps}),
+        );
     }
     Ok(json!({
         "metrics": {
@@ -752,6 +901,19 @@ mod tests {
     fn uneven_readers_have_a_lower_minimum() {
         let s = aggregate(&[child(&[1; 30], 0, 0), child(&[1; 10], 0, 0)], 10.0);
         assert_eq!((s.per_reader_qps_mean, s.per_reader_qps_min), (2.0, 1.0));
+    }
+
+    #[test]
+    fn copy_and_allocated_bytes_follow_the_files() {
+        let from = tempfile::tempdir().unwrap();
+        std::fs::create_dir(from.path().join("segments")).unwrap();
+        std::fs::write(from.path().join("segments/a"), vec![1u8; 10_000]).unwrap();
+        std::fs::write(from.path().join("b"), vec![2u8; 5_000]).unwrap();
+        let to = tempfile::tempdir().unwrap();
+        let bytes = copy_dir(from.path(), &to.path().join("c")).unwrap();
+        assert_eq!(bytes, 15_000);
+        assert!(allocated_bytes(from.path()) >= 15_000);
+        assert_eq!(allocated_bytes(&from.path().join("missing")), 0);
     }
 
     #[test]

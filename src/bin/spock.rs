@@ -125,13 +125,25 @@ enum Command {
         /// Minimum milliseconds between root checks of an open index (0 checks on every request).
         #[arg(long, default_value_t = 1000)]
         refresh_ms: u64,
-        /// Memory budget of each index's block cache in MiB.
+        /// Memory of the segments cache (Foyer; segment blocks and deletion vectors) that every index shares, in MiB.
         #[arg(long, default_value_t = 256)]
         cache_mib: usize,
-        /// Directory of the block caches' disk tier; files of older layouts in it are removed
-        /// at startup.
+        /// Directory of the caches' disk tiers (`segments/` and `metadata/` inside). Without it the cache is memory-only. The
+        /// directory belongs to this process alone (a second process fails to start on it).
+        /// Any change of block size or capacity (--cache-disk-mib, --cache-metadata-disk-mib)
+        /// wipes the directory at startup: a cold restart.
         #[arg(long)]
-        disk_cache: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        /// Disk capacity of the segments cache in MiB (with --cache-dir).
+        #[arg(long, default_value_t = 1024, requires = "cache_dir")]
+        cache_disk_mib: usize,
+        /// Memory of the metadata cache (Iceberg metadata, manifest lists, manifests) in MiB.
+        #[arg(long, default_value_t = 32)]
+        cache_metadata_mib: usize,
+        /// Disk capacity of the metadata cache in MiB (with --cache-dir); 0 keeps the metadata
+        /// cache in memory only.
+        #[arg(long, default_value_t = 256, requires = "cache_dir")]
+        cache_metadata_disk_mib: usize,
         /// Bytes of the first suffix read of a segment file.
         #[arg(long)]
         first_read: Option<u64>,
@@ -356,7 +368,10 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             listen,
             refresh_ms,
             cache_mib,
-            disk_cache,
+            cache_dir,
+            cache_disk_mib,
+            cache_metadata_mib,
+            cache_metadata_disk_mib,
             first_read,
         } => {
             let (root, ns, _) = a.parts()?;
@@ -368,17 +383,47 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 refresh: Duration::from_millis(refresh_ms),
                 ..Default::default()
             };
-            config.reader.cache_bytes = cache_mib << 20;
-            config.reader.disk_cache = disk_cache;
+            let overflow = || Error::Invalid("cache size overflows usize".into());
+            let memory = cache_mib.checked_mul(1 << 20).ok_or_else(overflow)?;
+            config.reader.cache = match cache_dir {
+                Some(dir) => {
+                    let disk = cache_disk_mib.checked_mul(1 << 20).ok_or_else(overflow)?;
+                    spock::index::CacheConfig::with_disk(memory, dir, disk)
+                }
+                None => spock::index::CacheConfig::memory(memory),
+            }
+            .with_metadata(
+                cache_metadata_mib
+                    .checked_mul(1 << 20)
+                    .ok_or_else(overflow)?,
+                cache_metadata_disk_mib
+                    .checked_mul(1 << 20)
+                    .ok_or_else(overflow)?,
+            );
             if let Some(n) = first_read {
                 config.reader.first_read = n;
             }
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("spock: serving {ns} on http://{}", listener.local_addr()?);
             let stop = async {
-                let _ = tokio::signal::ctrl_c().await;
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let term = async {
+                    match term.as_mut() {
+                        Some(t) => {
+                            t.recv().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    () = term => {}
+                }
             };
-            spock::server::serve(namespace, config, listener, stop).await?;
+            let cache = config.reader.cache.clone();
+            let served = spock::server::serve(namespace, config, listener, stop).await;
+            served.and(cache.close().await)?;
         }
         Command::Info => {
             let info = index_info(&a.index()?).await?;

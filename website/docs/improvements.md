@@ -1,21 +1,27 @@
 # What could be better
 
-The POC stops at the benchmarks. The measurements point to a few changes that would make serving cheaper and keep it cheap as batches pile up. None of them are built. Each one is a common practice in search engines or in Iceberg, and each estimate below comes from the W1M numbers on S3.
+The POC stops at the benchmarks. The measurements point to a few changes that would make serving cheaper and keep it cheap as batches pile up. Retries are built. The rest are not. Each one is a common practice in search engines or in Iceberg, and each estimate below comes from the W1M numbers on S3.
 
 | Change | Problem it addresses | Who does this today | Expected effect |
 |---|---|---|---|
-| [Merge automatically](#merge-automatically) | GETs grow with every segment | Lucene, Quickwit | Segment count stays near 5 instead of growing by 96 a day |
-| [Read small segments whole](#read-small-segments-whole) | Each small segment costs about 6 GETs | Common on object stores, where requests cost more than bytes | About 1 GET per small segment |
+| [Merge automatically](#merge-automatically) | Cold GETs and warm CPU grow with every segment | Lucene, Quickwit | Segment count stays near 5 instead of growing by 96 a day |
+| [Fetch new small segments whole](#fetch-new-small-segments-whole) | Each commit costs a warm reader about 13 extra GETs on the queries after it | Common on object stores, where requests cost more than bytes | 1 GET per new small segment |
 | [Partition and prune](#partition-and-prune) | Every query visits every segment | Elasticsearch, Quickwit, Iceberg | Filtered queries skip segments for free |
-| [Keep open data in the table metadata](#keep-open-data-in-the-table-metadata) | Opening grows from 5 to 23 GETs at 10 segments | Iceberg manifests, Quickwit metastore | Open stays at 5 GETs |
+| [Compact manifests](#compact-manifests) | Each batch adds a manifest, so opening on an empty cache reads more of them | Iceberg `rewrite_manifests` | Fewer manifest GETs when a reader opens |
 | [Term filters per segment](#term-filters-per-segment) | Lookups by id visit every segment | Lucene, Cassandra | Id lookups read one segment |
 | [Spread keys across S3 prefixes](#spread-keys-across-s3-prefixes) | About 500 cold queries per second per index before S3 throttles | Standard S3 practice | Request limit grows with the number of prefixes |
 | [Size upload parts by segment](#size-upload-parts-by-segment) | Segments over about 78 GiB cannot be uploaded | S3 multipart guidance | Up to S3's 5 TB object limit |
-| [Time out and retry requests](#time-out-and-retry-requests) | One stuck GET stalls a query | Every S3 client | Bounded tail latency |
+| [Open the disk cache faster](#open-the-disk-cache-faster) | Opening the disk cache takes about 200 ms in a new process, so a restart is slower with it than without | | A restart that is faster, not only cheaper |
+| [Count matches only when asked](#count-matches-only-when-asked) | Every query scores every matching document to return an exact count | Lucene and OpenSearch (`track_total_hits`) | Questions of common words skip most of their matches |
+| [Time out requests](#time-out-requests) | One stuck GET stalls a query. Retries are built | Every S3 client | Bounded tail latency |
 
 ## Where the cost goes
 
-A cold query on one segment makes about 17 GETs: 5 to open the index and 12 to answer. Every extra segment adds about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one.
+These are the costs of a cold query, from a reader whose cache is empty. On W1M a warm reader whose disk cache holds its working set made no GETs per query at 1 and at 8 segments, and a reader restarted on a filled disk cache opened the index with 1 GET. The costs below are paid by new readers, and by any reader the first time it touches a new segment.
+
+In the segments run (W1M split into 1, 2, 5 and 10 segments), a cold query on one segment made about 17 GETs: 5 to open the index and 12 to answer. Every extra segment added about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one. The [segment cache runs](benchmarks/segment-cache.md), with another query set, measured about 4 more per segment: 2 to open and 2 for the first query.
+
+Segments cost a warm reader too, in CPU rather than GETs. Its p50 went from 2.6 ms at 1 segment to 4.7 ms at 8, with no GETs at either, because Tantivy does every term lookup once per segment.
 
 ```mermaid
 flowchart LR
@@ -35,17 +41,17 @@ Most of the changes below either keep the segment count small or let a query ski
 
 **Why it fits.** Merging is cheap in requests. Merging all of W1M (1 GB) made 1,210 requests, about $0.001. Its real cost is the writer's time, about 82 s for 1 GB, which a tiered policy spends mostly on small segments.
 
-**Expected effect.** About 5 segments instead of hundreds. At 5 segments the measured cost is $0.016 per 1,000 cold queries, and the next change brings it lower.
+**Expected effect.** About 5 segments instead of hundreds. At 5 segments the measured cost is $0.016 per 1,000 cold queries, and the next change brings it lower. Warm queries get faster too: the warm p50 at 1 segment is about half of that at 8.
 
-## Read small segments whole
+## Fetch new small segments whole
 
-**Problem.** Each segment costs about 6 GETs per cold query, however small it is. A segment from one 15-minute batch may be only a few megabytes.
+**Problem.** A warm reader fetches a new segment's blocks lazily. In the commit run, a refresh took about 135 ms and 8 GETs, and the queries after each commit then made about 13 more GETs than the same queries with no commits, all of them on the new segment. With a batch every 15 minutes, this happens all day. A reader on an empty cache pays the same per segment on its first query, however small the segment is.
 
-**Change.** Fetch segments below a size threshold in one GET, then answer from memory.
+**Change.** When a refresh finds a new segment below a size threshold, fetch it in one GET and put all of its blocks in the cache. Do the same for small segments when a reader opens on an empty cache.
 
-**Why it fits.** Inside one region S3 charges per request, not per byte. One GET of a 5 MB file costs the same as one ranged GET of 16 KiB. The trade is latency: a few megabytes take tens of milliseconds to download, about the same as the 3 query rounds they replace.
+**Why it fits.** Inside one region S3 charges per request, not per byte. One GET of a 5 MB file costs the same as one ranged GET of 16 KiB. The refresh happens off the query path, so the first query after a commit no longer pays the misses. The trade is cache space: a whole segment enters the cache at once and can push out hotter blocks from a small memory tier. The disk tier absorbs that.
 
-**Expected effect.** With one large segment and 4 small ones: about 17 + 4 = 21 GETs per cold query, about $0.008 per 1,000 queries, back under the target.
+**Expected effect.** 1 GET per new small segment, and first queries after a commit served from the cache. On an empty cache with one large segment and 4 small ones: about 17 + 4 = 21 GETs per cold query, about $0.008 per 1,000 queries, back under the target.
 
 ## Partition and prune
 
@@ -70,15 +76,17 @@ flowchart LR
     P -.->|"skipped, no GETs"| S2["Segments for<br/>other days"]
 ```
 
-## Keep open data in the table metadata
+## Compact manifests
 
-**Problem.** Opening the index reads a footer from every segment. Open GETs grow from 5 at 1 segment to 23 at 10.
+**Problem.** A reader on an empty cache reads the root, the table metadata, the manifest list and then every manifest of the snapshot. Each batch adds a manifest, so the manifest reads grow with the number of commits. The segments' own open data is not the problem: the manifest records where each segment's open data starts, so it is read with one GET of the right size per segment, all in one parallel round. Open latency stays about flat, 193 ms at 1 segment and about 200 ms at 8.
 
-**Change.** Write each segment's footer (the small part a reader needs before it can search) into the table metadata, or into one sidecar file per snapshot, when the segment is committed.
+**Change.** Rewrite small manifests into one when their count passes a threshold, as part of merge or expire.
 
-**Prior art.** Iceberg already keeps per-file statistics in its manifests so that planning needs no reads of data files. Quickwit keeps each split's metadata in its metastore for the same reason.
+**Prior art.** Iceberg's `rewrite_manifests` action does this, for the same reason: planning cost grows with the number of manifests.
 
-**Expected effect.** Opening stays at about 5 GETs whatever the segment count, saving about 2 GETs per extra segment on every cold query.
+**Why not put the open data in the table metadata.** A segment's open data is mostly its hotcache, about 330 KB on W1M. Inlined in manifests, it would make every manifest read heavier. In one sidecar file per snapshot, every commit would rewrite every segment's hotcache, and a cached reader would fetch it all again for each new snapshot. A reader with a disk cache already opens with 1 GET at any segment count.
+
+**Expected effect.** Fewer GETs when a reader opens on an empty cache. A small saving: about $0.0004 per 1,000 cold queries for each manifest removed.
 
 ## Term filters per segment
 
@@ -108,10 +116,30 @@ flowchart LR
 
 **Expected effect.** Segments up to S3's 5 TB object limit. In practice merge time limits segment size first: at the measured rate, a 50 GB segment takes about an hour to rewrite.
 
-## Time out and retry requests
+## Open the disk cache faster
 
-**Problem.** The S3 client has no request timeout and no retry. One stuck GET stalls the query that made it.
+**Problem.** A reader restarted on a filled 4 GiB disk cache opened the index with 1 GET instead of 19, but took 284 ms against 205 ms with no disk tier. Opening the cache itself took 170 to 280 ms in a new process, whether the cache was empty or full. The same open, run as a test, took 70 ms empty and 9 to 16 ms populated at 1 GiB and 4 GiB, so the size of the disk is not the cause. Most of the cost looks like work a new process does once.
 
-**Change.** Add a per-request timeout and retries with backoff to the store layer.
+**Change.** First time each part of opening the cache in a new process. Then move that work out of the way, for example by opening the cache in the background and serving the first queries from S3 until it is ready.
 
-**Expected effect.** Bounded tail latency, and transient errors (including S3 throttling) retried instead of failing the query.
+**Expected effect.** A restart on a filled cache that is both cheaper and faster than a cold one. Until it is measured, this is the one place where the disk tier costs latency.
+
+## Count matches only when asked
+
+**Problem.** spock returns an exact count of matching documents with every result, so it scores every match. Real questions are ORs of common words: on W1M the median Natural Questions question answered from the cache matches 915,000 of the 1M documents, and takes 27 ms even when nothing comes from S3. The time grows with the number of matches, from 15 ms under 500,000 to 29 ms over 900,000.
+
+**Change.** Count exactly only up to a limit, or when the request asks for it, and otherwise collect only the top results. Then the search can skip blocks of documents whose best possible score cannot reach the top 10.
+
+**Prior art.** Lucene's block-max WAND skips documents that cannot make the top k when the total is not needed. OpenSearch counts exactly only up to 10,000 by default (`track_total_hits`).
+
+**Expected effect.** Cached questions of common words get much faster. How much is not measured: the first step is to time scoring separately from reading blocks.
+
+## Time out requests
+
+**Problem.** The S3 client has no request timeout. One stuck GET stalls the query that made it.
+
+**Done so far.** The store layer retries throttling (429, 503), other 5xx errors and connection errors, with backoff: 5 attempts, starting at 20 ms and capped at 1 s.
+
+**Change.** Add a per-request timeout, and retry a timed-out GET like any other transient error.
+
+**Expected effect.** Bounded tail latency.

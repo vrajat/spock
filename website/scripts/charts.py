@@ -197,4 +197,5 @@ def main():
     print("wrote", len(list(OUT.glob("*.html"))), "charts")
 
 
-main()
+if __name__ == "__main__":
+    main()

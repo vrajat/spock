@@ -218,6 +218,7 @@ impl BlobHandle {
         Some(OwnedBytes::new(hot.to_vec()))
     }
 
+    /// The block cache serves the range: memory, then the SSD tier, then the store.
     async fn fetch(&self, abs: Range<u64>) -> io::Result<OwnedBytes> {
         let s = &self.segment;
         self.dir
@@ -253,6 +254,7 @@ impl FileHandle for BlobHandle {
         if let Some(b) = self.hot(&r) {
             return Ok(b);
         }
-        self.fetch(self.absolute(&r)?).await
+        let abs = self.absolute(&r)?;
+        self.fetch(abs).await
     }
 }

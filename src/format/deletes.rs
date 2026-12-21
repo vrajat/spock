@@ -164,6 +164,19 @@ pub async fn read(
     decode(&store.read_range(key, offset..end).await?, expected_max_doc)
 }
 
+/// Reads the raw delete-file bytes at `offset..offset + len` of the file at `url` (one
+/// range GET), for callers that cache them before decoding.
+pub(crate) async fn read_bytes(store: &Store, url: &str, offset: i64, len: i64) -> Result<Bytes> {
+    let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(len)) else {
+        return Err(Error::Invalid(format!("{url}: negative delete range")));
+    };
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::Invalid(format!("{url}: delete range overflows u64")))?;
+    let key = store.key_of(url)?;
+    store.read_range(key, offset..end).await
+}
+
 /// Reads and validates the native delete file of a delete-file entry.
 pub async fn read_entry(
     store: &Store,

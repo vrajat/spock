@@ -32,6 +32,11 @@ impl SpockCatalog {
         SpockCatalog { root, file_io }
     }
 
+    pub(crate) fn for_reader(root: Root, cache: crate::index::SegmentCache) -> SpockCatalog {
+        let file_io = iceberg_io::reader_file_io(root.store(), cache);
+        SpockCatalog { root, file_io }
+    }
+
     pub fn root(&self) -> &Root {
         &self.root
     }

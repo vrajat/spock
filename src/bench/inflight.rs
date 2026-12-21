@@ -178,7 +178,7 @@ pub fn saturation(s: &Step, cpu: Option<f64>, c1_gets_per_query: Option<f64>) ->
     if s.bytes_per_s >= NET_SATURATED * NET_BURST_BPS {
         looks.push("network_burst");
     }
-    if s.throttles > 0 {
+    if s.throttles > 0 || s.retries > 0 {
         looks.push("s3_throttling");
     }
     json!({
@@ -187,6 +187,7 @@ pub fn saturation(s: &Step, cpu: Option<f64>, c1_gets_per_query: Option<f64>) ->
         "fraction_of_network_baseline": s.bytes_per_s / NET_BASELINE_BPS,
         "fraction_of_network_burst": s.bytes_per_s / NET_BURST_BPS,
         "throttles": s.throttles,
+        "retries": s.retries,
         "gets_per_query": gets_per_query(s),
         "looks_saturated": looks,
         "note": "network limits are those of an m6gd.xlarge (1.25 Gbps baseline, 10 Gbps burst); cpu is the whole box, runner included; no resource listed means the limit is elsewhere (query workers, connections, one process's scheduling)",
@@ -243,7 +244,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
                 );
             }
             let (s, mut json) =
-                scale::step(opts, "inflight", mode, 1, c, &qfile, base.as_deref()).await?;
+                scale::step(opts, "inflight", mode, 1, c, &qfile, base.as_ref()).await?;
             let cpu = json["box_cpu_busy_fraction"].as_f64();
             let p = Point::of(c, &s);
             let c1_gpq = points.first().map(|f| f.gets_per_query);
@@ -264,7 +265,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
             goals.push(goal_measured(&id("gets_per_s"), s.gets_per_s));
             goals.push(goal_measured(&id("errors"), s.errors as f64));
             println!(
-                "inflight {mode} c={c}: {:.1} q/s, p50 {:.2} ms, p99 {:.2} ms, {:.1} GET/s, {:.1} MB/s, cpu {}, {} errors ({} throttles), cache hits {} mem / {} disk, {} fetched",
+                "inflight {mode} c={c}: {:.1} q/s, p50 {:.2} ms, p99 {:.2} ms, {:.1} GET/s, {:.1} MB/s, cpu {}, {} errors ({} throttles), {} retries, cache hits {} mem / {} disk, {} fetched",
                 s.qps,
                 s.latency_ms.p50,
                 s.latency_ms.p99,
@@ -273,6 +274,7 @@ pub async fn run(opts: &Options) -> Result<Value> {
                 cpu.map_or("n/a".into(), |v| format!("{:.0}%", v * 100.0)),
                 s.errors,
                 s.throttles,
+                s.retries,
                 s.cache_memory_hits,
                 s.cache_disk_hits,
                 s.cache_fetched
@@ -298,8 +300,9 @@ pub async fn run(opts: &Options) -> Result<Value> {
                 }
             }
         };
+        let warm_info = base.as_ref().map_or(Value::Null, scale::WarmBase::json);
         if let Some(b) = base {
-            super::clean(&b);
+            super::clean(&b.dir);
         }
         let peak = points
             .iter()
@@ -310,14 +313,17 @@ pub async fn run(opts: &Options) -> Result<Value> {
         let note = match mode.as_str() {
             "s3" => "one reader process, no disk tier, a block cache of 16 MiB + (C - 1) x 1 MiB shared by all its concurrent queries (16 MiB at C=1, as in scale; the cache grows with C so the sync step does not thrash); warmed blocks are not pinned, so beyond that budget the sync step re-reads evicted blocks one GET at a time on the blocking pool (see gets_per_query_vs_c1 and the cache_thrash / cache_reuse labels); concurrent queries share that cache and can hit each other's blocks, so cache hits per step are reported; throughput can be bounded by the box's network, compare bytes_per_s".to_string(),
             _ => format!(
-                "one reader process, {} MiB block cache plus a disk tier pre-warmed by one unmeasured pass; the disk tier is served from the OS page cache; the memory tier is empty at window start",
-                opts.warm_cache_mib
+                "one reader process, {} MiB cache memory plus a {} MiB disk tier ({}), a copy of a directory pre-warmed by one unmeasured pass (copy bytes and seconds are in each step's warm_copy); the memory tier is empty at window start; whether disk-tier reads are served from the OS page cache was not verified",
+                opts.warm_cache_mib,
+                warm_info["disk_mib"],
+                if warm_info["sized_to_working_set"] == json!(true) { "sized to the warmed working set" } else { "set by --warm-cache-disk-mib" }
             ),
         };
         modes.insert(
             mode.clone(),
             json!({
                 "note": note,
+                "warm_base": warm_info,
                 "stop_reason": stop.as_str(),
                 "stop": {"reason": stop.as_str(), "at_c": stop_c, "at_step": points.len(), "detail": stop_detail},
                 "saturation_at_stop": last,

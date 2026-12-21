@@ -1,6 +1,6 @@
 # What it costs to serve
 
-Nothing runs between queries, so the bill is S3 storage plus S3 requests. Compute for the reader and writer machines is not priced here.
+Nothing runs between queries, so the S3 bill is storage plus requests. Readers are the only machines that run all the time.
 
 Prices are S3 Standard list prices:
 
@@ -8,27 +8,21 @@ Prices are S3 Standard list prices:
 * $0.005 per 1,000 PUT requests.
 * $0.023 per GB-month of storage.
 
-On the POC index (1M documents, W1M, on S3):
+## Estimate your bill
 
-<div class="grid cards" markdown>
+Set the size of the index, the query rate and how much changes a day. The calculator scales the costs measured on a 1M-document index in a straight line. It prices the reader machines too, because at any real query rate they cost more than S3.
 
--   <span class="stat">$0.0069</span>
+--8<-- "snippets/cost-calculator.html"
 
-    per 1,000 cold queries, from a fresh process with empty caches.
+What the calculator assumes:
 
--   <span class="stat">$0</span>
-
-    per query once a reader has a warm disk cache. It makes no S3 requests.
-
--   <span class="stat">$0.0001</span>
-
-    to write a batch that changes 10% of the index.
-
--   <span class="stat">$0.023</span>
-
-    a month to store the index (1.0 GB after a merge).
-
-</div>
+* Storage is 1.0 GB per 1M documents, as the 1M-document test index stores after a merge. Your documents may be larger or smaller.
+* Each reader has a disk cache that holds the blocks queries touch, so a query makes 0.75 GETs. That is the last 1,000 of 10,000 [Natural Questions](benchmarks/segment-cache.md#real-questions). The blocks those questions touched come to about 0.71 GiB per 1M documents. Past about 300M documents that no longer fits on one reader's 220 GiB disk, and the calculator says so.
+* Traffic is steady: the query rate sets both the GETs and how many readers run.
+* Each reader checks for a new snapshot at most once a second, one GET each time.
+* Changes arrive as one batch a day. A batch costs about 9 PUTs plus 1 per 10,000 documents, and 11 GETs plus 0.39 per 1,000, fitted to the 1% and 10% batches on the test index.
+* The advanced settings hold the rest. A merge rewrites the index: 125 PUTs and 1,085 GETs per 1M documents. How many queries one reader serves is a guess: a cached question took about 27 ms on a 4-vCPU reader, so 100 a second leaves headroom. The price is an m6gd.xlarge on demand.
+* The writer, which runs only while a batch or merge runs, is not counted.
 
 ## Where the cost comes from
 
