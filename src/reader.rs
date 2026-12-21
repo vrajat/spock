@@ -46,8 +46,8 @@ pub struct ReaderConfig {
     /// Memory budget for immutable Iceberg metadata. Zero disables the Moka tier.
     pub metadata_cache_bytes: usize,
     /// Optional bounded SSD tier under the block cache. It holds blocks of segments of any
-    /// size, plus immutable Iceberg metadata, deletion vectors and segment suffixes. Segments
-    /// of at most its `max_object_bytes` are also fetched whole when opened.
+    /// size, plus immutable Iceberg metadata and deletion vectors. A segment's suffix is read
+    /// through the same block cache.
     pub segment_cache: Option<SegmentCache>,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
@@ -445,17 +445,7 @@ impl Shared {
                 }
             }
         }
-        // Whole-segment prefetch of one open is capped at a share of the SSD budget, so it
-        // cannot push out the blocks that the current view reads.
-        let cache = self.config.segment_cache.as_ref();
-        let mut remaining = cache.map_or(0, SegmentCache::prefetch_bytes);
-        let suffixes = try_join_all(new_segments.iter().map(|s| {
-            let whole = s.size <= remaining && cache.is_some_and(|cache| cache.accepts(s.size));
-            if whole {
-                remaining -= s.size;
-            }
-            self.open_segment(s, whole)
-        }));
+        let suffixes = try_join_all(new_segments.iter().map(|s| self.open_segment(s)));
         let fetch = async {
             futures::try_join!(
                 suffixes,
@@ -506,9 +496,10 @@ impl Shared {
         })
     }
 
-    /// Opens a segment selected by the snapshot's manifests. `whole` allows fetching the
-    /// whole object (small segments, within the prefetch budget).
-    async fn open_segment(&self, seg: &LiveSegment, whole: bool) -> Result<OpenSegment> {
+    /// Opens a segment selected by the snapshot's manifests. With the SSD tier the suffix is
+    /// read through the block cache (RAM, then Foyer, then the store), so a restart that
+    /// finds the blocks in Foyer opens the segment without a GET; without it, one suffix GET.
+    async fn open_segment(&self, seg: &LiveSegment) -> Result<OpenSegment> {
         let (url, size) = (seg.path.as_str(), seg.size);
         let store = self.index.store();
         let key = store.key_of(url)?.to_string();
@@ -517,14 +508,21 @@ impl Shared {
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        let head = match &self.config.segment_cache {
-            Some(ssd) => {
-                self.open_head_cached(ssd, &url, &key, size, first_read, whole)
-                    .await?
-            }
-            None => SegmentHead::read(store, &key, size, first_read)
+        let head = if self.config.segment_cache.is_some() {
+            let read = |r: std::ops::Range<u64>| {
+                let (cache, url, key) = (self.cache.clone(), url.clone(), key.clone());
+                async move {
+                    let b = cache.read(store, &url, &key, size, r).await?;
+                    Ok(bytes::Bytes::copy_from_slice(b.as_slice()))
+                }
+            };
+            SegmentHead::read_via(&key, size, first_read, read)
                 .await
-                .map_err(missing)?,
+                .map_err(missing)?
+        } else {
+            SegmentHead::read(store, &key, size, first_read)
+                .await
+                .map_err(missing)?
         };
         Ok(OpenSegment {
             url,
@@ -532,71 +530,6 @@ impl Shared {
             size,
             head,
         })
-    }
-
-    /// The head of a segment with the SSD tier: the cached suffix, else the bytes that blocks
-    /// already hold, else the whole object (if `whole`) or the suffix from the store. The
-    /// suffix is cached for any segment size, so a restart opens an unchanged snapshot
-    /// without reading the segment.
-    async fn open_head_cached(
-        &self,
-        ssd: &SegmentCache,
-        url: &Arc<str>,
-        key: &str,
-        size: u64,
-        first_read: u64,
-        whole: bool,
-    ) -> Result<SegmentHead> {
-        let name = format!("suffix:{size}:{url}");
-        if let Some(bytes) = ssd.metadata(&name).await
-            && let Ok((head, _)) = SegmentHead::from_suffix(key, size, bytes)
-        {
-            return Ok(head);
-        }
-        let from_blocks = |r| self.range_via_cache(url, key, size, r, false);
-        if let Ok((head, suffix)) = SegmentHead::read_via(key, size, first_read, from_blocks).await
-        {
-            ssd.cache_metadata(&name, &suffix);
-            return Ok(head);
-        }
-        if whole {
-            let _permit = ssd.fill_slot().await;
-            let bytes = self.index.store().read(key).await.map_err(missing)?;
-            if bytes.len() as u64 != size {
-                return Err(Error::Invalid(format!(
-                    "{url}: size differs from the manifest"
-                )));
-            }
-            let (head, suffix) = SegmentHead::from_suffix(key, size, bytes.clone())?;
-            // The disk writes finish in the background; `SegmentCache::close` flushes them.
-            self.cache.install(url, &bytes);
-            ssd.cache_metadata(&name, &suffix);
-            return Ok(head);
-        }
-        let with_store = |r| self.range_via_cache(url, key, size, r, true);
-        let (head, suffix) = SegmentHead::read_via(key, size, first_read, with_store)
-            .await
-            .map_err(missing)?;
-        ssd.cache_metadata(&name, &suffix);
-        Ok(head)
-    }
-
-    /// A range of a segment from memory or the SSD tier, else (if `remote`) from the store.
-    async fn range_via_cache(
-        &self,
-        url: &Arc<str>,
-        key: &str,
-        size: u64,
-        range: std::ops::Range<u64>,
-        remote: bool,
-    ) -> Result<bytes::Bytes> {
-        if let Some(b) = self.cache.cached(url, size, range.clone()).await {
-            return Ok(bytes::Bytes::copy_from_slice(b.as_slice()));
-        }
-        if !remote {
-            return Err(Error::NotFound(key.to_string()));
-        }
-        self.index.store().read_range(key, range).await
     }
 
     async fn read_dv(&self, k: &DvKey) -> Result<RoaringTreemap> {

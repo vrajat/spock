@@ -130,7 +130,7 @@ enum Command {
         cache_mib: usize,
         /// Directory of the block caches' disk tier; files of older layouts in it are removed
         /// at startup.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "segment_cache_dir")]
         disk_cache: Option<PathBuf>,
         /// Bytes of the first suffix read of a segment file.
         #[arg(long)]
@@ -138,15 +138,13 @@ enum Command {
         /// RAM for immutable Iceberg metadata per index in MiB (0 disables the RAM cache).
         #[arg(long, default_value_t = 0)]
         metadata_cache_mib: u16,
-        /// Dedicated SSD directory for immutable Iceberg metadata, deletion vectors and small segments.
-        #[arg(long)]
+        /// Dedicated SSD directory (Foyer) under the block cache: segment blocks, immutable
+        /// Iceberg metadata and deletion vectors. Replaces --disk-cache.
+        #[arg(long, conflicts_with = "disk_cache")]
         segment_cache_dir: Option<PathBuf>,
         /// Disk capacity of the shared segment cache in MiB.
         #[arg(long, default_value_t = 1024)]
         segment_cache_disk_mib: usize,
-        /// Largest segment to fetch whole in MiB (0 uses range reads).
-        #[arg(long, default_value_t = 4)]
-        segment_cache_max_mib: u16,
     },
 }
 
@@ -373,7 +371,6 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             metadata_cache_mib,
             segment_cache_dir,
             segment_cache_disk_mib,
-            segment_cache_max_mib,
         } => {
             let (root, ns, _) = a.parts()?;
             let ns = ns.ok_or_else(|| {
@@ -391,15 +388,8 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 let disk_bytes = segment_cache_disk_mib.checked_mul(1 << 20).ok_or_else(|| {
                     Error::Invalid("segment cache disk capacity overflows usize".into())
                 })?;
-                config.reader.segment_cache = Some(
-                    spock::index::SegmentCache::open(
-                        &path,
-                        disk_bytes,
-                        8 << 20,
-                        u64::from(segment_cache_max_mib) << 20,
-                    )
-                    .await?,
-                );
+                config.reader.segment_cache =
+                    Some(spock::index::SegmentCache::open(&path, disk_bytes, 8 << 20, 0).await?);
             }
             if let Some(n) = first_read {
                 config.reader.first_read = n;

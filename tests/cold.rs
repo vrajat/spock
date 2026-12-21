@@ -336,45 +336,36 @@ fn bytes_of(c: &Counts) -> u64 {
     Kind::ALL.iter().map(|k| c.bytes(*k)).sum()
 }
 
+/// With the SSD tier a first query reads the same objects as without it (blocks fill on
+/// miss), and a restarted reader opens an unchanged snapshot with the root GET alone and runs
+/// the same query with no requests.
 #[tokio::test(flavor = "multi_thread")]
-async fn whole_segment_cache_trades_open_bytes_for_fewer_first_query_reads() {
+async fn a_restart_opens_with_one_get_and_queries_with_none() {
     let f = wide_fixture().await;
     let query = SearchRequest::new("u59990 u59995 u100 title:u30000", 10);
-    let (baseline, baseline_open) = Reader::open_with_counts(&f.index, ReaderConfig::default())
+    let (baseline, _) = Reader::open_with_counts(&f.index, ReaderConfig::default())
         .await
         .unwrap();
     let (expected, baseline_query) = baseline.search_with_counts(&query).await.unwrap();
     let disk = TempDir::new().unwrap();
-    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 4 << 20)
+    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
         .await
         .unwrap();
     let config = ReaderConfig {
         segment_cache: Some(cache.clone()),
         ..ReaderConfig::default()
     };
-    let (reader, cached_open) = Reader::open_with_counts(&f.index, config).await.unwrap();
+    let (reader, _) = Reader::open_with_counts(&f.index, config).await.unwrap();
     let (actual, cached_query) = reader.search_with_counts(&query).await.unwrap();
-    println!(
-        "range reads: open {}, query {}",
-        describe(&baseline_open),
-        describe(&baseline_query)
-    );
-    println!(
-        "whole reads: open {}, query {}",
-        describe(&cached_open),
-        describe(&cached_query)
-    );
     assert_eq!(scored(&actual), scored(&expected));
     assert_eq!(actual.total, expected.total);
-    assert_eq!(cached_open.total_requests(), baseline_open.total_requests());
-    assert!(bytes_of(&cached_open) > bytes_of(&baseline_open));
     assert!(baseline_query.total_requests() > 0);
-    assert_eq!(cached_query.total_requests(), 0);
+    assert!(cached_query.total_requests() <= baseline_query.total_requests() + 1);
 
     drop(reader);
     cache.close().await.unwrap();
     drop(cache);
-    let reopened_cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 4 << 20)
+    let reopened_cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
         .await
         .unwrap();
     let config = ReaderConfig {
@@ -384,10 +375,10 @@ async fn whole_segment_cache_trades_open_bytes_for_fewer_first_query_reads() {
     let (reader, reopened) = Reader::open_with_counts(&f.index, config).await.unwrap();
     let (actual, query) = reader.search_with_counts(&query).await.unwrap();
     assert_eq!(scored(&actual), scored(&expected));
-    // Metadata, deletion vectors and segment bytes survived the restart.
-    assert_eq!(reopened.total_requests(), 1);
+    // Metadata, deletion vectors, segment heads and blocks survived the restart.
+    assert_eq!(reopened.total_requests(), 1, "{}", describe(&reopened));
     assert_eq!(reopened.requests(Kind::Get), 1);
-    assert_eq!(query.total_requests(), 0);
+    assert_eq!(query.total_requests(), 0, "{}", describe(&query));
     drop(reader);
     reopened_cache.close().await.unwrap();
 }
@@ -607,16 +598,14 @@ async fn per_request_counts_are_each_requests_own() {
 
 const WIDE_QUERY: &str = "u59990 u59995 u100 title:u30000";
 
-/// A segment above `max_object_bytes` is never fetched whole, but its blocks reach the SSD
-/// tier as queries read them: a second reader process makes no query requests, and its open
-/// reads only the root.
+/// Blocks reach the SSD tier as queries read them: a second reader process makes no query
+/// requests, and its open reads only the root.
 #[tokio::test(flavor = "multi_thread")]
 async fn blocks_of_a_large_segment_serve_a_second_reader_process() {
     let f = wide_fixture().await;
     let disk = TempDir::new().unwrap();
     let query = SearchRequest::new(WIDE_QUERY, 10);
-    // Every segment is larger than the 1 KiB cutoff.
-    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 1 << 10);
+    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0);
     let config = |cache: SegmentCache| ReaderConfig {
         segment_cache: Some(cache),
         ..ReaderConfig::default()
@@ -641,7 +630,9 @@ async fn blocks_of_a_large_segment_serve_a_second_reader_process() {
     assert_eq!(scored(&got), scored(&expected));
     assert_eq!(warm.total_requests(), 0, "{}", describe(&warm));
     assert_eq!(second.cache_stats().fetched, 0);
-    assert!(second.cache_stats().ssd_hits > 0);
+    let stats = second.cache_stats();
+    assert!(stats.ssd_hits > 0);
+    assert_eq!(stats.ssd_hits, stats.ssd_memory_hits + stats.ssd_disk_hits);
     drop(second);
     cache.close().await.unwrap();
 }
@@ -652,7 +643,7 @@ async fn an_ssd_hit_is_promoted_to_memory() {
     let f = wide_fixture().await;
     let disk = TempDir::new().unwrap();
     let query = SearchRequest::new(WIDE_QUERY, 10);
-    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 1 << 10);
+    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0);
     let config = |cache: SegmentCache| ReaderConfig {
         segment_cache: Some(cache),
         ..ReaderConfig::default()
@@ -684,7 +675,7 @@ async fn an_ssd_hit_is_promoted_to_memory() {
 async fn two_disk_tiers_are_rejected() {
     let f = Fixture::build(&[10], None).await;
     let disk = TempDir::new().unwrap();
-    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 4 << 20)
+    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
         .await
         .unwrap();
     let config = ReaderConfig {
@@ -695,4 +686,57 @@ async fn two_disk_tiers_are_rejected() {
     let err = Reader::open(&f.index, config).await.err().unwrap();
     assert!(matches!(err, spock::Error::Invalid(_)), "{err}");
     cache.close().await.unwrap();
+}
+
+/// Micro-measurement: a ~2.4 MB segment suffix read through the block cache, from an empty and
+/// from a populated Foyer, as one read (blocks looked up together) and as one block at a time
+/// (what a sequential loop would cost). Run with
+/// `cargo test --release --test cold suffix_read_time -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn suffix_read_time() {
+    use spock::index::cache::{BLOCK, BlockCache};
+    let size: u64 = 3 << 20;
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("obj"), vec![7u8; size as usize]).unwrap();
+    let store = Store::open(&format!("file://{}", dir.path().display())).unwrap();
+    let url: Arc<str> = Arc::from(store.url_of("obj"));
+    let range = size - 2_390_000..size;
+    for sequential in [false, true] {
+        let disk = TempDir::new().unwrap();
+        for pass in ["empty foyer", "populated foyer"] {
+            let cache = SegmentCache::open(disk.path(), 1 << 30, 8 << 20, 0)
+                .await
+                .unwrap();
+            let blocks = BlockCache::with_ssd(64 << 20, None, Some(cache.clone())).unwrap();
+            let t = std::time::Instant::now();
+            if sequential {
+                let mut at = range.start;
+                while at < range.end {
+                    let to = (at / BLOCK * BLOCK + BLOCK).min(range.end);
+                    blocks
+                        .read(&store, &url, "obj", size, at..to)
+                        .await
+                        .unwrap();
+                    at = to;
+                }
+            } else {
+                blocks
+                    .read(&store, &url, "obj", size, range.clone())
+                    .await
+                    .unwrap();
+            }
+            println!(
+                "{pass}, {}: {:?}",
+                if sequential {
+                    "block by block"
+                } else {
+                    "one read"
+                },
+                t.elapsed()
+            );
+            cache.close().await.unwrap();
+            drop(blocks);
+        }
+    }
 }

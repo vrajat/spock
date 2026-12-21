@@ -1,20 +1,27 @@
 //! Bounded SSD cache under the block cache. It holds segment blocks (the unit of
 //! [`crate::index::cache::BlockCache`]) and small immutable objects: Iceberg metadata,
-//! deletion vectors and segment suffixes, stored as 64 KiB chunks with a length record.
+//! and deletion vectors, stored as 64 KiB chunks with a length record.
 
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use foyer::{
     BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
-    HybridCachePolicy, PsyncIoEngineConfig,
+    HybridCachePolicy, PsyncIoEngineConfig, Source,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
 
 const CHUNK: usize = 64 << 10;
+/// Foyer opens a directory by scanning every disk block, about 80 ms per GiB at 1 MiB blocks,
+/// so the block size grows with the disk to keep about 256 blocks (see the `open_time` test).
+fn block_size(disk_bytes: usize) -> usize {
+    (disk_bytes / 256)
+        .next_power_of_two()
+        .clamp(1 << 20, 16 << 20)
+}
+const RECOVER_CONCURRENCY: usize = 8;
 
 /// Shared SSD cache. Open each dedicated cache directory once and clone the handle
 /// to use it across readers. Iceberg manifests determine which objects readers can see.
@@ -22,19 +29,36 @@ const CHUNK: usize = 64 << 10;
 pub struct SegmentCache {
     chunks: HybridCache<String, Bytes>,
     disk_bytes: usize,
-    max_object_bytes: u64,
-    fills: Arc<Semaphore>,
     /// Orders inserts; see [`SegmentCache::insert_entry`].
     writes: Arc<Mutex<()>>,
 }
 
 impl SegmentCache {
-    /// Opens a Foyer cache in a directory dedicated to this cache.
+    /// Opens a Foyer cache in a directory dedicated to this cache. `_max_object_bytes` is
+    /// ignored: it capped whole-segment prefetch, which no longer exists. The parameter stays
+    /// so existing callers compile.
     pub async fn open(
         path: &Path,
         disk_bytes: usize,
         memory_bytes: usize,
-        max_object_bytes: u64,
+        _max_object_bytes: u64,
+    ) -> io::Result<Self> {
+        Self::open_tuned(
+            path,
+            disk_bytes,
+            memory_bytes,
+            block_size(disk_bytes),
+            RECOVER_CONCURRENCY,
+        )
+        .await
+    }
+
+    async fn open_tuned(
+        path: &Path,
+        disk_bytes: usize,
+        memory_bytes: usize,
+        block_size: usize,
+        recover_concurrency: usize,
     ) -> io::Result<Self> {
         if disk_bytes < 16 << 20 {
             return Err(io::Error::new(
@@ -54,8 +78,9 @@ impl SegmentCache {
             .with_io_engine_config(PsyncIoEngineConfig::new())
             .with_engine_config(
                 BlockEngineConfig::new(device)
-                    .with_block_size(1 << 20)
-                    .with_buffer_pool_size(16 << 20),
+                    .with_block_size(block_size)
+                    .with_recover_concurrency(recover_concurrency)
+                    .with_buffer_pool_size((16 << 20).max(2 * block_size)),
             )
             .build()
             .await
@@ -63,8 +88,6 @@ impl SegmentCache {
         Ok(Self {
             chunks,
             disk_bytes,
-            max_object_bytes,
-            fills: Arc::new(Semaphore::new(4)),
             writes: Arc::default(),
         })
     }
@@ -94,27 +117,9 @@ impl SegmentCache {
         self.disk_bytes as u64
     }
 
-    /// The most whole-segment prefetch one open may add: a quarter of the disk budget, so a
-    /// refresh cannot push out more than that share of the blocks the current view reads.
-    pub(crate) fn prefetch_bytes(&self) -> u64 {
-        self.disk_bytes() / 4
-    }
-
     /// Finishes pending writes before shutting down the cache.
     pub async fn close(&self) -> io::Result<()> {
         self.chunks.close().await.map_err(io::Error::other)
-    }
-
-    /// Whether a segment of `size` bytes may be fetched whole when it is opened.
-    pub(crate) fn accepts(&self, size: u64) -> bool {
-        size > 0 && size <= self.max_object_bytes && size <= self.disk_bytes()
-    }
-
-    pub(crate) async fn fill_slot(&self) -> SemaphorePermit<'_> {
-        self.fills
-            .acquire()
-            .await
-            .expect("cache semaphore stays open")
     }
 
     /// Foyer numbers entries as they are inserted and, when it reopens a directory, stops
@@ -122,7 +127,7 @@ impl SegmentCache {
     /// Concurrent inserts can reach its write queue out of order and lose the rest of the
     /// block on restart, so inserts are serialized here.
     fn insert_entry(&self, key: String, value: Bytes) {
-        let _order = self.writes.lock().unwrap();
+        let _order = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         self.chunks.insert(key, value);
     }
 
@@ -130,14 +135,15 @@ impl SegmentCache {
         format!("b:{size}:{block}:{url}")
     }
 
-    /// One block of the object `url` of `size` bytes, if the cache has it.
-    pub(crate) async fn block(&self, url: &str, size: u64, block: u64) -> Option<Bytes> {
+    /// One block of the object `url` of `size` bytes, if the cache has it, and whether Foyer
+    /// served it from its memory tier or from disk.
+    pub(crate) async fn block(&self, url: &str, size: u64, block: u64) -> Option<(Bytes, Source)> {
         let entry = self
             .chunks
             .get(&Self::block_key(url, size, block))
             .await
             .ok()??;
-        Some(entry.value().clone())
+        Some((entry.value().clone(), entry.source()))
     }
 
     /// Queues a block for the disk. The write finishes in the background; a block that Foyer
@@ -208,10 +214,8 @@ mod tests {
             .await
             .unwrap();
         cache.put_block("file:///one", 100, 0, Bytes::from_static(b"abc"));
-        assert_eq!(
-            cache.block("file:///one", 100, 0).await,
-            Some(Bytes::from_static(b"abc"))
-        );
+        let (bytes, _) = cache.block("file:///one", 100, 0).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"abc"));
         assert_eq!(cache.block("file:///one", 101, 0).await, None);
         assert_eq!(cache.block("file:///one", 100, 1).await, None);
         cache.close().await.unwrap();
@@ -250,6 +254,45 @@ mod tests {
                 }
             }
             cache.close().await.unwrap();
+        }
+    }
+
+    /// Measures `SegmentCache::open` against disk size, Foyer block size and recovery
+    /// concurrency, empty and populated. Run with
+    /// `cargo test --release --lib open_time -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn open_time_by_disk_size() {
+        for (mib, block, conc) in [
+            (64usize, 1usize << 20, 8usize),
+            (1024, 1 << 20, 8),
+            (4096, 1 << 20, 8),
+            (4096, 1 << 20, 64),
+            (4096, 4 << 20, 8),
+            (4096, 16 << 20, 8),
+            (4096, 16 << 20, 64),
+            (4096, block_size(4096 << 20), RECOVER_CONCURRENCY),
+            (1024, block_size(1024 << 20), RECOVER_CONCURRENCY),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || SegmentCache::open_tuned(dir.path(), mib << 20, 8 << 20, block, conc);
+            let t = std::time::Instant::now();
+            let cache = open().await.unwrap();
+            let empty = t.elapsed();
+            for i in 0..64u64 {
+                cache.put_block("file:///o", 1 << 30, i, Bytes::from(vec![1u8; 16 << 10]));
+            }
+            cache.close().await.unwrap();
+            drop(cache);
+            let t = std::time::Instant::now();
+            let cache = open().await.unwrap();
+            let populated = t.elapsed();
+            let hit = cache.block("file:///o", 1 << 30, 63).await.is_some();
+            cache.close().await.unwrap();
+            println!(
+                "disk {mib} MiB block {} MiB recover {conc}: empty {empty:?}, populated {populated:?}, hit {hit}",
+                block >> 20
+            );
         }
     }
 }
