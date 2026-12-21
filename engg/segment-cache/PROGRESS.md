@@ -2,6 +2,43 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 results: open phases and query split, open-timing@f9a1bad, score-timing@c595cbe
+
+Box runs on m6gd.xlarge, real S3 ap-south-1, W1M 8 segments. Raw files under `s3://hevo-iceberg-test/slatesearch/spock/results/cache-open/0ad6c7d/` and `.../cache-w1m-nq/c595cbe/`. Scripts: `box-open.sh`, `box-open-cold.sh`, `box-nq2.sh` (session temp; the commands are in the engineer reports below).
+
+Cache open, fresh `spock-bench probe` processes, 4 GiB disk tier on NVMe, 5 runs each, p50 (built from 0ad6c7d; f9a1bad only changes probe bookkeeping):
+
+| | cache open | rest of open | GETs |
+|---|---|---|---|
+| empty | 110 ms | 195 ms | 19 |
+| populated | 85 ms | 100 ms | 1 |
+| populated, after a throwaway cache open | 65 ms | 100 ms | 1 |
+| populated, page cache dropped | 115 ms | 120 ms | 1 |
+
+* The two classes (segments, metadata) open one after the other, 40 to 45 ms each, almost all inside Foyer `build()`. The first one in a process pays about 40 ms once: after a prewarm the metadata class takes 5 ms. Opening both classes concurrently should take the populated open from about 85 to about 50 ms. Not done.
+* A cold page cache adds about 30 ms to the cache open. Direct I/O (`SPOCK_CACHE_DIRECT=1`) changes nothing at open; it worked on ext4/NVMe.
+
+Natural Questions, first 10,000, one pass, foyer 256 MiB memory + 1 GiB disk, p50 (p99):
+
+| | query | warm | collect | fetch |
+|---|---|---|---|---|
+| exact count, questions with no GET, 2nd half (2,253) | 27.4 (44.2) | 4.9 | 22.0 | 0.4 |
+| top 10 only (`--no-count`), same (2,252) | 16.6 (36.0) | 4.9 | 11.3 | 0.4 |
+| exact count, last 1,000 | 34.8 (74.2) | 4.9 | 22.9 | 0.5 |
+| top 10 only, last 1,000 | 24.9 (64.9) | 4.9 | 11.9 | 0.5 |
+
+* Collect (scoring, top-k and count) is 80% of a cached question. Dropping the exact count lets Tantivy use block-max WAND and halves collect; GETs per question are unchanged (0.75), as expected, since warm reads the same posting ranges.
+* The 512 MiB disk tier run (`nq-512-count`) was still running at this entry.
+
+Lead review of c595cbe (not yet fixed; the engineer is applying them):
+* Blocker in write mode only: `--no-count` with `--write-every` fails the pinned commit check. These runs were static.
+* Should-fix: collect is not proven to be pure CPU. Fieldnorms are not warmed and a sync read can fall back to a fetch inside collect. The questions above made no GET, so collect did not wait on S3, but it may include disk-tier reads. Per-phase I/O counters are being added.
+* Should-fix: no cross-run check that top 10 match on real data; a per-query top-k hash is being added. The fixture test passes with equal scores.
+
+Lead review of 0ad6c7d: no blockers; should-fixes applied in f9a1bad.
+
+Next: merge both branches into segment-cache-review after the c595cbe fixes land; open the two cache classes concurrently; make `track_total_hits`-style counting opt-in for `spock serve` (improvements.md "Count matches only when asked") using these numbers; re-run count vs no-count once with the top-k hash and collect I/O counters.
+
 ## 2026-12-21 NQ results and review, segment-cache-review@f08d7ce
 
 Box run of `~/box-nq.sh` (build `f1dc8fa`, 13:48 to 14:45 UTC): first 10,000 NQ-open questions, one pass in order, 8 segments, 256 MiB memory. All runs passed, 0 retries, 0 dropped writes. Raw JSON and `open-time.log`: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m-nq/f1dc8fa/`. Per-1,000 windows are in `website/data/cache-w1m-s3.json` (`scripts/cache_extract.py <results> <nq-results>`), on `website/docs/benchmarks/segment-cache.md`.
