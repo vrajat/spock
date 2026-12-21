@@ -100,3 +100,39 @@
 /* Throughput charts (scripts/charts.py throughput) */
 .pct .measured { fill: none; stroke: var(--p50); stroke-width: 2.5; }
 .pct .ideal { fill: none; stroke: currentColor; stroke-opacity: 0.45; stroke-width: 1.5; stroke-dasharray: 5 4; }
+
+/* Animated cache diagram (snippets/diagrams/cache-anim.html): four 5 s scenes on a 20 s loop. */
+.cz svg { display: block; width: 100%; height: auto; max-width: 760px; }
+.cz text { fill: currentColor; font-family: inherit; font-size: 12px; }
+.cz .title { font-size: 14px; font-weight: 600; }
+.cz .cap { font-size: 14px; }
+.cz .note { font-size: 11px; opacity: 0.65; }
+.cz .box rect { fill: none; stroke: currentColor; stroke-opacity: 0.4; stroke-width: 1.5; }
+.cz .seg rect { fill: currentColor; fill-opacity: 0.08; stroke: #257de0; stroke-width: 1.2; }
+.cz .seg.new rect { stroke: #f47230; }
+.cz .seg text { font-size: 11px; }
+.cz .blk.a, .cz .dot.a { fill: #257de0; }
+.cz .blk.b, .cz .dot.b { fill: #f47230; }
+.cz .dot, .cz .cap { opacity: 0; }
+.cz .blk, .cz .dot, .cz .cap, .cz .seg-2 { animation-duration: 20s; animation-iteration-count: infinite; animation-timing-function: linear; animation-fill-mode: both; }
+.cz .d1 { animation-name: cz-d1; } .cz .d2 { animation-name: cz-d2; } .cz .d3 { animation-name: cz-d3; } .cz .d4 { animation-name: cz-d4; }
+.cz .mem-a { animation-name: cz-mem-a; } .cz .disk-a { animation-name: cz-disk-a; }
+.cz .mem-b { animation-name: cz-mem-b; } .cz .disk-b { animation-name: cz-disk-b; } .cz .seg-2 { animation-name: cz-seg-2; }
+.cz .c1 { animation-name: cz-c1; } .cz .c2 { animation-name: cz-c2; } .cz .c3 { animation-name: cz-c3; } .cz .c4 { animation-name: cz-c4; }
+@keyframes cz-d1 { 0% { opacity: 0; transform: translate(665px, 145px); } 3% { opacity: 1; transform: translate(665px, 145px); } 9% { transform: translate(470px, 145px); } 15% { transform: translate(280px, 145px); } 21% { opacity: 1; transform: translate(90px, 145px); } 23%, 100% { opacity: 0; transform: translate(90px, 145px); } }
+@keyframes cz-d2 { 0%, 26% { opacity: 0; transform: translate(280px, 145px); } 28% { opacity: 1; transform: translate(280px, 145px); } 38% { opacity: 1; transform: translate(90px, 145px); } 40%, 100% { opacity: 0; transform: translate(90px, 145px); } }
+@keyframes cz-d3 { 0%, 52% { opacity: 0; transform: translate(470px, 145px); } 54% { opacity: 1; transform: translate(470px, 145px); } 60% { transform: translate(280px, 145px); } 67% { opacity: 1; transform: translate(90px, 145px); } 69%, 100% { opacity: 0; transform: translate(90px, 145px); } }
+@keyframes cz-d4 { 0%, 78% { opacity: 0; transform: translate(665px, 145px); } 80% { opacity: 1; transform: translate(665px, 145px); } 86% { transform: translate(470px, 145px); } 91% { transform: translate(280px, 145px); } 96% { opacity: 1; transform: translate(90px, 145px); } 98%, 100% { opacity: 0; transform: translate(90px, 145px); } }
+@keyframes cz-disk-a { 0%, 8% { opacity: 0; } 9%, 100% { opacity: 1; } }
+@keyframes cz-mem-a { 0%, 14% { opacity: 0; } 15%, 50% { opacity: 1; } 51%, 59% { opacity: 0; } 60%, 100% { opacity: 1; } }
+@keyframes cz-seg-2 { 0%, 75% { opacity: 0; } 77%, 100% { opacity: 1; } }
+@keyframes cz-disk-b { 0%, 85% { opacity: 0; } 86%, 100% { opacity: 1; } }
+@keyframes cz-mem-b { 0%, 90% { opacity: 0; } 91%, 100% { opacity: 1; } }
+@keyframes cz-c1 { 0%, 24% { opacity: 1; } 25%, 100% { opacity: 0; } }
+@keyframes cz-c2 { 0%, 24% { opacity: 0; } 25%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+@keyframes cz-c3 { 0%, 49% { opacity: 0; } 50%, 74% { opacity: 1; } 75%, 100% { opacity: 0; } }
+@keyframes cz-c4 { 0%, 74% { opacity: 0; } 75%, 100% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .cz .blk, .cz .dot, .cz .cap, .cz .seg-2 { animation: none; }
+  .cz .blk, .cz .seg-2 { opacity: 1; }
+}

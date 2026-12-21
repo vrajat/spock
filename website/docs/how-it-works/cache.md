@@ -7,6 +7,27 @@ A reader caches what it fetches from object storage in two [Foyer](https://githu
 
 Each cache has its own budget, so a burst of metadata cannot evict a segment block. `root.json` changes on every commit and is never cached.
 
+```mermaid
+flowchart LR
+    R["Reader"] -->|"segment blocks<br/>and DVs"| SC
+    R -->|"metadata files,<br/>manifest lists, manifests"| MC
+    R -->|"root.json,<br/>every refresh"| S3[("S3")]
+    subgraph SC["segments cache"]
+        direction TB
+        sm["memory tier"] --> sd["disk tier<br/>(optional)"]
+    end
+    subgraph MC["metadata cache"]
+        direction TB
+        mm["memory tier"] --> md["disk tier<br/>(optional)"]
+    end
+    SC -->|"miss: range GET"| S3
+    MC -->|"miss: GET"| S3
+```
+
+The animation follows one block through a cold read, a warm read, a restart and a commit.
+
+--8<-- "snippets/diagrams/cache-anim.html"
+
 ## A new snapshot keeps the cache
 
 Every cached object is immutable and keyed by its path, so a cache entry never goes stale. When a commit moves the root, the reader fetches only the metadata it has not seen and the segments the new snapshot added. Everything else stays cached. Nothing is evicted because the snapshot changed. Old entries leave only when the budget needs the space.
@@ -39,6 +60,16 @@ flowchart LR
 ## Disk tier and restarts
 
 With a cache directory, both caches keep a disk tier in `segments/` and `metadata/` under it, and a restarted reader finds its blocks still there.
+
+```text
+<cache-dir>/
+  spock-cache.json        layout, block size and capacity; a change wipes the directory
+  LOCK                    held by the one process that owns the directory
+  segments/               Foyer disk tier: 16 KiB blocks of segment files and DVs
+  metadata/               Foyer disk tier: metadata files, manifest lists, manifests
+```
+
+A block is keyed by its object's path and its block number. Paths never repeat, because every data and metadata file has a unique name, so a key always means the same bytes.
 
 - One process owns a cache directory. A second process fails to start on it.
 - A file in the directory records the layout, block size and capacity. If any of them changes, the directory is wiped at startup and the reader starts cold.

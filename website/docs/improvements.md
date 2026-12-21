@@ -4,20 +4,23 @@ The POC stops at the benchmarks. The measurements point to a few changes that wo
 
 | Change | Problem it addresses | Who does this today | Expected effect |
 |---|---|---|---|
-| [Merge automatically](#merge-automatically) | GETs grow with every segment | Lucene, Quickwit | Segment count stays near 5 instead of growing by 96 a day |
-| [Fetch new small segments whole](#fetch-new-small-segments-whole) | A new segment costs GETs on the first queries that touch it, and about 6 GETs per cold query on an empty cache | Common on object stores, where requests cost more than bytes | 1 GET per new small segment |
+| [Merge automatically](#merge-automatically) | Cold GETs and warm CPU grow with every segment | Lucene, Quickwit | Segment count stays near 5 instead of growing by 96 a day |
+| [Fetch new small segments whole](#fetch-new-small-segments-whole) | Each commit costs a warm reader about 13 extra GETs on the queries after it | Common on object stores, where requests cost more than bytes | 1 GET per new small segment |
 | [Partition and prune](#partition-and-prune) | Every query visits every segment | Elasticsearch, Quickwit, Iceberg | Filtered queries skip segments for free |
 | [Compact manifests](#compact-manifests) | Each batch adds a manifest, so opening on an empty cache reads more of them | Iceberg `rewrite_manifests` | Fewer manifest GETs when a reader opens |
 | [Term filters per segment](#term-filters-per-segment) | Lookups by id visit every segment | Lucene, Cassandra | Id lookups read one segment |
 | [Spread keys across S3 prefixes](#spread-keys-across-s3-prefixes) | About 500 cold queries per second per index before S3 throttles | Standard S3 practice | Request limit grows with the number of prefixes |
 | [Size upload parts by segment](#size-upload-parts-by-segment) | Segments over about 78 GiB cannot be uploaded | S3 multipart guidance | Up to S3's 5 TB object limit |
+| [Open the disk cache faster](#open-the-disk-cache-faster) | Opening a 4 GiB disk cache takes about 200 ms, so a restart is slower with it than without | Foyer recovery options | A restart that is faster, not only cheaper |
 | [Time out requests](#time-out-requests) | One stuck GET stalls a query. Retries are built | Every S3 client | Bounded tail latency |
 
 ## Where the cost goes
 
-These are the costs of a cold query, from a reader whose cache is empty. A warm reader with a disk cache makes no GETs per query at any segment count, and a reader restarted on a populated disk cache opens the index with 1 GET. The costs below are paid by new readers, and by any reader the first time it touches a new segment.
+These are the costs of a cold query, from a reader whose cache is empty. On W1M a warm reader whose disk cache holds its working set made no GETs per query at 1 and at 8 segments, and a reader restarted on a filled disk cache opened the index with 1 GET. The costs below are paid by new readers, and by any reader the first time it touches a new segment.
 
-In the segments run (W1M split into 1, 2, 5 and 10 segments), a cold query on one segment made about 17 GETs: 5 to open the index and 12 to answer. Every extra segment added about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one.
+In the segments run (W1M split into 1, 2, 5 and 10 segments), a cold query on one segment made about 17 GETs: 5 to open the index and 12 to answer. Every extra segment added about 6 more, because each segment is a complete small index with its own term dictionary, postings and stored documents, and a query has to visit each one. The [segment cache runs](benchmarks/segment-cache.md), with another query set, measured about 4 more per segment: 2 to open and 2 for the first query.
+
+Segments cost a warm reader too, in CPU rather than GETs. Its p50 went from 2.6 ms at 1 segment to 4.7 ms at 8, with no GETs at either, because Tantivy does every term lookup once per segment.
 
 ```mermaid
 flowchart LR
@@ -37,11 +40,11 @@ Most of the changes below either keep the segment count small or let a query ski
 
 **Why it fits.** Merging is cheap in requests. Merging all of W1M (1 GB) made 1,210 requests, about $0.001. Its real cost is the writer's time, about 82 s for 1 GB, which a tiered policy spends mostly on small segments.
 
-**Expected effect.** About 5 segments instead of hundreds. At 5 segments the measured cost is $0.016 per 1,000 cold queries, and the next change brings it lower.
+**Expected effect.** About 5 segments instead of hundreds. At 5 segments the measured cost is $0.016 per 1,000 cold queries, and the next change brings it lower. Warm queries get faster too: the warm p50 at 1 segment is about half of that at 8.
 
 ## Fetch new small segments whole
 
-**Problem.** A warm reader fetches a new segment's blocks lazily. After each commit, the first queries that touch the new segment miss the cache and make a few GETs per round. With a batch every 15 minutes, this happens all day. A reader on an empty cache pays about 6 GETs per segment on its first query, however small the segment is.
+**Problem.** A warm reader fetches a new segment's blocks lazily. In the commit run, a refresh took about 135 ms and 8 GETs, and the queries after each commit then made about 13 more GETs than the same queries with no commits, all of them on the new segment. With a batch every 15 minutes, this happens all day. A reader on an empty cache pays the same per segment on its first query, however small the segment is.
 
 **Change.** When a refresh finds a new segment below a size threshold, fetch it in one GET and put all of its blocks in the cache. Do the same for small segments when a reader opens on an empty cache.
 
@@ -111,6 +114,14 @@ flowchart LR
 **Change.** Choose the part size from the segment's size, so every upload stays under 10,000 parts.
 
 **Expected effect.** Segments up to S3's 5 TB object limit. In practice merge time limits segment size first: at the measured rate, a 50 GB segment takes about an hour to rewrite.
+
+## Open the disk cache faster
+
+**Problem.** A reader restarted on a filled 4 GiB disk cache opened the index with 1 GET instead of 19, but took 284 ms against 205 ms with no disk tier. Opening the cache itself took about 180 to 230 ms, whether the cache was empty or full. The disk cache makes a restart cheaper, not faster.
+
+**Change.** First find where the time goes: run the cache open at several disk sizes, empty and full, with and without the metadata disk tier. Then either tune Foyer's recovery, or open the cache in the background and serve the first queries from S3 until it is ready.
+
+**Expected effect.** A restart on a filled cache that is both cheaper and faster than a cold one. Until it is measured, this is the one place where the disk tier costs latency.
 
 ## Time out requests
 

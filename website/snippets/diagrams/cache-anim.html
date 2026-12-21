@@ -1,0 +1,24 @@
+<div class="cz" markdown="0">
+<svg viewBox="0 0 760 245" role="img" aria-label="Animation: a cold read fills both cache tiers from S3, a warm read hits memory, a restart reads from disk, and a commit adds a segment whose blocks are fetched while the old blocks stay cached.">
+<g class="box"><rect x="20" y="30" width="140" height="130" rx="8"/><text class="title" x="90" y="54" text-anchor="middle">Query</text></g>
+<g class="box"><rect x="205" y="30" width="150" height="130" rx="8"/><text class="title" x="280" y="54" text-anchor="middle">Memory tier</text></g>
+<g class="box"><rect x="395" y="30" width="150" height="130" rx="8"/><text class="title" x="470" y="54" text-anchor="middle">Disk tier</text></g>
+<g class="box"><rect x="590" y="30" width="150" height="130" rx="8"/><text class="title" x="665" y="54" text-anchor="middle">S3</text></g>
+<text class="note" x="90" y="80" text-anchor="middle">reads 16 KiB</text>
+<text class="note" x="90" y="96" text-anchor="middle">blocks</text>
+<rect class="blk a mem-a" x="250" y="74" width="24" height="24" rx="3"/>
+<rect class="blk b mem-b" x="286" y="74" width="24" height="24" rx="3"/>
+<rect class="blk a disk-a" x="440" y="74" width="24" height="24" rx="3"/>
+<rect class="blk b disk-b" x="476" y="74" width="24" height="24" rx="3"/>
+<g class="seg"><rect x="608" y="70" width="114" height="26" rx="4"/><text x="665" y="88" text-anchor="middle">segment 1</text></g>
+<g class="seg new seg-2"><rect x="608" y="104" width="114" height="26" rx="4"/><text x="665" y="122" text-anchor="middle">segment 2</text></g>
+<circle class="dot a d1" r="7" cx="0" cy="0"/>
+<circle class="dot a d2" r="7" cx="0" cy="0"/>
+<circle class="dot a d3" r="7" cx="0" cy="0"/>
+<circle class="dot b d4" r="7" cx="0" cy="0"/>
+<text class="cap c1" x="20" y="200">1. Cold read: memory and disk miss, so one range GET to S3. The block is kept in both tiers.</text>
+<text class="cap c2" x="20" y="200">2. The same block again: a memory hit, no GET.</text>
+<text class="cap c3" x="20" y="200">3. Restart: memory starts empty, but the disk tier still has the block. No GET for it.</text>
+<text class="cap c4" x="20" y="200">4. A commit adds segment 2. The cached blocks stay; only the new segment's blocks are fetched.</text>
+</svg>
+</div>
