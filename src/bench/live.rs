@@ -159,6 +159,34 @@ fn measured(start: Instant, io: &Counts) -> Value {
     v
 }
 
+type Mark = (Option<Counts>, crate::index::cache::CacheStats);
+
+/// GETs, bytes and segment-cache lookups between two marks of one phase.
+fn phase_io(from: &Mark, to: &Mark) -> Value {
+    let (Some(c0), Some(c1)) = (&from.0, &to.0) else {
+        return Value::Null;
+    };
+    let io = c1.since(c0);
+    let (s0, s1) = (&from.1.segments, &to.1.segments);
+    json!({
+        "gets": report::gets(&io), "bytes": report::bytes_read(&io),
+        "memory_hits": s1.memory_hits - s0.memory_hits,
+        "disk_hits": s1.disk_hits - s0.disk_hits,
+        "misses": s1.misses - s0.misses,
+    })
+}
+
+/// A short hash of the top hits: each id and its score rounded to 1e-4, in rank order.
+fn topk_hash(r: &SearchResult) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for hit in &r.hits {
+        hit.id.hash(&mut h);
+        ((f64::from(hit.score) * 1e4).round() as i64).hash(&mut h);
+    }
+    format!("{:08x}", h.finish() as u32)
+}
+
 fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
 }
@@ -374,8 +402,10 @@ pub async fn run(a: LiveArgs) -> Result<()> {
             "QPS mode requires positive rates and duration and a static index",
         ));
     }
-    if a.no_count && (a.restart || !a.qps.is_empty()) {
-        return Err(invalid("--no-count applies to the step modes only"));
+    if a.no_count && (a.restart || !a.qps.is_empty() || a.write_every != 0) {
+        return Err(invalid(
+            "--no-count applies to read-only step runs (no --restart, --qps or --write-every)",
+        ));
     }
     if a.restart && (a.write_every != 0 || !a.qps.is_empty()) {
         return Err(invalid("--restart needs a static index and no --qps"));
@@ -573,16 +603,24 @@ async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) ->
             }
             let before_cache = o.reader.cache_stats();
             let start = Instant::now();
-            let (result, timings, io) = o
+            let (result, timings, marks, io) = o
                 .reader
                 .view()
-                .search_timed_with_counts(&req, !a.no_count)
+                .search_timed_with_counts(&req, !a.no_count, &|| {
+                    (Counters::scope_snapshot(), o.reader.cache_stats())
+                })
                 .await?;
             let mut query = measured(start, &io);
+            for (i, phase) in ["warm", "collect", "fetch"].into_iter().enumerate() {
+                query[format!("{phase}_ms")] = json!(match i {
+                    0 => timings.warm_ms,
+                    1 => timings.collect_ms,
+                    _ => timings.fetch_ms,
+                });
+                query[format!("{phase}_io")] = phase_io(&marks[i], &marks[i + 1]);
+            }
             query["parse_ms"] = json!(timings.parse_ms);
-            query["warm_ms"] = json!(timings.warm_ms);
-            query["collect_ms"] = json!(timings.collect_ms);
-            query["fetch_ms"] = json!(timings.fetch_ms);
+            query["topk_hash"] = json!(topk_hash(&result));
             let cache = report::cache_delta(&o.reader.cache_stats(), &before_cache);
             match &first {
                 Some((j, r)) => same(

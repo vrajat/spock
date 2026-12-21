@@ -315,17 +315,21 @@ impl SnapshotSearcher {
 
     /// Runs a whole search: both warm-up rounds, the sync step, then the docs.
     pub async fn search(&self, req: &SearchRequest) -> Result<SearchResult> {
-        Ok(self.search_timed(req, true).await?.0)
+        Ok(self.search_timed(req, true, &|| ()).await?.0)
     }
 
     /// [`SnapshotSearcher::search`] with the time of each phase. With `count` false only the
     /// top hits are collected, so Tantivy may prune with block-max WAND; the match count is then
-    /// unknown and `total` is the number of hits returned (a lower bound).
-    pub async fn search_timed(
+    /// unknown and `total` is the number of hits returned (a lower bound). `mark` is called at
+    /// the start and after the warm, collect and fetch phases; the four values let a caller
+    /// attribute I/O or cache counters to each phase.
+    pub async fn search_timed<M>(
         &self,
         req: &SearchRequest,
         count: bool,
-    ) -> Result<(SearchResult, SearchTimings)> {
+        mark: &(dyn Fn() -> M + Sync),
+    ) -> Result<(SearchResult, SearchTimings, [M; 4])> {
+        let m0 = mark();
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
         let query = self.query(req)?;
@@ -333,6 +337,7 @@ impl SnapshotSearcher {
         let t = Instant::now();
         let warmed = self.warm(query, req.k).await?;
         let warm_ms = ms(t);
+        let m1 = mark();
         let t = Instant::now();
         let collected = if count {
             warmed.collect().await?
@@ -340,9 +345,11 @@ impl SnapshotSearcher {
             warmed.collect_top().await?
         };
         let collect_ms = ms(t);
+        let m2 = mark();
         let t = Instant::now();
         let result = warmed.hits(collected).await?;
         let fetch_ms = ms(t);
+        let m3 = mark();
         Ok((
             result,
             SearchTimings {
@@ -351,6 +358,7 @@ impl SnapshotSearcher {
                 collect_ms,
                 fetch_ms,
             },
+            [m0, m1, m2, m3],
         ))
     }
 

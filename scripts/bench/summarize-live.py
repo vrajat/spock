@@ -30,9 +30,15 @@ repeats. The default output is unchanged.
 
 Results from a build that records the query phases add `warm_`, `collect_` and `fetch_` p50/p90/p99
 columns (ms) to the step and `--windows` tables: warm = block reads (term dictionary, postings)
-through the cache, collect = scoring and top-k (and the exact count unless the run used
-`--no-count`), fetch = stored docs of the top hits. Older files have no such columns. A run with
+through the cache, collect = collect phase (scoring, top-k, count; see collect_io for reads),
+fetch = stored docs of the top hits. `<phase>_gets_per_q` and `<phase>_misses_per_q` (mean GETs
+and segment-cache misses during the phase, from the rows' `<phase>_io`) show reads that happen
+inside collect. Older files have no such columns. A run with
 `--no-count` has `count: false` in its meta and a null `total` in its rows.
+
+`--compare A.json B.json` (step runs) matches rows of the two files by variant, rep and step and
+prints the share with the same `topk_hash` (top-k ids and scores rounded to 1e-4), for example a
+run with the count against one with `--no-count`. Rows without a hash are skipped.
 """
 import argparse
 import csv
@@ -121,6 +127,10 @@ def split_cols(queries):
         if vals:
             for label, fraction in (("p50", .5), ("p90", .9), ("p99", .99)):
                 out[f"{phase}_{label}"] = pct(vals, fraction)
+        ios = [q[f"{phase}_io"] for q in queries if isinstance(q.get(f"{phase}_io"), dict)]
+        if ios:
+            for field in ("gets", "misses"):
+                out[f"{phase}_{field}_per_q"] = round(sum(i[field] for i in ios) / len(ios), 3)
     return out
 
 
@@ -272,12 +282,34 @@ def emit(rows):
     writer.writerows(rows)
 
 
+def compare(path_a, path_b):
+    rows = []
+    for path in (path_a, path_b):
+        with open(path) as f:
+            run = json.load(f)
+        rows.append({(r["variant"], r["rep"], r["step"]): r["query"].get("topk_hash")
+                     for r in run.get("rows", [])})
+    a, b = rows
+    for variant in sorted({k[0] for k in a} & {k[0] for k in b}):
+        keys = [k for k in a if k[0] == variant and k in b and a[k] and b[k]]
+        same = sum(1 for k in keys if a[k] == b[k])
+        yield {"variant": variant, "compared": len(keys), "identical": same,
+               "share_identical": round(same / len(keys), 4) if keys else ""}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("files", nargs="+")
+    parser.add_argument("files", nargs="*")
+    parser.add_argument("--compare", nargs=2, metavar=("A", "B"),
+                        help="share of steps with the same top-k hash in two step runs")
     parser.add_argument("--windows", type=int, default=0, metavar="N",
                         help="also print per-window rows over N consecutive queries of pass 0")
     args = parser.parse_args()
+    if args.compare:
+        emit(list(compare(*args.compare)))
+        sys.exit(0)
+    if not args.files:
+        parser.error("give result files or --compare A B")
     if args.windows < 0:
         parser.error("--windows must be positive")
     by_kind = {}

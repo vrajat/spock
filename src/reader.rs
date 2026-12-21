@@ -123,20 +123,25 @@ impl View {
     }
 
     /// [`View::search_with_counts`] with the time of each phase; `count` false skips the exact
-    /// match count (see [`SnapshotSearcher::search_timed`]).
-    pub async fn search_timed_with_counts(
+    /// match count (see [`SnapshotSearcher::search_timed`], which describes `mark`).
+    pub async fn search_timed_with_counts<M>(
         &self,
         req: &SearchRequest,
         count: bool,
-    ) -> Result<(SearchResult, SearchTimings, Counts)> {
-        let ((result, timings), io) = scoped(async {
+        mark: &(dyn Fn() -> M + Sync),
+    ) -> Result<(SearchResult, SearchTimings, [M; 4], Counts)> {
+        let ((result, timings, marks), io) = scoped(async {
             match &self.searcher {
-                Some(s) => s.search_timed(req, count).await,
-                None => Ok((SearchResult::default(), SearchTimings::default())),
+                Some(s) => s.search_timed(req, count, mark).await,
+                None => Ok((
+                    SearchResult::default(),
+                    SearchTimings::default(),
+                    [mark(), mark(), mark(), mark()],
+                )),
             }
         })
         .await?;
-        Ok((result, timings, io))
+        Ok((result, timings, marks, io))
     }
 
     /// Runs an OpenSearch `_search` request (see [`crate::query::opensearch`]) on this view.
