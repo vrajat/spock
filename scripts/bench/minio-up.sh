@@ -37,6 +37,9 @@ if [ "$mode" = native ]; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   if ! curl -fsS http://127.0.0.1:19000/minio/health/ready >/dev/null 2>&1; then
     mkdir -p "$root/target/minio-data"
+    # MinIO limits concurrent API requests from RAM (546 here) and answers 429 above it;
+    # raise it so the limit under test is the proxy, not MinIO.
+    MINIO_API_REQUESTS_MAX="${MINIO_API_REQUESTS_MAX:-20000}" \
     MINIO_ROOT_USER="$user" MINIO_ROOT_PASSWORD="$pass" nohup minio server \
       --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 "$root/target/minio-data" \
       >"$tools/minio.log" 2>&1 &
