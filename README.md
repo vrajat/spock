@@ -25,7 +25,7 @@ Benchmarks on the POC (1M documents, W1M, on S3, from one m6gd.xlarge box in the
 | 16 reader processes vs 1, reading from S3 | 15.7× the queries per second, same latency |
 | Storage for the index | 1.0 GB, about $0.023 a month |
 
-Every goal, with targets and percentiles, is on the [benchmarks page](website/docs/benchmarks.md).
+Every goal, with targets and percentiles, is on the [benchmarks page](website/docs/benchmarks/index.md).
 
 ## Architecture
 

@@ -59,7 +59,7 @@ The design decisions:
 * Readers never write. They are the CLI, the Rust library, and `spock serve`, which speaks a subset of the OpenSearch API.
 * Segments are Puffin files, not Parquet, so other Iceberg engines cannot read the documents.
 
-More in [How it works](how-it-works.md).
+More in [How it works](how-it-works/index.md).
 
 ## Ingestion
 
@@ -77,7 +77,7 @@ A cold query runs in a fresh process with empty caches: open the index, then que
 
 --8<-- "snippets/charts/cold-vs-warm.html"
 
-Cold, the p50 is 326 ms and the p99 is 459 ms. Warm, the p50 is 2.0 ms and the p99 is 14.1 ms, from 10,000 measured queries with 0 S3 requests. The axis is logarithmic. Details are on the [benchmarks](benchmarks.md) page.
+Cold, the p50 is 326 ms and the p99 is 459 ms. Warm, the p50 is 2.0 ms and the p99 is 14.1 ms, from 10,000 measured queries with 0 S3 requests. The axis is logarithmic. Details are on the [benchmarks](benchmarks/index.md) page.
 
 ## Try it
 
@@ -134,7 +134,7 @@ A name (a namespace and an index) is a path under a root: `<root>/<namespace>/<i
 
     See [OpenSearch API](opensearch.md). The server is built with the `server` feature and never writes.
 
-`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works.md).
+`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works/index.md).
 
 ### Batch format
 
