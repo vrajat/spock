@@ -7,7 +7,7 @@ Use the [three-document collection](index.md) and ask for the top two results in
 | Step | What passes to the next step |
 | --- | --- |
 | **Analyze and build the query** | Two fielded terms, `body:iceberg` and `body:storage`, joined by OR. The field analyzer normalizes the text so the terms can be looked up in the index. |
-| **Find matches** | Document IDs from the union of the two postings lists within each segment. A and C match in the first segment, and B matches in the second. A filter such as `lang = 'en'` can further restrict eligible matches. |
+| **Find matches** | Document IDs from the union of the two postings lists within each segment. A and C match in the first segment, and B matches in the second. [Deletion vectors](deletes.md) hide deleted documents, and a filter such as `lang = 'en'` can further restrict eligible matches. |
 | **Score and collect** | Scored document references. As Tantivy scores matches, the collector keeps up to two hits from each segment. It merges those lists and keeps the best two across the index. |
 | **Fetch** | Spock fetches `_source` for A and B from the doc store. `title` and `body` are indexed but not stored. Each winning reference names a segment and a document ID within that segment. |
 

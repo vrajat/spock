@@ -39,4 +39,6 @@ The document labels in the figure stand in for segment-local IDs. For example, A
 
 The writer can build another segment when documents arrive. A reader can search the existing segments and the new one as parts of the same index once the new segment is visible. Later, a merge can combine several small segments. This trades work on the write path for fewer segment readers on the search path. In the measured Spock run, cold queries averaged 16.9 GETs with one segment, 22.8 with two, 40.1 with five and 68.9 with ten. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
 
+Segments are immutable, so a delete cannot cross out a posting or remove a stored document in place. [Deletes in immutable segments](deletes.md) shows how a separate deletion vector hides the document until a merge reclaims its space.
+
 The query execution section starts with [How a query runs](query-execution.md), which follows a request across both segments from query text to returned documents.

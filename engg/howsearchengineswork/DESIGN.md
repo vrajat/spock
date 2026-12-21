@@ -13,3 +13,20 @@ The lead review found that a beginner has to learn storage terms before seeing w
 ## Validation
 
 Check technical statements against the reader and schema code and the [published benchmark inputs](../../website/docs/cost.md). Build with Zensical, check rendered internal links and images, and review the layout figure at desktop and mobile widths.
+
+## Deletes in immutable segments
+
+The lesson explains how a search index changes visible documents without changing an existing segment. Its scope is deletes and replacement during upsert, deletion companions, snapshot visibility, query-time filtering, and the live-only segment written by merge. Snapshot expiration and garbage collection remain out of scope except for explaining that they later remove objects no kept snapshot needs.
+
+At preview direction, the lesson assumes a storage design in which Iceberg stores Tantivy's `.del` file directly as the deletion-vector payload. One Tantivy serialization implementation handles the payload on both write and read; Iceberg manages the related files rather than defining a second bitmap encoding. This is the lesson's assumed design, not a claim about the current Roaring-based implementation in `src/format/dv.rs`.
+
+The explanation has two idea-led sections: **Deletes and Updates in Tantivy** establishes the companion-file model with one segment and then an update across segments; **Deletes and Updates in Spock** explains how Iceberg manages segments and their delete vectors. It uses the existing A/B/C corpus, a query diagram, compact tables and bullets instead of long explanatory paragraphs. Acceptance criteria:
+
+- The single-segment example shows that Tantivy writes a companion `.del` alive bitset instead of editing postings or stored documents.
+- The many-segment example shows both a delete and the old version hidden by an upsert, with independent segment-local delete state.
+- Iceberg is presented as the container that relates segment and `.del` files through snapshots; the same Tantivy serializer processes the DV payload on both sides.
+- Spock appears only in the final implementation section.
+- The query example removes deleted matches before collection and source fetching, while noting that collection statistics retain deleted documents until merge.
+- Navigation and contextual links make the lesson discoverable, and the static diagram remains legible at desktop and mobile widths.
+
+Validate Tantivy format statements against Tantivy 0.27's alive-bitset, segment metadata, and delete-advance code. Keep the assumed storage direction distinct from the current implementation in project records. Run `make learn-build`, check rendered links and assets, and inspect the lesson and diagram in a browser.
