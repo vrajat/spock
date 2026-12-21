@@ -4,15 +4,20 @@
 // -p50 and -p99 flags (-p99 == -p50 means a fixed delay), then is forwarded unchanged: Range
 // headers, the Host header and SigV4 signatures pass through, so a signed client works as if it
 // spoke to the upstream directly. The response body is streamed at -mbps per response stream
-// (0 = unlimited). On SIGINT or SIGTERM it prints the request count and the sampled delay
-// percentiles.
+// (0 = unlimited). -aggregate-mbps caps the sum of all response streams with one shared token
+// bucket (a NIC or instance limit; 0 = unlimited); both caps apply when both are set.
+// -conn-delay adds a delay to the first request of every new client TCP connection, standing
+// in for TCP and TLS setup (suggested 10-20ms; 0 = none). Clients that reuse connections pay it
+// once per connection. On SIGINT or SIGTERM it prints the request count, connection count and
+// the sampled delay percentiles.
 //
 // Not emulated: throttling or 503 responses, per-prefix request-rate limits, upload bandwidth,
-// connection setup cost, or anything beyond localhost TCP.
+// real TLS, or anything beyond localhost TCP.
 package main
 
 import (
 	"flag"
+	"context"
 	"fmt"
 	"log"
 	"math"
@@ -25,6 +30,7 @@ import (
 	"os/signal"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -87,6 +93,34 @@ func (s *sampler) summary() string {
 		len(v), s.bytes, at(.50), at(.90), at(.99), v[len(v)-1])
 }
 
+// bucket is a shared byte-rate limiter: every chunk reserves its slot on one timeline.
+type bucket struct {
+	mu   sync.Mutex
+	rate float64 // bytes per second; 0 = unlimited
+	next time.Time
+}
+
+func (b *bucket) wait(n int) {
+	if b == nil || b.rate <= 0 {
+		return
+	}
+	b.mu.Lock()
+	now := time.Now()
+	// A bucket depth of 20ms of credit lets a stream catch up after a late timer wake-up
+	// (resetting to now would make every chunk pay the sleep overshoot) without a long burst.
+	if floor := now.Add(-20 * time.Millisecond); b.next.Before(floor) {
+		b.next = floor
+	}
+	b.next = b.next.Add(time.Duration(float64(n) / b.rate * float64(time.Second)))
+	due := b.next
+	b.mu.Unlock()
+	if d := time.Until(due); d > 0 {
+		time.Sleep(d)
+	}
+}
+
+type connKey struct{}
+
 // throttled paces the writes of one response to bytesPerSec.
 type throttled struct {
 	http.ResponseWriter
@@ -94,6 +128,7 @@ type throttled struct {
 	start time.Time
 	sent  int64
 	stats *sampler
+	agg   *bucket
 }
 
 func (t *throttled) Write(p []byte) (int, error) {
@@ -114,6 +149,7 @@ func (t *throttled) Write(p []byte) (int, error) {
 				time.Sleep(wait)
 			}
 		}
+		t.agg.wait(n)
 		w, err := t.ResponseWriter.Write(p[:n])
 		t.sent += int64(w)
 		total += w
@@ -140,6 +176,8 @@ func main() {
 	p50 := flag.Duration("p50", 25*time.Millisecond, "median first-byte delay")
 	p99 := flag.Duration("p99", 100*time.Millisecond, "99th percentile first-byte delay (equal to -p50: fixed)")
 	mbps := flag.Float64("mbps", 80, "response bandwidth per stream in MiB/s (0: unlimited)")
+	aggregate := flag.Float64("aggregate-mbps", 0, "total response bandwidth over all streams in MiB/s (0: unlimited)")
+	connDelay := flag.Duration("conn-delay", 0, "extra delay on the first request of each new client connection (TCP+TLS setup; try 10ms-20ms)")
 	seed := flag.Int64("seed", 1, "random seed of the delay sampler")
 	flag.Parse()
 	if *p99 < *p50 {
@@ -162,12 +200,18 @@ func main() {
 	// client signed.
 	stats := newSampler(*p50, *p99, *seed)
 	rate := *mbps * (1 << 20)
+	agg := &bucket{rate: *aggregate * (1 << 20)}
+	var conns int64
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		timer := time.NewTimer(stats.next())
+		delay := stats.next()
+		if first, ok := r.Context().Value(connKey{}).(*int32); ok && atomic.CompareAndSwapInt32(first, 0, 1) {
+			delay += *connDelay
+		}
+		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			proxy.ServeHTTP(&throttled{ResponseWriter: w, rate: rate, stats: stats}, r)
+			proxy.ServeHTTP(&throttled{ResponseWriter: w, rate: rate, stats: stats, agg: agg}, r)
 		case <-r.Context().Done():
 		}
 	})
@@ -176,14 +220,20 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := &http.Server{Handler: handler}
+	srv := &http.Server{
+		Handler: handler,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			atomic.AddInt64(&conns, 1)
+			return context.WithValue(ctx, connKey{}, new(int32))
+		},
+	}
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-done
-		fmt.Println(stats.summary())
+		fmt.Printf("connections=%d %s\n", atomic.LoadInt64(&conns), stats.summary())
 		os.Exit(0)
 	}()
-	log.Printf("proxy %s -> %s p50=%s p99=%s mbps=%.1f seed=%d", *listen, *upstream, *p50, *p99, *mbps, *seed)
+	log.Printf("proxy %s -> %s p50=%s p99=%s mbps=%.1f aggregate-mbps=%.1f conn-delay=%s seed=%d", *listen, *upstream, *p50, *p99, *mbps, *aggregate, *connDelay, *seed)
 	log.Fatal(srv.Serve(ln))
 }

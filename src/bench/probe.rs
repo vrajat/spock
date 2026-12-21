@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use super::ms;
-use super::report::{io_json, peak_rss_bytes};
+use super::report::{cache_delta, cache_json, io_json, peak_rss_bytes};
 use crate::Error;
 use crate::catalog::Root;
 use crate::index::SegmentCache;
@@ -33,12 +33,16 @@ pub struct Args {
     pub metadata_cache_mib: usize,
     /// Foyer disk budget in MiB.
     pub ssd_mib: usize,
-    /// Largest segment object Foyer caches whole, in MiB.
+    /// Foyer RAM tier in MiB.
+    pub foyer_memory_mib: usize,
+    /// Largest segment object Foyer caches whole, in MiB (ignored once whole-segment prefetch is gone).
     pub segment_max_mib: u64,
     /// Queries of a JSONL file to run one after the other in this process (`--q` is ignored).
     pub queries_file: Option<PathBuf>,
-    /// How many queries of `queries_file` to run (from its start).
+    /// How many queries of `queries_file` to run.
     pub query_count: usize,
+    /// Queries of `queries_file` to skip first (a slice disjoint from an earlier process).
+    pub query_skip: usize,
 }
 
 impl Args {
@@ -55,9 +59,11 @@ impl Args {
             block_cache_mib: None,
             metadata_cache_mib: 0,
             ssd_mib: 1024,
+            foyer_memory_mib: 8,
             segment_max_mib: 4,
             queries_file: None,
             query_count: 1,
+            query_skip: 0,
         }
     }
 }
@@ -87,31 +93,50 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     // Measure startup of the cache, including recovery of its disk index, on a fresh process.
     let t = std::time::Instant::now();
     if let Some(dir) = &a.segment_cache_dir {
-        config.segment_cache =
-            Some(SegmentCache::open(dir, a.ssd_mib << 20, 8 << 20, a.segment_max_mib << 20).await?);
+        config.segment_cache = Some(
+            SegmentCache::open(
+                dir,
+                a.ssd_mib << 20,
+                a.foyer_memory_mib << 20,
+                a.segment_max_mib << 20,
+            )
+            .await?,
+        );
     }
+    let cache_open_ms = ms(t);
     let cache = config.segment_cache.clone();
+    let t_reader = std::time::Instant::now();
     let (reader, open_io) = Reader::open_with_counts(&index, config).await?;
+    let reader_open_ms = ms(t_reader);
     let open_ms = ms(t);
+    let mut seen = reader.cache_stats();
+    let open_cache = cache_json(&seen);
+    let settings = json!({"block_cache_mib": a.block_cache_mib, "metadata_cache_mib": a.metadata_cache_mib,
+        "ssd_mib": a.ssd_mib, "foyer_enabled": a.segment_cache_dir.is_some(), "foyer_memory_mib": a.foyer_memory_mib, "segment_max_mib": a.segment_max_mib});
     // Several queries in one process: each is timed on its own; the first is the reported one.
     if let Some(file) = &a.queries_file {
         let queries = super::data::load_queries(file)?;
         let mut rows = vec![];
-        for q in queries.iter().take(a.query_count.max(1)) {
+        for q in queries.iter().skip(a.query_skip).take(a.query_count.max(1)) {
             let t = std::time::Instant::now();
             let (r, io) = reader
                 .search_with_counts(&SearchRequest::new(&q.q, q.top_k))
                 .await?;
+            let now = reader.cache_stats();
             rows.push(json!({"ms": ms(t), "gets": super::report::gets(&io),
-                "bytes": super::report::bytes_read(&io), "io": io_json(&io), "total": r.total}));
+                "bytes": super::report::bytes_read(&io), "io": io_json(&io), "total": r.total,
+                "cache": cache_delta(&now, &seen)}));
+            seen = now;
         }
         if let Some(cache) = cache {
             cache.close().await?;
         }
         return Ok(json!({
-            "ok": true, "open_ms": open_ms, "open": io_json(&open_io),
+            "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms,
+            "open": io_json(&open_io),
             "open_gets": super::report::gets(&open_io), "open_bytes": super::report::bytes_read(&open_io),
-            "queries": rows,
+            "queries": rows, "open_cache": open_cache, "settings": settings,
+            "stack": super::report::stack_info(),
             "peak_rss_bytes": peak_rss_bytes(),
         }));
     }
@@ -130,12 +155,15 @@ async fn inner(a: &Args) -> crate::Result<Value> {
         (None, None) => return Err(Error::Invalid("probe needs --q or --get".into())),
     };
     let query_ms = ms(t);
+    let query_cache = cache_delta(&reader.cache_stats(), &seen);
     if let Some(cache) = cache {
         cache.close().await?;
     }
     Ok(json!({
-        "ok": true, "open_ms": open_ms, "query_ms": query_ms,
+        "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms, "query_ms": query_ms,
         "open": io_json(&open_io), "query": io_json(&query_io),
+        "open_cache": open_cache, "query_cache": query_cache, "settings": settings,
+        "stack": super::report::stack_info(),
         "found": found, "total": total, "peak_rss_bytes": peak_rss_bytes(), "peak_held_bytes": super::report::peak_held_bytes(),
     }))
 }

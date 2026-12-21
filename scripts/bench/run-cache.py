@@ -11,6 +11,7 @@ fresh index each time, because they commit to it. Modes (pick one):
 Options after `--` go to livebench (e.g. --block-cache-mib 32 --ssd-mib 4096 --repeats 3).
 """
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -46,7 +47,10 @@ def main():
         static = args.write_every is None
         index_args = []
         if static:
-            url_file = args.out / f"index-{segments}.url"
+            # Keyed by dataset, root and segment count: another dataset or root must not reuse it.
+            dataset = (extra[extra.index("--dataset") + 1] if "--dataset" in extra else "smoke")
+            key = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{dataset}-{args.root}-{segments}")
+            url_file = args.out / f"index-{key}.url"
             if url_file.exists():
                 url = url_file.read_text().strip()
             else:
