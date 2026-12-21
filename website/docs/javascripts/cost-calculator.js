@@ -1,4 +1,4 @@
-// Cost calculator on cost.md. Every rate below is a measured W1M number;
+// Cost calculator on cost.md. Every rate below is measured on the 1M-document test index;
 // see the "What the calculator assumes" section of the page.
 (function () {
   const PRICE = { get: 0.0004 / 1000, put: 0.005 / 1000, gbMonth: 0.023 };
@@ -6,14 +6,9 @@
   const GB_PER_MDOC = 1.0;          // 1M W1M documents store as 1.0 GB after a merge
   const WORKING_SET_GIB_PER_MDOC = 0.71; // 725 MiB of blocks touched by 10,000 NQ questions
   const READER_DISK_GIB = 220;      // NVMe on an m6gd.xlarge
-  const READER_GIB = 16;
 
-  // GETs per query for each cache state, by segment count.
-  const getsPerQuery = {
-    warm: () => 0.75,                       // NQ, 1 GiB disk tier, last 1,000 questions, 8 segments
-    memory: (s) => s,                       // NQ, no disk tier: about 8 GETs at 8 segments, so 1 per segment
-    cold: (s) => 16.9 + 5.8 * (s - 1),      // fresh process, 1 to 10 segments on S3
-  };
+  // GETs per query with a warm disk cache: NQ, 1 GiB disk tier, last 1,000 questions.
+  const GETS_PER_QUERY = 0.75;
 
   const fmtCount = (n) => {
     if (n >= 1e9) return +(n / 1e9).toPrecision(3) + "B";
@@ -41,11 +36,9 @@
 
     function update() {
       const nDocs = Math.pow(10, 6 + +inp.docs.value); // 1M to 10B
-      const segs = +inp.segs.value;
       const changed = inp.changed.value == 0 ? 0 : Math.pow(10, +inp.changed.value + 1); // 0, then 100 to 10M
       const merges = +inp.merges.value;
       const qps = Math.pow(10, +inp.qps.value);
-      const cache = inp.cache.value;
       const perReader = +inp.perreader.value;
       const price = +inp.price.value;
 
@@ -54,7 +47,7 @@
       const queries = qps * MONTH_S;
       const readers = Math.max(1, Math.ceil(qps / perReader));
 
-      const gpq = getsPerQuery[cache](segs);
+      const gpq = GETS_PER_QUERY;
       const queryGets = gpq * queries;
       const pollGets = readers * MONTH_S; // each busy reader checks root.json at most once a second
       // A batch: about 9 PUTs plus 1 per 10,000 documents, and 11 GETs plus 0.39 per 1,000 (1% and 10% W1M batches).
@@ -77,7 +70,6 @@
       const s3 = rows.filter((r) => r.s3).reduce((a, r) => a + r.v, 0);
 
       out("docs", fmtCount(nDocs));
-      out("segs", segs);
       out("changed", changed ? fmtCount(changed) : "none");
       out("merges", merges);
       out("qps", +qps.toPrecision(2));
@@ -99,8 +91,8 @@
 
       const ws = WORKING_SET_GIB_PER_MDOC * mdocs;
       let note = "";
-      if (cache === "warm" && ws > READER_DISK_GIB)
-        note = `The working set, about ${ws >= 1024 ? +(ws / 1024).toPrecision(2) + " TiB" : Math.round(ws) + " GiB"}, will not fit on one reader's ${READER_DISK_GIB} GiB disk, so the 0.75 GETs a query will not hold. Split the index across readers.`;
+      if (ws > READER_DISK_GIB)
+        note = `The working set, about ${ws >= 1024 ? +(ws / 1024).toPrecision(2) + " TiB" : Math.round(ws) + " GiB"}, will not fit on one reader's ${READER_DISK_GIB} GiB disk, so queries will make more GETs than this. Split the index across readers.`;
       else if (storedGB > 1000)
         note = "This is far past the 1M documents measured; read every figure as a straight-line guess.";
       out("note", note);
