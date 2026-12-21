@@ -522,18 +522,17 @@ impl SegmentHead {
     /// Reads the footer, meta and hotcache with one suffix GET of `first_read` bytes; more
     /// range GETs only if they do not fit. `size` comes from the manifest.
     pub async fn read(store: &Store, key: &str, size: u64, first_read: u64) -> Result<SegmentHead> {
-        let read = |r| store.read_range(key, r);
-        Ok(Self::read_via(key, size, first_read, read).await?.0)
+        Self::read_via(key, size, first_read, |r| store.read_range(key, r)).await
     }
 
-    /// [`SegmentHead::read`] with the range reads done by `read`. Also returns the suffix
-    /// that holds the meta, hotcache and footer, to cache for [`SegmentHead::from_suffix`].
+    /// [`SegmentHead::read`] with the range reads done by `read`, so a caller can serve them
+    /// from a cache before the store.
     pub async fn read_via<F, Fut>(
         key: &str,
         size: u64,
         first_read: u64,
         read: F,
-    ) -> Result<(SegmentHead, Bytes)>
+    ) -> Result<SegmentHead>
     where
         F: Fn(Range<u64>) -> Fut,
         Fut: std::future::Future<Output = Result<Bytes>>,
@@ -545,39 +544,14 @@ impl SegmentHead {
             .find(HOTCACHE_BLOB)
             .ok_or_else(|| bad(HOTCACHE_BLOB))?
             .clone();
-        let from = meta.offset.min(hot.offset);
-        tail.extend_via(from, &read).await?;
-        let head = Self::decode(key, &tail, &meta, &hot, false)?;
-        Ok((head, tail.suffix_from(from)))
+        tail.extend_via(meta.offset.min(hot.offset), &read).await?;
+        Self::decode(key, &tail, &meta, &hot)
     }
 
-    /// Parses a local copy of a file's suffix. Also returns the part of it that is needed
-    /// (from the meta and hotcache blobs to the end), to cache.
-    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<(Self, Bytes)> {
-        let tail = Tail::from_suffix(key, size, bytes)?;
-        let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
-        let meta = tail.find(META_BLOB).ok_or_else(|| bad(META_BLOB))?;
-        let hot = tail.find(HOTCACHE_BLOB).ok_or_else(|| bad(HOTCACHE_BLOB))?;
-        let head = Self::decode(key, &tail, meta, hot, true)?;
-        Ok((head, tail.suffix_from(meta.offset.min(hot.offset))))
-    }
-
-    fn decode(
-        key: &str,
-        tail: &Tail,
-        meta: &BlobMeta,
-        hot: &BlobMeta,
-        whole: bool,
-    ) -> Result<Self> {
+    fn decode(key: &str, tail: &Tail, meta: &BlobMeta, hot: &BlobMeta) -> Result<Self> {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
         let meta: SegmentMeta = serde_json::from_slice(&tail.blob(meta)?)?;
-        let hot = tail.blob(hot)?;
-        // A view keeps the hotcache, so copy its bytes to let the whole object be evicted.
-        let hotcache = Hotcache::decode(if whole {
-            Bytes::copy_from_slice(&hot)
-        } else {
-            hot
-        })?;
+        let hotcache = Hotcache::decode(tail.blob(hot)?)?;
         let files = tail
             .blobs
             .iter()

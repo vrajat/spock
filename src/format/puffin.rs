@@ -177,22 +177,6 @@ impl Tail {
         Ok(tail)
     }
 
-    /// Parses a local copy of a file's suffix.
-    pub(crate) fn from_suffix(key: &str, size: u64, bytes: Bytes) -> Result<Tail> {
-        let bad = || Error::Invalid(format!("{key}: incomplete cached footer"));
-        let mut tail = Tail {
-            start: size.checked_sub(bytes.len() as u64).ok_or_else(bad)?,
-            bytes,
-            blobs: vec![],
-        };
-        let footer_start = tail.footer_start(key, size)?;
-        if footer_start < tail.start {
-            return Err(bad());
-        }
-        tail.decode_footer(key, footer_start)?;
-        Ok(tail)
-    }
-
     fn footer_start(&self, key: &str, size: u64) -> Result<u64> {
         let bad = |why: &str| Error::Invalid(format!("{key}: {why}"));
         let b = &self.bytes;
@@ -253,11 +237,6 @@ impl Tail {
             self.start = from;
         }
         Ok(())
-    }
-
-    /// The bytes from `from` to the end of the file; `from` must lie inside the tail.
-    pub fn suffix_from(&self, from: u64) -> Bytes {
-        self.bytes.slice(from.saturating_sub(self.start) as usize..)
     }
 
     /// The first blob of `blob_type`.

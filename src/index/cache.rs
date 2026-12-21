@@ -129,35 +129,46 @@ impl FlushJob {
                     return;
                 }
             };
-            let slice = |id: u64| {
-                let start = ((id - run.start) * BLOCK) as usize;
-                let end = (start + BLOCK as usize).min(bytes.len());
-                OwnedBytes::new(bytes[start..end].to_vec())
-            };
+            // One copy of each block out of the run's buffer, into the RAM cache. The SSD tier
+            // gets its own copy: it must not keep the whole run buffer alive.
+            let blocks: Vec<(u64, OwnedBytes)> = run
+                .clone()
+                .map(|id| {
+                    let start = ((id - run.start) * BLOCK) as usize;
+                    let end = (start + BLOCK as usize).min(bytes.len());
+                    (id, OwnedBytes::new(bytes[start..end].to_vec()))
+                })
+                .collect();
+            drop(bytes);
             // Gap blocks are cached too: they were paid for. Memory first, then the SSD tier
             // (queued, not awaited) or the disk files on a blocking thread, then the waiters
             // are told.
-            let blocks: Vec<(u64, OwnedBytes)> = run.clone().map(|id| (id, slice(id))).collect();
             for (id, b) in &blocks {
                 cache.insert((url.clone(), *id), b.clone());
                 if let Some(ssd) = &cache.ssd {
                     ssd.put_block(&url, size, *id, Bytes::copy_from_slice(b.as_slice()));
                 }
             }
-            if cache.disk.is_some() {
+            let blocks = if cache.disk.is_some() {
                 let (c, u) = (cache.clone(), url.clone());
-                let _ = crate::storage::spawn_blocking(move || {
+                crate::storage::spawn_blocking(move || {
                     for (id, b) in &blocks {
                         c.write_disk(&u, *id, b);
                     }
+                    blocks
                 })
-                .await;
-            }
+                .await
+                .unwrap_or_default()
+            } else {
+                blocks
+            };
             cache
                 .fetched
                 .fetch_add(run.end - run.start, Ordering::Relaxed);
             for (id, tx) in &wanted {
-                tx.send_replace(Some(Ok(slice(*id))));
+                if let Some((_, b)) = blocks.get((id - run.start) as usize) {
+                    tx.send_replace(Some(Ok(b.clone())));
+                }
             }
         };
         tokio::spawn(in_scope(self.scope.clone(), fetch));
@@ -178,12 +189,17 @@ impl Drop for FlushOnDrop {
 }
 
 /// Counts of block lookups since the cache was made.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CacheStats {
     pub memory_hits: u64,
     pub disk_hits: u64,
-    /// Blocks found in the SSD [`SegmentCache`] and promoted to memory.
+    /// Blocks found in the SSD [`SegmentCache`] and promoted to memory: the sum of
+    /// `ssd_memory_hits` and `ssd_disk_hits`.
     pub ssd_hits: u64,
+    /// SSD-tier hits that Foyer served from its own memory tier.
+    pub ssd_memory_hits: u64,
+    /// SSD-tier hits that Foyer read from disk.
+    pub ssd_disk_hits: u64,
     /// Blocks fetched from the store.
     pub fetched: u64,
 }
@@ -203,6 +219,7 @@ pub struct BlockCache {
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
     ssd_hits: AtomicU64,
+    ssd_memory_hits: AtomicU64,
     fetched: AtomicU64,
     generation: AtomicU64,
 }
@@ -253,6 +270,7 @@ impl BlockCache {
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
             ssd_hits: AtomicU64::new(0),
+            ssd_memory_hits: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
             generation: AtomicU64::new(0),
         }))
@@ -263,6 +281,11 @@ impl BlockCache {
             memory_hits: self.memory_hits.load(Ordering::Relaxed),
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             ssd_hits: self.ssd_hits.load(Ordering::Relaxed),
+            ssd_memory_hits: self.ssd_memory_hits.load(Ordering::Relaxed),
+            ssd_disk_hits: self
+                .ssd_hits
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.ssd_memory_hits.load(Ordering::Relaxed)),
             fetched: self.fetched.load(Ordering::Relaxed),
         }
     }
@@ -506,46 +529,17 @@ impl BlockCache {
         block: u64,
     ) -> Option<OwnedBytes> {
         let expected = BLOCK.min(size - block * BLOCK) as usize;
-        let bytes = ssd.block(url, size, block).await?;
+        let (bytes, source) = ssd.block(url, size, block).await?;
         if bytes.len() != expected {
             return None;
         }
         self.ssd_hits.fetch_add(1, Ordering::Relaxed);
+        if source == foyer::Source::Memory {
+            self.ssd_memory_hits.fetch_add(1, Ordering::Relaxed);
+        }
         let b = OwnedBytes::new(bytes.to_vec());
         self.insert((url.clone(), block), b.clone());
         Some(b)
-    }
-
-    /// The bytes of `range` if memory or the SSD tier has every block; never reads the store.
-    pub async fn cached(&self, url: &Arc<str>, size: u64, range: Range<u64>) -> Option<OwnedBytes> {
-        if range.is_empty() {
-            return Some(OwnedBytes::empty());
-        }
-        if range.end > size {
-            return None;
-        }
-        let mut blocks = vec![];
-        for b in blocks_of(&range) {
-            let found = match self.block_in_memory(url, b) {
-                Some(found) => found,
-                None => self.block_on_ssd(self.ssd.as_ref()?, url, size, b).await?,
-            };
-            blocks.push(found);
-        }
-        Some(assemble(&blocks, &range))
-    }
-
-    /// Adds the blocks of a whole object that was fetched in one request, to memory and
-    /// to the SSD tier. The disk writes finish in the background.
-    pub fn install(&self, url: &Arc<str>, bytes: &Bytes) {
-        let size = bytes.len() as u64;
-        for (i, chunk) in bytes.chunks(BLOCK as usize).enumerate() {
-            let id = i as u64;
-            self.insert((url.clone(), id), OwnedBytes::new(chunk.to_vec()));
-            if let Some(ssd) = &self.ssd {
-                ssd.put_block(url, size, id, Bytes::copy_from_slice(chunk));
-            }
-        }
     }
 
     /// A block from memory, else from disk (then promoted to memory). Blocks on the disk read:
@@ -725,7 +719,9 @@ fn assemble(blocks: &[OwnedBytes], range: &Range<u64>) -> OwnedBytes {
     }
     let mut out = Vec::with_capacity(len);
     for b in blocks {
-        out.extend_from_slice(b.as_slice());
+        let take = (len - out.len()).min(b.len() - if out.is_empty() { skip } else { 0 });
+        let from = if out.is_empty() { skip } else { 0 };
+        out.extend_from_slice(&b.as_slice()[from..from + take]);
     }
-    OwnedBytes::new(out[skip..skip + len].to_vec())
+    OwnedBytes::new(out)
 }

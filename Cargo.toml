@@ -30,7 +30,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
 flate2 = "1"
-foyer = "0.22.6"
+foyer = "=0.22.6"
 futures = "0.3"
 iceberg = "0.11.0"
 libc = { version = "0.2", optional = true }
