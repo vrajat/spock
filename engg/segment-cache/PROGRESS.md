@@ -14,6 +14,8 @@ Why:
 
 Also in flight: retry with backoff for throttled reads (a 192 QPS sweep failed on MinIO's 429), sized Foyer flushers and buffers, a block-size marker, Foyer metrics including dropped writes.
 
+The latency proxy (`scripts/bench/delay-proxy.go`) stays. MinIO cannot inject latency, Linux `tc netem` is the standard tool but delays packets rather than requests and is not available on macOS, and the proxy is calibrated against the S3 cold run. On a Linux box, netem with a recalibrated delay is an alternative.
+
 Pending evidence: QPS sweep, write sweep, and a Foyer run with no RAM tier, on `56a7a48` against MinIO with its request limit raised.
 
 ## 2026-12-21 review, site-minio-segment-cache-bench@1c9c103
