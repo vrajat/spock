@@ -86,8 +86,6 @@ def pick(rows, **kw):
 
 
 
-rows = [(f"{q['offered']} per second", q) for q in D["qps"] if q["phase"] == "later_waves"]
-chart("cache-qps", "Query latency at 12, 48 and 192 queries per second, 8 segments", rows, "ms")
 nq = D.get("nq")
 if nq:
     chart("cache-nq-ends", "Latency per question: the first and the last 1,000 questions",

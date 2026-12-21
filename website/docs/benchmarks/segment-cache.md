@@ -47,12 +47,6 @@ A question answered entirely from the cache takes longer the more documents it m
 
 These are the 2,253 questions in the second half of the 1 GiB run that made no GET. Scoring only what could reach the top 10 would skip most of those documents; see [What could be better](../improvements.md#count-matches-only-when-asked).
 
-## Under load
-
-The reader is offered 12, 48 and 192 replayed queries per second for 30 s, at 8 segments, and kept up at every rate. The chart is the second wave, which replays the queries of the first, so it shows a fully cached reader under load. S3 did not throttle and no request was retried.
-
---8<-- "snippets/charts/cache-qps.html"
-
 ## Commits
 
 A writer commits every 50 queries, 10 times, while the reader runs. The reader checks `root.json` before each query.
