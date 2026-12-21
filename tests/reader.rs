@@ -426,7 +426,12 @@ async fn the_directory_is_read_only() {
         }),
         deleted: Some(Arc::new(deleted)),
     };
-    let cache = BlockCache::new(1 << 20, None).unwrap();
+    let cache = BlockCache::new(
+        spock::index::CacheConfig::memory(1 << 20)
+            .open()
+            .await
+            .unwrap(),
+    );
     let dir =
         SnapshotDirectory::new(store, &cache, tokio::runtime::Handle::current(), &[input]).unwrap();
 

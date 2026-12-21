@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Namespace, Root};
+use spock::index::CacheConfig;
 use spock::server::{ServerConfig, serve};
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
@@ -455,42 +456,34 @@ async fn concurrent_requests_and_disconnects() {
     assert_eq!(server.get("/docs/_count").await["count"], 5);
 }
 
-/// Startup removes old-layout files from the disk cache directory and nothing else; the disk
-/// tier is then filled and read by the server's cache config.
+/// The server opens one cache for every index and keeps its disk tier in the cache
+/// directory; a second server on the same directory serves from it.
 #[tokio::test]
-async fn disk_cache_directory_is_cleaned_at_startup_and_used() {
+async fn the_server_cache_directory_is_used_and_reused() {
     let (_dir, ns, _) = docs_root().await;
     let cache = TempDir::new().unwrap();
-    let put = |name: &str| std::fs::write(cache.path().join(name), b"x").unwrap();
-    let old = "0123456789abcdef-3.blk";
-    let other_size = "0123456789abcdef-4096-3.blk";
-    let current = format!("0123456789abcdef-{}-3.blk", spock::index::cache::BLOCK);
-    put(old);
-    put(other_size);
-    put(&current);
-    put("notes.txt");
-    let mut cfg = config(Duration::from_secs(1));
-    cfg.reader.disk_cache = Some(cache.path().to_path_buf());
-    let server = Server::start(ns.clone(), cfg.clone()).await;
-    // The first answer comes after the cleaning.
-    assert_eq!(server.get("/docs/_count").await["count"], 5);
-    let names = |d: &Path| {
-        let mut n: Vec<_> = std::fs::read_dir(d)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        n.sort();
-        n
+    let cfg_for = || {
+        let mut cfg = config(Duration::from_secs(1));
+        cfg.reader.cache = CacheConfig::with_disk(8 << 20, cache.path(), 32 << 20);
+        cfg
     };
-    let left = names(cache.path());
-    assert!(!left.contains(&old.to_string()) && !left.contains(&other_size.to_string()));
-    assert!(left.contains(&current) && left.contains(&"notes.txt".to_string()));
+    let cfg = cfg_for();
+    let server = Server::start(ns.clone(), cfg.clone()).await;
+    let query = json!({"query": {"match": {"body": "tantivy"}}});
+    let v = server.search("docs", query.clone()).await;
+    assert_eq!(v["hits"]["total"]["value"], 1);
     drop(server);
+    cfg.reader.cache.close().await.unwrap();
+    assert!(
+        cache.path().join("segments/spock-cache.json").exists()
+            && cache.path().join("metadata/spock-cache.json").exists()
+    );
 
     // A new server on the same directory serves from it.
-    let again = Server::start(ns, cfg).await;
-    let v = again
-        .search("docs", json!({"query": {"match": {"body": "tantivy"}}}))
-        .await;
+    let again_cfg = cfg_for();
+    let again = Server::start(ns, again_cfg.clone()).await;
+    let v = again.search("docs", query).await;
     assert_eq!(v["hits"]["total"]["value"], 1);
+    drop(again);
+    again_cfg.reader.cache.close().await.unwrap();
 }

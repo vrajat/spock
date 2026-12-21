@@ -1,7 +1,7 @@
 //! Long-lived readers with different cache configurations on one index.
 //!
-//! Variants: `ram` (block cache only), `file-disk` (the file-per-block disk tier) and `foyer`
-//! (the Foyer segment cache). Each repetition opens fresh readers, alternates the variant and
+//! Variants: `memory` (the Foyer cache with no disk tier) and `foyer` (the same cache over a
+//! disk tier). Each variant has one memory size and, for `foyer`, one disk size. Each repetition opens fresh readers, alternates the variant and
 //! open order, and records per-query rows with the pass index over the query list, so the
 //! first pass (cold) and the later passes (steady state) are reported apart. Timed sections
 //! contain no integrity probes: result equality is checked on the results of the timed
@@ -14,7 +14,7 @@ use super::{data, report};
 use crate::{
     Error, Result,
     catalog::{IndexRef, Root},
-    index::SegmentCache,
+    index::CacheConfig,
     query::search::{SearchRequest, SearchResult},
     reader::{Reader, ReaderConfig, View},
     storage::{Counters, Counts},
@@ -30,19 +30,16 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Variant {
-    /// Block cache in RAM only.
-    Ram,
-    /// The file-per-block disk tier (`ReaderConfig::disk_cache`).
-    FileDisk,
-    /// The Foyer segment cache (`ReaderConfig::segment_cache`).
+    /// Foyer without a disk tier: `--memory-mib` of memory.
+    Memory,
+    /// Foyer with a disk tier: `--foyer-memory-mib` of memory over `--ssd-mib` of disk.
     Foyer,
 }
 
 impl Variant {
     fn name(self) -> &'static str {
         match self {
-            Variant::Ram => "ram",
-            Variant::FileDisk => "file-disk",
+            Variant::Memory => "memory",
             Variant::Foyer => "foyer",
         }
     }
@@ -61,7 +58,7 @@ pub struct LiveArgs {
     #[arg(long)]
     pub query_file: Option<PathBuf>,
     /// Cache variants to compare.
-    #[arg(long, value_delimiter = ',', default_value = "ram,file-disk,foyer")]
+    #[arg(long, value_delimiter = ',', default_value = "memory,foyer")]
     pub variants: Vec<Variant>,
     /// Repetitions; each opens fresh readers and rotates the variant order.
     #[arg(long, default_value_t = 1)]
@@ -72,22 +69,17 @@ pub struct LiveArgs {
     /// Queries per pass, spread evenly over the list (0: the whole list).
     #[arg(long, default_value_t = 0)]
     pub queries: usize,
-    /// Block cache RAM budget per reader, in MiB (small values force memory pressure).
-    #[arg(long, default_value_t = 256)]
-    pub block_cache_mib: usize,
-    /// Immutable-metadata RAM budget per reader, in MiB (the same for every variant).
-    #[arg(long, default_value_t = 8)]
-    pub metadata_cache_mib: usize,
-    /// Foyer disk capacity, in MiB.
+    /// Memory tier of the `memory` variant per reader, in MiB (small values force memory
+    /// pressure).
+    #[arg(long, default_value_t = 256, alias = "block-cache-mib")]
+    pub memory_mib: usize,
+    /// Memory tier of the `foyer` variant, in MiB (default: `--memory-mib`, so the two
+    /// variants differ only by the disk tier).
+    #[arg(long)]
+    pub foyer_memory_mib: Option<usize>,
+    /// Disk tier of the `foyer` variant, in MiB.
     #[arg(long, default_value_t = 64)]
     pub ssd_mib: usize,
-    /// Foyer RAM tier, in MiB.
-    #[arg(long, default_value_t = 8)]
-    pub foyer_memory_mib: usize,
-    /// Largest segment object Foyer caches whole, in MiB. Meaningless once whole-segment
-    /// prefetch is removed; still accepted and recorded.
-    #[arg(long, default_value_t = 4)]
-    pub segment_max_mib: u64,
     /// Load segments (batches) of the base load.
     #[arg(long, default_value_t = 4)]
     pub segments: usize,
@@ -242,16 +234,24 @@ async fn load_index(a: &LiveArgs, work: &Path) -> Result<(IndexRef, Value)> {
 struct Open {
     variant: Variant,
     reader: Reader,
-    cache: Option<SegmentCache>,
+    cache: CacheConfig,
 }
 
 impl Open {
     async fn close(self) -> Result<()> {
         drop(self.reader);
-        if let Some(cache) = self.cache {
-            cache.close().await?;
-        }
+        self.cache.close().await?;
         Ok(())
+    }
+}
+
+impl LiveArgs {
+    /// The memory tier of `v` in MiB.
+    fn memory_mib_of(&self, v: Variant) -> usize {
+        match v {
+            Variant::Memory => self.memory_mib,
+            Variant::Foyer => self.foyer_memory_mib.unwrap_or(self.memory_mib),
+        }
     }
 }
 
@@ -263,39 +263,28 @@ async fn open_variant(
     dir: &Path,
 ) -> Result<(Open, Value)> {
     let start = Instant::now();
-    let mut cache_open_ms = 0.0;
-    let mut config = ReaderConfig {
-        cache_bytes: a.block_cache_mib << 20,
-        metadata_cache_bytes: a.metadata_cache_mib << 20,
+    let memory = a.memory_mib_of(v) << 20;
+    let cache = match v {
+        Variant::Memory => CacheConfig::memory(memory),
+        Variant::Foyer => CacheConfig::with_disk(memory, dir, a.ssd_mib << 20),
+    };
+    let config = ReaderConfig {
+        cache: cache.clone(),
         ..Default::default()
     };
-    let mut cache = None;
-    match v {
-        Variant::Ram => {}
-        Variant::FileDisk => config.disk_cache = Some(dir.to_path_buf()),
-        Variant::Foyer => {
-            let c = SegmentCache::open(
-                dir,
-                a.ssd_mib << 20,
-                a.foyer_memory_mib << 20,
-                a.segment_max_mib << 20,
-            )
-            .await?;
-            config.segment_cache = Some(c.clone());
-            cache = Some(c);
-            cache_open_ms = start.elapsed().as_secs_f64() * 1000.0;
-        }
-    }
+    cache.open().await?;
+    let cache_open_ms = start.elapsed().as_secs_f64() * 1000.0;
     let reader_start = Instant::now();
     let (reader, io) = Reader::open_with_counts(index, config).await?;
     let mut open = measured(start, &io);
-    // `ms` is the whole open; the cache (SegmentCache::open, including recovery of its disk
-    // index) and the reader are also reported apart.
+    // `ms` is the whole open; the cache (including recovery of its disk index) and the reader
+    // are also reported apart.
     open["cache_open_ms"] = json!(cache_open_ms);
     open["reader_open_ms"] = json!(reader_start.elapsed().as_secs_f64() * 1000.0);
-    if v == Variant::Foyer {
-        open["foyer"] = json!({"memory_mib": a.foyer_memory_mib, "disk_mib": a.ssd_mib});
-    }
+    open["foyer"] = json!({
+        "memory_mib": a.memory_mib_of(v),
+        "disk_mib": if v == Variant::Foyer { json!(a.ssd_mib) } else { Value::Null },
+    });
     open["cache"] = report::cache_json(&reader.cache_stats());
     Ok((
         Open {
@@ -350,11 +339,9 @@ fn meta(a: &LiveArgs, mode: &str, index: &IndexRef) -> Value {
         "latency_note": a.latency_note,
         "stack": report::stack_info(),
         "settings": {
-            "block_cache_mib": a.block_cache_mib,
-            "metadata_cache_mib": a.metadata_cache_mib,
+            "memory_mib": a.memory_mib,
+            "foyer_memory_mib": a.foyer_memory_mib.unwrap_or(a.memory_mib),
             "ssd_mib": a.ssd_mib,
-            "foyer_memory_mib": a.foyer_memory_mib,
-            "segment_max_mib": a.segment_max_mib,
         },
     })
 }
@@ -786,19 +773,10 @@ async fn probe(
         .arg(queries)
         .args(["--query-count", &count.to_string()])
         .args(["--query-skip", &skip.to_string()])
-        .args(["--foyer-memory-mib", &a.foyer_memory_mib.to_string()])
-        .args(["--block-cache-mib", &a.block_cache_mib.to_string()])
-        .args(["--metadata-cache-mib", &a.metadata_cache_mib.to_string()])
-        .args(["--ssd-mib", &a.ssd_mib.to_string()])
-        .args(["--segment-max-mib", &a.segment_max_mib.to_string()]);
-    match v {
-        Variant::Ram => {}
-        Variant::FileDisk => {
-            cmd.arg("--disk-cache-dir").arg(dir);
-        }
-        Variant::Foyer => {
-            cmd.arg("--segment-cache-dir").arg(dir);
-        }
+        .args(["--memory-mib", &a.memory_mib_of(v).to_string()])
+        .args(["--ssd-mib", &a.ssd_mib.to_string()]);
+    if v == Variant::Foyer {
+        cmd.arg("--cache-dir").arg(dir);
     }
     let out = tokio::task::spawn_blocking(move || cmd.output())
         .await

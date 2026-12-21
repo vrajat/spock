@@ -73,18 +73,24 @@ pub struct Options {
     /// Fresh child processes in the `cold` phase.
     pub cold_samples: usize,
     /// Parent directory for a fresh disk cache in each probe, if enabled.
-    pub cold_segment_cache_dir: Option<PathBuf>,
+    pub cold_cache_dir: Option<PathBuf>,
     /// Use the directory itself to measure fresh processes with a populated disk cache.
-    pub cold_segment_cache_reuse: bool,
+    pub cold_cache_reuse: bool,
+    /// Disk capacity (MiB) of the probe cache in the `cold` phase.
+    pub cold_cache_disk_mib: usize,
     /// Measured passes over the queries in the `warm` phase (after one unmeasured pass).
     pub warm_iterations: usize,
     /// Most queries a `warm` pass runs.
     pub warm_queries: usize,
-    /// Memory budget (MiB) of the `warm` reader's block cache.
+    /// Memory tier (MiB) of the `warm` reader's cache (also `scale`/`inflight` warm mode).
     pub warm_cache_mib: usize,
-    /// Disk tier of the `warm` reader's block cache, if any (a long-lived reader on a box with
-    /// local disk; G3).
-    pub warm_disk_cache: Option<PathBuf>,
+    /// Directory of the `warm` reader's cache disk tier, if any (a long-lived reader on a box
+    /// with local disk; G3). In `scale` and `inflight` warm mode it is a pre-warmed base that
+    /// each reader process gets a copy of.
+    pub warm_cache_dir: Option<PathBuf>,
+    /// Disk capacity (MiB) of that tier. A smaller budget makes the per-reader copies of
+    /// `scale` and `inflight` warm mode cheaper.
+    pub warm_cache_disk_mib: usize,
     /// Fresh child processes in the `get` phase.
     pub get_samples: usize,
     /// Segment counts of the `segments` phase.

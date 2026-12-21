@@ -33,14 +33,17 @@ fn spawn_probe(opts: &Options, index: &str, args: &[&str]) -> Result<Value> {
         ])
         .args(args);
     let mut fresh = None;
-    if let Some(dir) = &opts.cold_segment_cache_dir {
+    if let Some(dir) = &opts.cold_cache_dir {
         std::fs::create_dir_all(dir)?;
-        let path = if opts.cold_segment_cache_reuse {
+        let path = if opts.cold_cache_reuse {
             dir
         } else {
             fresh.insert(tempfile::tempdir_in(dir)?).path()
         };
-        command.arg("--segment-cache-dir").arg(path);
+        command
+            .arg("--cache-dir")
+            .arg(path)
+            .args(["--ssd-mib", &opts.cold_cache_disk_mib.to_string()]);
     }
     let out = command.output()?;
     if !out.status.success() {
@@ -203,11 +206,14 @@ pub async fn warm_run(
 ) -> Result<WarmRun> {
     let index = opts.index(index)?;
     let config = ReaderConfig {
-        cache_bytes: opts.warm_cache_mib << 20,
-        disk_cache: opts.warm_disk_cache.clone(),
+        cache: super::scale::cache_config(
+            opts.warm_cache_mib,
+            opts.warm_cache_dir.as_deref(),
+            opts.warm_cache_disk_mib,
+        ),
         ..ReaderConfig::default()
     };
-    let reader = Reader::open(&index, config).await?;
+    let reader = Reader::open(&index, config.clone()).await?;
     let picked = spread(queries, opts.warm_queries.min(queries.len().max(1)));
     let mut usable = vec![];
     let mut skipped: BTreeMap<String, u64> = BTreeMap::new();
@@ -242,6 +248,8 @@ pub async fn warm_run(
     }
     let io = counters.snapshot().since(&before);
     let cache = reader.cache_stats();
+    drop(reader);
+    config.cache.close().await?;
     let json = json!({
         "index": index.name(), "queries": usable.len(), "iterations": iterations.max(1),
         "skipped_by_category": skipped, "ms": pcts(&all),

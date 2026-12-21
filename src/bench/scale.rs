@@ -42,7 +42,9 @@ pub struct ReaderArgs {
     pub reader: usize,
     pub readers: usize,
     pub cache_mib: usize,
-    pub disk_cache: Option<PathBuf>,
+    /// Directory of the reader's cache disk tier, and its capacity in MiB.
+    pub cache_dir: Option<PathBuf>,
+    pub cache_disk_mib: usize,
     /// Queries in flight inside this process: that many tasks share the one `Reader`. Task `i`
     /// starts at this reader's offset plus `i * len / concurrency`.
     pub concurrency: usize,
@@ -208,8 +210,7 @@ pub async fn run_reader(a: &ReaderArgs) -> Result<()> {
         .namespace(&a.namespace)?
         .index(&a.index)?;
     let config = ReaderConfig {
-        cache_bytes: a.cache_mib << 20,
-        disk_cache: a.disk_cache.clone(),
+        cache: cache_config(a.cache_mib, a.cache_dir.as_deref(), a.cache_disk_mib),
         ..ReaderConfig::default()
     };
     let reader = Reader::open(&index, config).await?;
@@ -281,9 +282,9 @@ pub async fn run_reader(a: &ReaderArgs) -> Result<()> {
     r.gets = report::gets(&io);
     r.bytes_read = report::bytes_read(&io);
     r.io = io_json(&io);
-    r.cache_memory_hits = cache_end.memory_hits - cache_before.memory_hits;
-    r.cache_disk_hits = cache_end.disk_hits - cache_before.disk_hits;
-    r.cache_fetched = cache_end.fetched - cache_before.fetched;
+    r.cache_memory_hits = cache_end.segments.memory_hits - cache_before.segments.memory_hits;
+    r.cache_disk_hits = cache_end.segments.disk_hits - cache_before.segments.disk_hits;
+    r.cache_fetched = cache_end.segments.misses - cache_before.segments.misses;
     r.peak_rss_bytes = report::peak_rss_bytes();
     r.peak_held_bytes = report::peak_held_bytes();
     r.cache = format!("{cache_end:?}");
@@ -387,17 +388,30 @@ fn busy_fraction(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Value {
     }
 }
 
-/// Hard-links every file of `from` under `to` (blocks are immutable and the disk tier writes a
-/// temp file and renames it, so a reader never writes into a shared inode).
-fn link_dir(from: &Path, to: &Path) -> Result<()> {
+/// The reader cache: `memory_mib` of memory, plus a disk tier of `disk_mib` in `dir` if given.
+pub(crate) fn cache_config(
+    memory_mib: usize,
+    dir: Option<&Path>,
+    disk_mib: usize,
+) -> crate::index::CacheConfig {
+    match dir {
+        Some(dir) => crate::index::CacheConfig::with_disk(memory_mib << 20, dir, disk_mib << 20),
+        None => crate::index::CacheConfig::memory(memory_mib << 20),
+    }
+}
+
+/// Copies every file of `from` under `to`. Foyer writes one device file that only one process
+/// may have open, so each reader gets a copy of the warmed directory; a hard link would let
+/// the readers write into one inode.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
         let target = to.join(e.file_name());
         if e.file_type()?.is_dir() {
-            link_dir(&e.path(), &target)?;
+            copy_dir(&e.path(), &target)?;
         } else {
-            std::fs::hard_link(e.path(), target)?;
+            std::fs::copy(e.path(), target)?;
         }
     }
     Ok(())
@@ -448,7 +462,7 @@ async fn step_in(
         caches.push(match warm_base {
             Some(base) => {
                 let d = dir.join(format!("cache-{i}"));
-                link_dir(base, &d)?;
+                copy_dir(base, &d)?;
                 (opts.warm_cache_mib, Some(d))
             }
             None => (S3_CACHE_MIB + concurrency.saturating_sub(1), None),
@@ -472,7 +486,9 @@ async fn step_in(
             .arg("--out")
             .arg(dir.join(format!("out-{i}.json")));
         if let Some(d) = &disk {
-            cmd.arg("--disk-cache").arg(d);
+            cmd.arg("--cache-dir")
+                .arg(d)
+                .args(["--cache-disk-mib", &opts.warm_cache_disk_mib.to_string()]);
         }
         let err = std::fs::File::create(dir.join(format!("stderr-{i}")))?;
         match cmd
@@ -608,16 +624,15 @@ async fn drive(opts: &Options, n: usize, dir: &Path, children: &mut [Child]) -> 
 }
 
 /// One unmeasured pass over the queries by one reader with its own disk tier: the base that
-/// each warm reader's cache dir is hard-linked from.
+/// each warm reader's cache dir is copied from.
 pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> Result<PathBuf> {
     let base = scratch(opts, &format!("{tag}-warm-base"))?;
     let index = opts.index(MAIN)?;
     let config = ReaderConfig {
-        cache_bytes: opts.warm_cache_mib << 20,
-        disk_cache: Some(base.clone()),
+        cache: cache_config(opts.warm_cache_mib, Some(&base), opts.warm_cache_disk_mib),
         ..ReaderConfig::default()
     };
-    let reader = Reader::open(&index, config).await?;
+    let reader = Reader::open(&index, config.clone()).await?;
     for q in queries {
         match reader.search(&SearchRequest::new(&q.q, q.top_k)).await {
             Ok(_) => {}
@@ -626,8 +641,8 @@ pub(crate) async fn warm_base(opts: &Options, tag: &str, queries: &[Query]) -> R
         }
     }
     drop(reader);
-    // The disk tier is written by blocking tasks that may still be finishing.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Foyer finishes its queued disk writes on close.
+    config.cache.close().await?;
     Ok(base)
 }
 
@@ -686,8 +701,8 @@ pub async fn run(opts: &Options) -> Result<Value> {
                 "each reader: {S3_CACHE_MIB} MiB block cache, no disk tier, so nearly every query reads from storage; throughput can be bounded by the box's network (m6gd.xlarge: 1.25 Gbps baseline, bursts up to 10 Gbps on credits that 10 x 60 s steps can use up); compare bytes_per_s"
             ),
             _ => format!(
-                "each reader: {} MiB block cache plus its own disk tier; one unmeasured pass by one reader warmed a base dir, which was hard-linked per reader before each step; the disk tier is served from the OS page cache; the memory tier is empty at window start (the disk tier is warm)",
-                opts.warm_cache_mib
+                "each reader: {} MiB cache memory plus its own disk tier; one unmeasured pass by one reader warmed a base dir of {} MiB, which was copied per reader before each step (Foyer's device file has one owner); the disk tier is served from the OS page cache; the memory tier is empty at window start (the disk tier is warm)",
+                opts.warm_cache_mib, opts.warm_cache_disk_mib
             ),
         };
         modes.insert(mode.clone(), json!({"note": note, "steps": steps}));

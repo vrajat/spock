@@ -11,7 +11,6 @@ use iceberg::io::{
     FileIO, FileIOBuilder, FileMetadata, FileRead, FileWrite, InputFile, OutputFile, Storage,
     StorageConfig, StorageFactory,
 };
-use moka::future::Cache;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::store::{Store, StoreWriter};
@@ -20,34 +19,18 @@ use crate::index::SegmentCache;
 
 /// A `FileIO` whose every request goes through `store` and its counters.
 pub fn file_io(store: &Store) -> FileIO {
-    build_file_io(store, None, None)
+    build_file_io(store, None)
 }
 
-/// Cache immutable Iceberg metadata reads across tables opened by one reader.
-pub(crate) fn reader_file_io(
-    store: &Store,
-    max_bytes: usize,
-    disk: Option<SegmentCache>,
-) -> FileIO {
-    if max_bytes == 0 {
-        return build_file_io(store, None, disk);
-    }
-    let cache = Cache::builder()
-        .max_capacity(max_bytes as u64)
-        .weigher(|_: &String, bytes: &Bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
-        .build();
-    build_file_io(store, Some(cache), disk)
+/// Cache immutable Iceberg metadata reads in the reader's cache.
+pub(crate) fn reader_file_io(store: &Store, cache: SegmentCache) -> FileIO {
+    build_file_io(store, Some(cache))
 }
 
-fn build_file_io(
-    store: &Store,
-    metadata_cache: Option<Cache<String, Bytes>>,
-    disk: Option<SegmentCache>,
-) -> FileIO {
+fn build_file_io(store: &Store, cache: Option<SegmentCache>) -> FileIO {
     FileIOBuilder::new(Arc::new(SpockStorageFactory {
         store: store.clone(),
-        metadata_cache,
-        disk,
+        cache,
     }))
     .build()
 }
@@ -56,8 +39,7 @@ fn build_file_io(
 #[derive(Clone, Debug)]
 pub struct SpockStorageFactory {
     store: Store,
-    metadata_cache: Option<Cache<String, Bytes>>,
-    disk: Option<SegmentCache>,
+    cache: Option<SegmentCache>,
 }
 
 #[typetag::serde]
@@ -65,8 +47,7 @@ impl StorageFactory for SpockStorageFactory {
     fn build(&self, _config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
         Ok(Arc::new(SpockStorage {
             store: self.store.clone(),
-            metadata_cache: self.metadata_cache.clone(),
-            disk: self.disk.clone(),
+            cache: self.cache.clone(),
         }))
     }
 }
@@ -75,8 +56,7 @@ impl StorageFactory for SpockStorageFactory {
 #[derive(Clone, Debug)]
 pub struct SpockStorage {
     store: Store,
-    metadata_cache: Option<Cache<String, Bytes>>,
-    disk: Option<SegmentCache>,
+    cache: Option<SegmentCache>,
 }
 
 impl SpockStorage {
@@ -112,27 +92,15 @@ impl Storage for SpockStorage {
         if !immutable {
             return read.await;
         }
-        let read = async {
-            if let Some(cache) = &self.disk
-                && let Some(bytes) = cache.metadata(path).await
-            {
-                return Ok(bytes);
-            }
-            let bytes = read.await?;
-            if let Some(cache) = &self.disk {
-                cache.cache_metadata(path, &bytes);
-            }
-            Ok::<_, iceberg::Error>(bytes)
+        let Some(cache) = &self.cache else {
+            return read.await;
         };
-        if let Some(cache) = &self.metadata_cache {
-            return cache
-                .try_get_with(key.to_string(), read)
-                .await
-                .map_err(|err| {
-                    iceberg::Error::new(err.kind(), format!("reading {path}")).with_source(err)
-                });
+        if let Some(bytes) = cache.metadata(path).await {
+            return Ok(bytes);
         }
-        read.await
+        let bytes = read.await?;
+        cache.cache_metadata(path, &bytes);
+        Ok(bytes)
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {

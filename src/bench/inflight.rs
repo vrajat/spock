@@ -310,8 +310,8 @@ pub async fn run(opts: &Options) -> Result<Value> {
         let note = match mode.as_str() {
             "s3" => "one reader process, no disk tier, a block cache of 16 MiB + (C - 1) x 1 MiB shared by all its concurrent queries (16 MiB at C=1, as in scale; the cache grows with C so the sync step does not thrash); warmed blocks are not pinned, so beyond that budget the sync step re-reads evicted blocks one GET at a time on the blocking pool (see gets_per_query_vs_c1 and the cache_thrash / cache_reuse labels); concurrent queries share that cache and can hit each other's blocks, so cache hits per step are reported; throughput can be bounded by the box's network, compare bytes_per_s".to_string(),
             _ => format!(
-                "one reader process, {} MiB block cache plus a disk tier pre-warmed by one unmeasured pass; the disk tier is served from the OS page cache; the memory tier is empty at window start",
-                opts.warm_cache_mib
+                "one reader process, {} MiB cache memory plus a {} MiB disk tier, a copy of a directory pre-warmed by one unmeasured pass; the disk tier is served from the OS page cache; the memory tier is empty at window start",
+                opts.warm_cache_mib, opts.warm_cache_disk_mib
             ),
         };
         modes.insert(

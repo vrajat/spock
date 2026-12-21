@@ -22,7 +22,6 @@ use axum::routing::get;
 use tokio::sync::OnceCell;
 
 use crate::catalog::Namespace;
-use crate::index::cache::BlockCache;
 use crate::query::opensearch::OsError;
 use crate::reader::ReaderConfig;
 
@@ -31,7 +30,8 @@ pub use index::IndexHandle;
 /// Server settings.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// Reader settings of every index. The block cache is per index.
+    /// Reader settings of every index. The Foyer cache in `reader.cache` is opened once and
+    /// shared by every index.
     pub reader: ReaderConfig,
     /// Minimum time between two root checks of an index; zero checks on every request.
     pub refresh: Duration,
@@ -104,7 +104,7 @@ pub fn router(namespace: Namespace) -> Router {
     router_with(namespace, ServerConfig::default())
 }
 
-/// The router over `namespace`. The disk cache directory is not cleaned here; see [`serve`].
+/// The router over `namespace`.
 pub fn router_with(namespace: Namespace, config: ServerConfig) -> Router {
     let app = Arc::new(App {
         namespace,
@@ -127,29 +127,13 @@ pub fn router_with(namespace: Namespace, config: ServerConfig) -> Router {
         .with_state(app)
 }
 
-/// Removes the leftovers of older layouts from the disk cache directory, if there is one (see
-/// [`BlockCache::housekeeping`]). Returns the number of files removed.
-pub async fn clean_disk_cache(config: &ServerConfig) -> std::io::Result<usize> {
-    let Some(dir) = config.reader.disk_cache.clone() else {
-        return Ok(0);
-    };
-    if !dir.exists() {
-        return Ok(0);
-    }
-    tokio::task::spawn_blocking(move || BlockCache::housekeeping(&dir))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-/// Cleans the disk cache directory, then serves `namespace` on `listener` until `shutdown`
-/// completes.
+/// Serves `namespace` on `listener` until `shutdown` completes.
 pub async fn serve(
     namespace: Namespace,
     config: ServerConfig,
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    clean_disk_cache(&config).await?;
     axum::serve(listener, router_with(namespace, config))
         .with_graceful_shutdown(shutdown)
         .await

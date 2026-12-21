@@ -125,26 +125,26 @@ enum Command {
         /// Minimum milliseconds between root checks of an open index (0 checks on every request).
         #[arg(long, default_value_t = 1000)]
         refresh_ms: u64,
-        /// Memory budget of each index's block cache in MiB.
+        /// Memory of the segments cache (Foyer; segment blocks and deletion vectors) that every index shares, in MiB.
         #[arg(long, default_value_t = 256)]
         cache_mib: usize,
-        /// Directory of the block caches' disk tier; files of older layouts in it are removed
-        /// at startup.
-        #[arg(long, conflicts_with = "segment_cache_dir")]
-        disk_cache: Option<PathBuf>,
+        /// Directory of the caches' disk tiers (`segments/` and `metadata/` inside). Without it the cache is memory-only. The
+        /// directory belongs to this process alone; a directory written with another block
+        /// size is wiped at startup.
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Disk capacity of the segments cache in MiB (with --cache-dir).
+        #[arg(long, default_value_t = 1024, requires = "cache_dir")]
+        cache_disk_mib: usize,
+        /// Memory of the metadata cache (Iceberg metadata, manifest lists, manifests) in MiB.
+        #[arg(long, default_value_t = 32)]
+        cache_metadata_mib: usize,
+        /// Disk capacity of the metadata cache in MiB (with --cache-dir).
+        #[arg(long, default_value_t = 256, requires = "cache_dir")]
+        cache_metadata_disk_mib: usize,
         /// Bytes of the first suffix read of a segment file.
         #[arg(long)]
         first_read: Option<u64>,
-        /// RAM for immutable Iceberg metadata per index in MiB (0 disables the RAM cache).
-        #[arg(long, default_value_t = 0)]
-        metadata_cache_mib: u16,
-        /// Dedicated SSD directory (Foyer) under the block cache: segment blocks, immutable
-        /// Iceberg metadata and deletion vectors. Replaces --disk-cache.
-        #[arg(long, conflicts_with = "disk_cache")]
-        segment_cache_dir: Option<PathBuf>,
-        /// Disk capacity of the shared segment cache in MiB.
-        #[arg(long, default_value_t = 1024)]
-        segment_cache_disk_mib: usize,
     },
 }
 
@@ -366,11 +366,11 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             listen,
             refresh_ms,
             cache_mib,
-            disk_cache,
+            cache_dir,
+            cache_disk_mib,
+            cache_metadata_mib,
+            cache_metadata_disk_mib,
             first_read,
-            metadata_cache_mib,
-            segment_cache_dir,
-            segment_cache_disk_mib,
         } => {
             let (root, ns, _) = a.parts()?;
             let ns = ns.ok_or_else(|| {
@@ -381,16 +381,23 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 refresh: Duration::from_millis(refresh_ms),
                 ..Default::default()
             };
-            config.reader.cache_bytes = cache_mib << 20;
-            config.reader.disk_cache = disk_cache;
-            config.reader.metadata_cache_bytes = usize::from(metadata_cache_mib) << 20;
-            if let Some(path) = segment_cache_dir {
-                let disk_bytes = segment_cache_disk_mib.checked_mul(1 << 20).ok_or_else(|| {
-                    Error::Invalid("segment cache disk capacity overflows usize".into())
-                })?;
-                config.reader.segment_cache =
-                    Some(spock::index::SegmentCache::open(&path, disk_bytes, 8 << 20, 0).await?);
+            let overflow = || Error::Invalid("cache size overflows usize".into());
+            let memory = cache_mib.checked_mul(1 << 20).ok_or_else(overflow)?;
+            config.reader.cache = match cache_dir {
+                Some(dir) => {
+                    let disk = cache_disk_mib.checked_mul(1 << 20).ok_or_else(overflow)?;
+                    spock::index::CacheConfig::with_disk(memory, dir, disk)
+                }
+                None => spock::index::CacheConfig::memory(memory),
             }
+            .with_metadata(
+                cache_metadata_mib
+                    .checked_mul(1 << 20)
+                    .ok_or_else(overflow)?,
+                cache_metadata_disk_mib
+                    .checked_mul(1 << 20)
+                    .ok_or_else(overflow)?,
+            );
             if let Some(n) = first_read {
                 config.reader.first_read = n;
             }
@@ -399,13 +406,9 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let stop = async {
                 let _ = tokio::signal::ctrl_c().await;
             };
-            let cache = config.reader.segment_cache.clone();
+            let cache = config.reader.cache.clone();
             let served = spock::server::serve(namespace, config, listener, stop).await;
-            if let Some(cache) = cache {
-                served.and(cache.close().await)?;
-            } else {
-                served?;
-            }
+            served.and(cache.close().await)?;
         }
         Command::Info => {
             let info = index_info(&a.index()?).await?;

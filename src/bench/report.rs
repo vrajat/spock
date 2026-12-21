@@ -19,22 +19,27 @@ pub fn cache_json(s: &CacheStats) -> Value {
     serde_json::to_value(s).unwrap_or(Value::Null)
 }
 
-/// Counters accumulated between two readings of the same cache: every numeric field.
+/// Counters accumulated between two readings of the same cache: every numeric field, at any
+/// depth (the counters are grouped by cache class).
 pub fn cache_delta(after: &CacheStats, before: &CacheStats) -> Value {
-    let (Value::Object(a), Value::Object(b)) = (cache_json(after), cache_json(before)) else {
-        return Value::Null;
-    };
-    let delta = a
-        .into_iter()
-        .map(|(k, v)| {
-            let was = b.get(&k).and_then(Value::as_u64).unwrap_or(0);
-            let d = v
-                .as_u64()
-                .map_or(v.clone(), |now| json!(now.saturating_sub(was)));
-            (k, d)
-        })
-        .collect();
-    Value::Object(delta)
+    fn delta(a: Value, b: &Value) -> Value {
+        match a {
+            Value::Object(a) => Value::Object(
+                a.into_iter()
+                    .map(|(k, v)| {
+                        let d = delta(v, &b[&k]);
+                        (k, d)
+                    })
+                    .collect(),
+            ),
+            Value::Number(n) => {
+                let now = n.as_u64().unwrap_or(0);
+                json!(now.saturating_sub(b.as_u64().unwrap_or(0)))
+            }
+            other => other,
+        }
+    }
+    delta(cache_json(after), &cache_json(before))
 }
 
 /// The stack description written by `minio-up.sh` (`SPOCK_BENCH_STACK`, default

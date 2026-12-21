@@ -53,24 +53,33 @@ struct RunArgs {
     /// Fresh child processes in the cold phase.
     #[arg(long, default_value_t = 100)]
     cold_samples: usize,
-    /// Parent directory for a new SSD cache per probe.
+    /// Parent directory for a new Foyer cache (memory + disk) per probe.
     #[arg(long)]
-    cold_segment_cache_dir: Option<PathBuf>,
-    /// Reuse the SSD cache directory itself across probes, starting with whatever is on disk.
-    #[arg(long, requires = "cold_segment_cache_dir")]
-    cold_segment_cache_reuse: bool,
+    cold_cache_dir: Option<PathBuf>,
+    /// Reuse the cache directory itself across probes, starting with whatever is on disk.
+    #[arg(long, requires = "cold_cache_dir")]
+    cold_cache_reuse: bool,
+    /// Disk capacity (MiB) of the cold probes' cache.
+    #[arg(long, default_value_t = 1024)]
+    cold_cache_disk_mib: usize,
     /// Measured passes over the queries in the warm phase.
     #[arg(long, default_value_t = 5)]
     warm_iterations: usize,
     /// Most queries per warm pass.
     #[arg(long, default_value_t = 2000)]
     warm_queries: usize,
-    /// Memory budget (MiB) of the warm reader's block cache.
+    /// Memory tier (MiB) of the warm reader's cache; scale and inflight warm mode use it too.
     #[arg(long, default_value_t = 256)]
     warm_cache_mib: usize,
-    /// Directory for the warm reader's disk cache tier (none by default).
+    /// Directory for the warm reader's cache disk tier (none by default: memory-only). In
+    /// scale and inflight warm mode one reader warms this directory and each reader process
+    /// then gets a copy of it.
     #[arg(long)]
-    warm_disk_cache: Option<PathBuf>,
+    warm_cache_dir: Option<PathBuf>,
+    /// Disk capacity (MiB) of the warm cache. The per-reader copies of scale and inflight warm
+    /// mode are this big, so a smaller value makes steps cheaper to set up.
+    #[arg(long, default_value_t = 2048)]
+    warm_cache_disk_mib: usize,
     /// Fresh child processes in the get phase.
     #[arg(long, default_value_t = 50)]
     get_samples: usize,
@@ -104,7 +113,7 @@ struct RunArgs {
     /// Seconds of the measured window of each scale step.
     #[arg(long, default_value_t = 60)]
     scale_secs: u64,
-    /// Modes of the scale phase: s3 (16 MiB cache, no disk tier), warm (own pre-warmed disk tier).
+    /// Modes of the scale phase: s3 (16 MiB cache, no disk tier), warm (a copy of a pre-warmed disk tier per reader).
     #[arg(long, value_delimiter = ',', default_value = "s3,warm")]
     scale_modes: Vec<String>,
     /// Queries in flight per reader in the inflight phase: `auto` doubles from 1 until a limit
@@ -150,22 +159,15 @@ enum Command {
         top_k: usize,
         #[arg(long)]
         get: Option<String>,
+        /// Directory of the Foyer disk tier; without it the cache is memory-only.
         #[arg(long)]
-        segment_cache_dir: Option<PathBuf>,
-        /// File-per-block disk tier directory.
-        #[arg(long)]
-        disk_cache_dir: Option<PathBuf>,
-        #[arg(long)]
-        block_cache_mib: Option<usize>,
-        #[arg(long, default_value_t = 0)]
-        metadata_cache_mib: usize,
+        cache_dir: Option<PathBuf>,
+        /// Foyer memory tier, in MiB.
+        #[arg(long, default_value_t = 256)]
+        memory_mib: usize,
+        /// Foyer disk capacity, in MiB (with `--cache-dir`).
         #[arg(long, default_value_t = 1024)]
         ssd_mib: usize,
-        /// Foyer RAM tier, in MiB.
-        #[arg(long, default_value_t = 8)]
-        foyer_memory_mib: usize,
-        #[arg(long, default_value_t = 4)]
-        segment_max_mib: u64,
         /// Skip this many queries of `--queries-file` first.
         #[arg(long, default_value_t = 0)]
         query_skip: usize,
@@ -194,7 +196,9 @@ enum Command {
         #[arg(long)]
         cache_mib: usize,
         #[arg(long)]
-        disk_cache: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 1024)]
+        cache_disk_mib: usize,
         #[arg(long, default_value_t = 1)]
         concurrency: usize,
         #[arg(long)]
@@ -250,13 +254,9 @@ async fn run_main() -> ExitCode {
         query,
         top_k,
         get,
-        segment_cache_dir,
-        disk_cache_dir,
-        block_cache_mib,
-        metadata_cache_mib,
+        cache_dir,
+        memory_mib,
         ssd_mib,
-        foyer_memory_mib,
-        segment_max_mib,
         query_skip,
         queries_file,
         query_count,
@@ -269,13 +269,9 @@ async fn run_main() -> ExitCode {
             query,
             top_k,
             get,
-            segment_cache_dir,
-            disk_cache_dir,
-            block_cache_mib,
-            metadata_cache_mib,
+            cache_dir,
+            memory_mib,
             ssd_mib,
-            foyer_memory_mib,
-            segment_max_mib,
             queries_file,
             query_count,
             query_skip,
@@ -292,7 +288,8 @@ async fn run_main() -> ExitCode {
         reader,
         readers,
         cache_mib,
-        disk_cache,
+        cache_dir,
+        cache_disk_mib,
         concurrency,
         secs,
         ready,
@@ -308,7 +305,8 @@ async fn run_main() -> ExitCode {
             reader,
             readers,
             cache_mib,
-            disk_cache,
+            cache_dir,
+            cache_disk_mib,
             concurrency,
             secs,
             ready,
@@ -342,12 +340,14 @@ async fn run_main() -> ExitCode {
         out: a.out.expect("required"),
         run: a.run_id.expect("required"),
         cold_samples: a.cold_samples,
-        cold_segment_cache_dir: a.cold_segment_cache_dir,
-        cold_segment_cache_reuse: a.cold_segment_cache_reuse,
+        cold_cache_dir: a.cold_cache_dir,
+        cold_cache_reuse: a.cold_cache_reuse,
+        cold_cache_disk_mib: a.cold_cache_disk_mib,
         warm_iterations: a.warm_iterations,
         warm_queries: a.warm_queries,
         warm_cache_mib: a.warm_cache_mib,
-        warm_disk_cache: a.warm_disk_cache,
+        warm_cache_dir: a.warm_cache_dir,
+        warm_cache_disk_mib: a.warm_cache_disk_mib,
         get_samples: a.get_samples,
         segment_counts: a.segment_counts,
         segment_samples: a.segment_samples,

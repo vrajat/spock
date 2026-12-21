@@ -10,7 +10,7 @@ use super::ms;
 use super::report::{cache_delta, cache_json, io_json, peak_rss_bytes};
 use crate::Error;
 use crate::catalog::Root;
-use crate::index::SegmentCache;
+use crate::index::CacheConfig;
 use crate::query::search::SearchRequest;
 use crate::reader::{Reader, ReaderConfig};
 
@@ -23,20 +23,13 @@ pub struct Args {
     pub query: Option<String>,
     pub top_k: usize,
     pub get: Option<String>,
-    /// Foyer segment cache directory (the `foyer` variant).
-    pub segment_cache_dir: Option<PathBuf>,
-    /// File-per-block disk tier directory (the `file-disk` variant).
-    pub disk_cache_dir: Option<PathBuf>,
-    /// Block cache RAM budget in MiB (default: the reader default, 256).
-    pub block_cache_mib: Option<usize>,
-    /// Immutable-metadata RAM budget in MiB (default 0, as before).
-    pub metadata_cache_mib: usize,
-    /// Foyer disk budget in MiB.
+    /// Directory of the Foyer cache's disk tier (the `foyer` variant); none runs memory-only
+    /// (the `memory` variant).
+    pub cache_dir: Option<PathBuf>,
+    /// Foyer memory tier in MiB.
+    pub memory_mib: usize,
+    /// Foyer disk budget in MiB (with `cache_dir`).
     pub ssd_mib: usize,
-    /// Foyer RAM tier in MiB.
-    pub foyer_memory_mib: usize,
-    /// Largest segment object Foyer caches whole, in MiB (ignored once whole-segment prefetch is gone).
-    pub segment_max_mib: u64,
     /// Queries of a JSONL file to run one after the other in this process (`--q` is ignored).
     pub queries_file: Option<PathBuf>,
     /// How many queries of `queries_file` to run.
@@ -54,13 +47,9 @@ impl Args {
             query: None,
             top_k: 10,
             get: None,
-            segment_cache_dir: None,
-            disk_cache_dir: None,
-            block_cache_mib: None,
-            metadata_cache_mib: 0,
+            cache_dir: None,
+            memory_mib: 256,
             ssd_mib: 1024,
-            foyer_memory_mib: 8,
-            segment_max_mib: 4,
             queries_file: None,
             query_count: 1,
             query_skip: 0,
@@ -82,37 +71,26 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     let index = Root::open(&a.root)?
         .namespace(&a.namespace)?
         .index(&a.index)?;
-    let mut config = ReaderConfig {
-        metadata_cache_bytes: a.metadata_cache_mib << 20,
-        disk_cache: a.disk_cache_dir.clone(),
+    let config = ReaderConfig {
+        cache: match &a.cache_dir {
+            Some(dir) => CacheConfig::with_disk(a.memory_mib << 20, dir, a.ssd_mib << 20),
+            None => CacheConfig::memory(a.memory_mib << 20),
+        },
         ..ReaderConfig::default()
     };
-    if let Some(mib) = a.block_cache_mib {
-        config.cache_bytes = mib << 20;
-    }
     // Measure startup of the cache, including recovery of its disk index, on a fresh process.
     let t = std::time::Instant::now();
-    if let Some(dir) = &a.segment_cache_dir {
-        config.segment_cache = Some(
-            SegmentCache::open(
-                dir,
-                a.ssd_mib << 20,
-                a.foyer_memory_mib << 20,
-                a.segment_max_mib << 20,
-            )
-            .await?,
-        );
-    }
+    config.cache.open().await?;
     let cache_open_ms = ms(t);
-    let cache = config.segment_cache.clone();
+    let cache = config.cache.clone();
     let t_reader = std::time::Instant::now();
     let (reader, open_io) = Reader::open_with_counts(&index, config).await?;
     let reader_open_ms = ms(t_reader);
     let open_ms = ms(t);
     let mut seen = reader.cache_stats();
     let open_cache = cache_json(&seen);
-    let settings = json!({"block_cache_mib": a.block_cache_mib, "metadata_cache_mib": a.metadata_cache_mib,
-        "ssd_mib": a.ssd_mib, "foyer_enabled": a.segment_cache_dir.is_some(), "foyer_memory_mib": a.foyer_memory_mib, "segment_max_mib": a.segment_max_mib});
+    let settings = json!({"memory_mib": a.memory_mib, "ssd_mib": a.ssd_mib,
+        "foyer_disk_enabled": a.cache_dir.is_some()});
     // Several queries in one process: each is timed on its own; the first is the reported one.
     if let Some(file) = &a.queries_file {
         let queries = super::data::load_queries(file)?;
@@ -128,9 +106,7 @@ async fn inner(a: &Args) -> crate::Result<Value> {
                 "cache": cache_delta(&now, &seen)}));
             seen = now;
         }
-        if let Some(cache) = cache {
-            cache.close().await?;
-        }
+        cache.close().await?;
         return Ok(json!({
             "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms,
             "open": io_json(&open_io),
@@ -156,9 +132,7 @@ async fn inner(a: &Args) -> crate::Result<Value> {
     };
     let query_ms = ms(t);
     let query_cache = cache_delta(&reader.cache_stats(), &seen);
-    if let Some(cache) = cache {
-        cache.close().await?;
-    }
+    cache.close().await?;
     Ok(json!({
         "ok": true, "open_ms": open_ms, "cache_open_ms": cache_open_ms, "reader_open_ms": reader_open_ms, "query_ms": query_ms,
         "open": io_json(&open_io), "query": io_json(&query_io),
