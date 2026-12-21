@@ -20,6 +20,13 @@ Retries: `retries_per_q` is the mean number of requests the store retried per qu
 counts the rows (steps), waves (qps) or queries (restart) in which any request was retried,
 and is blank for results written before retries were recorded. A nonzero value means the
 latencies include retry backoff.
+
+`--windows N` (step runs) adds a second table for a single-pass stream, one row per variant and
+window of N consecutive queries (steps) of pass 0, in file order: query p50/p90/p99, GETs and
+bytes per query, segment memory hits, disk hits and misses per query, and the segment block hit
+rate hits / (hits + misses) with hits = memory + disk. A `last_half` row per variant sums the
+second half of the stream (the settled hit rate). With several repeats, a window pools the
+repeats. The default output is unchanged.
 """
 import argparse
 import csv
@@ -156,6 +163,37 @@ def steps(run, name):
             }
 
 
+def windows(run, name, size):
+    """Per-window rows over pass 0 of a step run, and a last-half row per variant."""
+    for variant in run["variants"]:
+        mine = sorted((r for r in run["rows"] if r["variant"] == variant and r["pass"] == 0),
+                      key=lambda r: r["step"])
+        if not mine:
+            continue
+        last = max(r["step"] for r in mine)
+        groups = [(f"{i}", i * size + 1, min((i + 1) * size, last)) for i in range((last + size - 1) // size)]
+        groups.append(("last_half", last // 2 + 1, last))
+        for label, lo, hi in groups:
+            rows = [r for r in mine if lo <= r["step"] <= hi]
+            if not rows:
+                continue
+            n = len(rows)
+            q = [r["query"]["ms"] for r in rows]
+            c = cache_per_q([{"cache": r["cache"]} for r in rows if r.get("cache")], n)
+            seg = {k: c.get(f"seg_{k}_per_q", "") for k in ("memory", "disk", "misses")}
+            hit = ""
+            if all(v != "" for v in seg.values()) and sum(seg.values()):
+                hit = round((seg["memory"] + seg["disk"]) / (seg["memory"] + seg["disk"] + seg["misses"]), 4)
+            yield {
+                "file": name, "variant": variant, "window": label, "first_step": lo, "last_step": hi,
+                "n": n, "query_p50": pct(q, .5), "query_p90": pct(q, .9), "query_p99": pct(q, .99),
+                "query_gets_per_q": round(sum(r["query"]["gets"] for r in rows) / n, 3),
+                "query_bytes_per_q": round(sum(r["query"]["bytes"] for r in rows) / n),
+                "seg_memory_per_q": seg["memory"], "seg_disk_per_q": seg["disk"],
+                "seg_misses_per_q": seg["misses"], "seg_block_hit_rate": hit,
+            }
+
+
 def qps(run, name):
     for rate in run["rates"]:
         for variant in run["variants"]:
@@ -216,7 +254,11 @@ def emit(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+")
+    parser.add_argument("--windows", type=int, default=0, metavar="N",
+                        help="also print per-window rows over N consecutive queries of pass 0")
     args = parser.parse_args()
+    if args.windows < 0:
+        parser.error("--windows must be positive")
     by_kind = {}
     for path in args.files:
         with open(path) as f:
@@ -224,6 +266,8 @@ if __name__ == "__main__":
         if run.get("mode") not in KINDS:
             continue
         by_kind.setdefault(run["mode"], []).extend(KINDS[run["mode"]](run, path.rsplit("/", 1)[-1]))
+        if args.windows and run["mode"] == "steps":
+            by_kind.setdefault("windows", []).extend(windows(run, path.rsplit("/", 1)[-1], args.windows))
     for i, (kind, rows) in enumerate(by_kind.items()):
         if i:
             print()
