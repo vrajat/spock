@@ -2,6 +2,27 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 review, segment-cache-review@594fa81
+
+Lead review of `708cf17..594fa81`: the Foyer-only cache (`fa176f4`, two Foyer caches: segments and metadata) and read retry (`4f2f181`). No blockers. Read path ordering, in-flight dedup, the insert mutex and key immutability (segments, DVs, metadata files, manifests; `root.json` never cached) check out. Full suite and clippy pass on the merge.
+
+Important, to fix before the results are published:
+1. `scripts/bench/summarize-live.py` reads the old flat `cache` fields; the new `{segments, metadata}` shape breaks it.
+2. Retries are counted as requests but not reported; add `retries` to bench output and flag throttled rows. TRD still says throttling errors are counted apart.
+3. Hot path: a key `String` per block lookup and a copy of every single-block hit (the old path was zero-copy). Restore a zero-copy slice and a non-allocating key, and measure warm p50 against `56a7a48`.
+4. The decision's numbers were measured on `56a7a48` (32 MiB LRU in front of an 8 MiB Foyer memory tier), not on this design. The harness entry's run commands use removed flags (`--segment-max-mib`, `--metadata-cache-mib`, `--variants ram,file-disk`); treat them as superseded.
+5. Nothing stops two processes opening one cache dir; take a `flock`.
+6. Each disk-backed class allocates a 64 MiB buffer pool (128 MiB with two flushers' double buffers), outside the memory budget; the metadata class should get a smaller one. Document per-process overhead.
+7. Warm-mode copies are full-size per reader; the "served from the page cache" note is unverified and "one device file" is wrong (one file per partition).
+
+Minor: hit and miss counters double count in places and count gap blocks as misses; segment stats are per reader while metadata stats are per process; metadata lost Moka's request coalescing; `--cache-metadata-disk-mib` cannot be 0; `CacheConfig` clones share an opened cache even if sizes are changed; the insert mutex is taken in memory-only mode; old `.blk` files are not cleaned; `spock serve` closes the cache on SIGINT but not SIGTERM; TRD line on metadata sharing one Foyer and `how-it-works.md` diagram are stale; tests to strengthen (server dir reuse asserts nothing about GETs; no two-index sharing test; no crash test; retry under the block cache).
+
+Fixed from the review at `1c9c103`: Foyer hits bypassing RAM, fills on refresh, the fill budget, suffix re-downloads, the refresh test comparing different caches, two disk tiers.
+
+Running: W1M on real S3 from one m6gd.xlarge on-demand box in ap-south-1 (same type and region as the published runs), for `56a7a48` then `594fa81`: restart (1 and 8 segments), steps (8 and 1 segments, 32 MiB memory), QPS (12/48/192, 8 segments), write (8 segments). Scripts are in the session's job dir and on the box (`~/box-setup.sh`, `~/box-matrix.sh`, `~/box-all.sh`); results go to `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m/<sha>/`, indexes to `.../bench/cache-w1m/`. The box downloads the staged W1M copy from S3. `594fa81` does not report retries (item 2), so a throttled row there must be read from its log. The hot-path fix (item 3) needs a rerun of the new build.
+
+Next: route items 1 to 7 to engineers; summarize the box results; rerun the fixed build on the same box.
+
 ## 2026-12-21 decision, segment-cache-review@708cf17
 
 Foyer becomes Spock's only cache, in the shape SlateDB uses (`FoyerHybridCache`): Foyer's memory tier is the RAM cache and its disk tier is optional. The block cache keeps only its fetch logic (coalescing, in-flight dedup). The file-per-block disk tier, the block cache LRU and the Moka metadata cache are removed.
