@@ -2,6 +2,20 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 decision, segment-cache-review@708cf17
+
+Foyer becomes Spock's only cache, in the shape SlateDB uses (`FoyerHybridCache`): Foyer's memory tier is the RAM cache and its disk tier is optional. The block cache keeps only its fetch logic (coalescing, in-flight dedup). The file-per-block disk tier, the block cache LRU and the Moka metadata cache are removed.
+
+Why:
+- On W1M through the S3 proxy (`56a7a48`, release, 3 repeats), Foyer matched or beat the file tier everywhere measured. Static serving with a 32 MiB RAM cache, steady p50: 10.8 vs 13.1 ms (8 segments), 5.4 vs 9.0 ms (1 segment), both at 0 GETs. Restart with a populated cache: open 36 to 81 ms with 1 GET, against 111 to 231 ms and 4 to 11 GETs for the file tier.
+- The file tier has no size bound and does not cache Iceberg metadata.
+- The user does not want a home-grown cache. RisingWave and SlateDB both use Foyer 0.22.6. RisingWave patches Foyer to an unreleased commit for faster recovery; SlateDB documents silent write drops under default flusher and buffer sizes.
+- Cachey (s2) moved off Foyer to its own cache in 0.17.0 and keeps its disk cache ephemeral. Its 16 MiB pages do not fit Spock's small scattered reads, so it is not a candidate.
+
+Also in flight: retry with backoff for throttled reads (a 192 QPS sweep failed on MinIO's 429), sized Foyer flushers and buffers, a block-size marker, Foyer metrics including dropped writes.
+
+Pending evidence: QPS sweep, write sweep, and a Foyer run with no RAM tier, on `56a7a48` against MinIO with its request limit raised.
+
 ## 2026-12-21 review, site-minio-segment-cache-bench@1c9c103
 
 Manager review of the handoff below, before the rework. Tests: `cargo test --features bench,server --test cold` passed 11/11.
