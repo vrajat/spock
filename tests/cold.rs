@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::{Fixture, batch, doc, scored, write_segment};
 use spock::format::schema::Doc;
-use spock::index::SegmentCache;
+use spock::index::CacheConfig;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind, Store};
@@ -305,31 +305,70 @@ async fn a_failed_refresh_keeps_the_old_view() {
     assert!(!hits.hits.is_empty());
 }
 
-/// The disk tier serves a second reader that has an empty memory cache.
+/// The disk tier serves a second reader that has an empty memory tier.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_disk_cache_serves_a_new_reader() {
+async fn the_disk_tier_serves_a_new_reader() {
     let f = Fixture::build(&[200, 200], None).await;
     let store = f.index.store();
     let cache_dir = TempDir::new().unwrap();
     let config = || ReaderConfig {
-        disk_cache: Some(cache_dir.path().join("blocks")),
+        cache: CacheConfig::with_disk(8 << 20, cache_dir.path(), 32 << 20),
         ..ReaderConfig::default()
     };
     let req = SearchRequest::new("w1 w2 w5", 10);
 
-    let first = Reader::open(&f.index, config()).await.unwrap();
+    let first_config = config();
+    let first = Reader::open(&f.index, first_config.clone()).await.unwrap();
     let want = first.search(&req).await.unwrap();
-    assert!(first.cache_stats().fetched > 0);
-    assert_eq!(first.cache_stats().disk_hits, 0);
+    assert!(first.cache_stats().segments.misses > 0);
+    assert_eq!(first.cache_stats().segments.disk_hits, 0);
+    drop(first);
+    first_config.cache.close().await.unwrap();
 
-    let second = Reader::open(&f.index, config()).await.unwrap();
+    let second_config = config();
+    let second = Reader::open(&f.index, second_config.clone()).await.unwrap();
     let before = counts(store);
     let got = second.search(&req).await.unwrap();
     let delta = counts(store).since(&before);
     assert_eq!(scored(&got), scored(&want));
     assert_eq!(delta.total_requests(), 0, "{}", describe(&delta));
-    assert_eq!(second.cache_stats().fetched, 0);
-    assert!(second.cache_stats().disk_hits > 0);
+    assert_eq!(second.cache_stats().segments.misses, 0);
+    assert!(second.cache_stats().segments.disk_hits > 0);
+    drop(second);
+    second_config.cache.close().await.unwrap();
+}
+
+/// Without a directory the same cache runs memory-only: a repeated query reads nothing and no
+/// block comes from disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_only_cache_serves_a_repeated_query() {
+    let f = Fixture::build(&[200, 200], None).await;
+    let config = ReaderConfig {
+        cache: CacheConfig::memory(8 << 20),
+        ..ReaderConfig::default()
+    };
+    let reader = Reader::open(&f.index, config.clone()).await.unwrap();
+    let req = SearchRequest::new("w1 w2 w5", 10);
+    let (want, first) = reader.search_with_counts(&req).await.unwrap();
+    assert!(first.total_requests() > 0);
+    let (got, again) = reader.search_with_counts(&req).await.unwrap();
+    // The new doc changes the corpus statistics, so scores move slightly; the hits do not.
+    let ids = |r: &spock::query::search::SearchResult| {
+        r.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&got), ids(&want));
+    assert_eq!(again.total_requests(), 0, "{}", describe(&again));
+    let stats = reader.cache_stats();
+    assert!(stats.segments.memory_hits > 0 && stats.segments.misses > 0);
+    assert_eq!(stats.segments.disk_hits, 0);
+    assert_eq!(
+        (
+            stats.segments.dropped_writes_channel,
+            stats.segments.dropped_writes_buffer
+        ),
+        (0, 0)
+    );
+    config.cache.close().await.unwrap();
 }
 
 fn bytes_of(c: &Counts) -> u64 {
@@ -348,11 +387,9 @@ async fn a_restart_opens_with_one_get_and_queries_with_none() {
         .unwrap();
     let (expected, baseline_query) = baseline.search_with_counts(&query).await.unwrap();
     let disk = TempDir::new().unwrap();
-    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
-        .await
-        .unwrap();
+    let cache = CacheConfig::with_disk(512 << 10, disk.path(), 32 << 20);
     let config = ReaderConfig {
-        segment_cache: Some(cache.clone()),
+        cache: cache.clone(),
         ..ReaderConfig::default()
     };
     let (reader, _) = Reader::open_with_counts(&f.index, config).await.unwrap();
@@ -365,11 +402,9 @@ async fn a_restart_opens_with_one_get_and_queries_with_none() {
     drop(reader);
     cache.close().await.unwrap();
     drop(cache);
-    let reopened_cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
-        .await
-        .unwrap();
+    let reopened_cache = CacheConfig::with_disk(512 << 10, disk.path(), 32 << 20);
     let config = ReaderConfig {
-        segment_cache: Some(reopened_cache.clone()),
+        cache: reopened_cache.clone(),
         ..ReaderConfig::default()
     };
     let (reader, reopened) = Reader::open_with_counts(&f.index, config).await.unwrap();
@@ -389,24 +424,13 @@ async fn caches_follow_the_root_and_apply_each_snapshots_deletes() {
     let store = f.index.store();
     let disk = TempDir::new().unwrap();
     let config = ReaderConfig {
-        metadata_cache_bytes: 1 << 20,
-        segment_cache: Some(
-            SegmentCache::open(disk.path(), 32 << 20, 8 << 20, 4 << 20)
-                .await
-                .unwrap(),
-        ),
+        cache: CacheConfig::with_disk(8 << 20, disk.path(), 32 << 20),
         ..ReaderConfig::default()
     };
-    let reader = Reader::open(&f.index, config).await.unwrap();
-    let baseline = Reader::open(
-        &f.index,
-        ReaderConfig {
-            metadata_cache_bytes: 1 << 20,
-            ..ReaderConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let reader = Reader::open(&f.index, config.clone()).await.unwrap();
+    let baseline = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
     let pinned = reader.view();
     let id = f.segs[0].doc_ids.keys().next().unwrap();
     assert!(pinned.get(id).await.unwrap().is_some());
@@ -448,9 +472,8 @@ async fn caches_follow_the_root_and_apply_each_snapshots_deletes() {
         describe(&baseline_refresh),
         describe(&cached_refresh)
     );
-    // Both readers keep immutable metadata in RAM, so the new snapshot's objects are new to
-    // both: the SSD tier saves nothing on a first read, and its whole-segment fetch replaces
-    // a suffix read with one request.
+    // Both readers cache immutable metadata, so the new snapshot's objects are new to both:
+    // the disk tier saves nothing on a first read.
     assert!(cached_refresh.total_requests() <= baseline_refresh.total_requests());
     assert_eq!(reader.view().snapshot_id(), baseline.view().snapshot_id());
     assert_ne!(reader.view().snapshot_id(), pinned.snapshot_id());
@@ -458,6 +481,56 @@ async fn caches_follow_the_root_and_apply_each_snapshots_deletes() {
     assert!(reader.get("late-0").await.unwrap().is_some());
     assert!(pinned.get(id).await.unwrap().is_some());
     assert!(pinned.get("late-0").await.unwrap().is_none());
+    drop((reader, reopened));
+    config.cache.close().await.unwrap();
+}
+
+/// A new snapshot does not rewrite segments, so a refresh keeps every cached block and DV: the
+/// refreshed reader fetches only the new snapshot's metadata and the new segment's head, and a
+/// query that reads only old segments makes no request at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_after_an_append_fetches_only_the_new_snapshots_objects() {
+    let f = wide_fixture().await;
+    let store = f.index.store();
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let query = SearchRequest::new(WIDE_QUERY, 10);
+    let (want, _) = reader.search_with_counts(&query).await.unwrap();
+    let before_stats = reader.cache_stats();
+
+    let late = write_segment(&f.index, vec![doc("late", 0)]).await;
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .append(vec![late.file.clone()], &batch(10))
+        .await
+        .unwrap();
+    let before = counts(store);
+    assert!(reader.refresh().await.unwrap());
+    let refresh = counts(store).since(&before);
+    println!("refresh: {}", describe(&refresh));
+    // One range GET: the new segment's head. The DVs and old heads come from the cache.
+    assert_eq!(
+        refresh.requests(Kind::RangeGet),
+        1,
+        "{}",
+        describe(&refresh)
+    );
+    // The root, the new metadata file, its manifest list and the new manifest.
+    assert!(refresh.requests(Kind::Get) <= 4, "{}", describe(&refresh));
+
+    let (got, again) = reader.search_with_counts(&query).await.unwrap();
+    // The new doc changes the corpus statistics, so scores move slightly; the hits do not.
+    let ids = |r: &spock::query::search::SearchResult| {
+        r.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&got), ids(&want));
+    assert_eq!(again.total_requests(), 0, "{}", describe(&again));
+    let stats = reader.cache_stats();
+    assert_eq!(stats.segments.misses - before_stats.segments.misses, 1);
+    // Old metadata was read once and served from the metadata cache afterwards.
+    assert!(stats.metadata.memory_hits > before_stats.metadata.memory_hits);
 }
 
 /// Done when: a round makes at most one GET per segment touched on a fresh view's first
@@ -605,13 +678,13 @@ async fn blocks_of_a_large_segment_serve_a_second_reader_process() {
     let f = wide_fixture().await;
     let disk = TempDir::new().unwrap();
     let query = SearchRequest::new(WIDE_QUERY, 10);
-    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0);
-    let config = |cache: SegmentCache| ReaderConfig {
-        segment_cache: Some(cache),
+    let new_cache = || CacheConfig::with_disk(512 << 10, disk.path(), 32 << 20);
+    let config = |cache: CacheConfig| ReaderConfig {
+        cache,
         ..ReaderConfig::default()
     };
 
-    let cache = open_cache().await.unwrap();
+    let cache = new_cache();
     let (first, _) = Reader::open_with_counts(&f.index, config(cache.clone()))
         .await
         .unwrap();
@@ -621,7 +694,7 @@ async fn blocks_of_a_large_segment_serve_a_second_reader_process() {
     cache.close().await.unwrap();
     drop(cache);
 
-    let cache = open_cache().await.unwrap();
+    let cache = new_cache();
     let (second, open) = Reader::open_with_counts(&f.index, config(cache.clone()))
         .await
         .unwrap();
@@ -629,62 +702,46 @@ async fn blocks_of_a_large_segment_serve_a_second_reader_process() {
     let (got, warm) = second.search_with_counts(&query).await.unwrap();
     assert_eq!(scored(&got), scored(&expected));
     assert_eq!(warm.total_requests(), 0, "{}", describe(&warm));
-    assert_eq!(second.cache_stats().fetched, 0);
+    assert_eq!(second.cache_stats().segments.misses, 0);
     let stats = second.cache_stats();
-    assert!(stats.ssd_hits > 0);
-    assert_eq!(stats.ssd_hits, stats.ssd_memory_hits + stats.ssd_disk_hits);
+    assert!(stats.segments.disk_hits > 0);
     drop(second);
     cache.close().await.unwrap();
 }
 
-/// A block found on the SSD tier moves to the memory LRU: reading it again does no SSD lookup.
+/// A block found on the disk tier moves to the memory tier: reading it again is a memory hit.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ssd_hit_is_promoted_to_memory() {
+async fn a_disk_hit_is_promoted_to_memory() {
     let f = wide_fixture().await;
     let disk = TempDir::new().unwrap();
     let query = SearchRequest::new(WIDE_QUERY, 10);
-    let open_cache = || SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0);
-    let config = |cache: SegmentCache| ReaderConfig {
-        segment_cache: Some(cache),
+    let new_cache = || CacheConfig::with_disk(512 << 10, disk.path(), 32 << 20);
+    let config = |cache: CacheConfig| ReaderConfig {
+        cache,
         ..ReaderConfig::default()
     };
 
-    let cache = open_cache().await.unwrap();
+    let cache = new_cache();
     let first = Reader::open(&f.index, config(cache.clone())).await.unwrap();
     first.search(&query).await.unwrap();
     drop(first);
     cache.close().await.unwrap();
     drop(cache);
 
-    let cache = open_cache().await.unwrap();
+    let cache = new_cache();
     let reader = Reader::open(&f.index, config(cache.clone())).await.unwrap();
     reader.search(&query).await.unwrap();
     let after_first = reader.cache_stats();
-    assert!(after_first.ssd_hits > 0);
+    assert!(after_first.segments.disk_hits > 0);
     reader.search(&query).await.unwrap();
     let after_second = reader.cache_stats();
-    assert_eq!(after_second.ssd_hits, after_first.ssd_hits);
-    assert!(after_second.memory_hits > after_first.memory_hits);
-    assert_eq!(after_second.fetched, 0);
+    assert_eq!(
+        after_second.segments.disk_hits,
+        after_first.segments.disk_hits
+    );
+    assert!(after_second.segments.memory_hits > after_first.segments.memory_hits);
+    assert_eq!(after_second.segments.misses, 0);
     drop(reader);
-    cache.close().await.unwrap();
-}
-
-/// The block cache has one disk tier: a directory of block files or the SSD cache.
-#[tokio::test(flavor = "multi_thread")]
-async fn two_disk_tiers_are_rejected() {
-    let f = Fixture::build(&[10], None).await;
-    let disk = TempDir::new().unwrap();
-    let cache = SegmentCache::open(disk.path(), 32 << 20, 512 << 10, 0)
-        .await
-        .unwrap();
-    let config = ReaderConfig {
-        disk_cache: Some(disk.path().join("blocks")),
-        segment_cache: Some(cache.clone()),
-        ..ReaderConfig::default()
-    };
-    let err = Reader::open(&f.index, config).await.err().unwrap();
-    assert!(matches!(err, spock::Error::Invalid(_)), "{err}");
     cache.close().await.unwrap();
 }
 
@@ -705,10 +762,8 @@ async fn suffix_read_time() {
     for sequential in [false, true] {
         let disk = TempDir::new().unwrap();
         for pass in ["empty foyer", "populated foyer"] {
-            let cache = SegmentCache::open(disk.path(), 1 << 30, 8 << 20, 0)
-                .await
-                .unwrap();
-            let blocks = BlockCache::with_ssd(64 << 20, None, Some(cache.clone())).unwrap();
+            let cache = CacheConfig::with_disk(64 << 20, disk.path(), 1 << 30);
+            let blocks = BlockCache::new(cache.open().await.unwrap());
             let t = std::time::Instant::now();
             if sequential {
                 let mut at = range.start;

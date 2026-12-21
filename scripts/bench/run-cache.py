@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run livebench cache comparisons (ram, file-disk, foyer) against an S3 endpoint.
+"""Run livebench cache comparisons (memory, foyer: Foyer without and with a disk tier) against an S3 endpoint.
 
 The dataset is loaded once per segment count (`livebench --load-only`); the index URL is kept in
 `<out>/index-<segments>.url` and reused by later runs and later invocations. Write runs load a
@@ -8,7 +8,7 @@ fresh index each time, because they commit to it. Modes (pick one):
   --write-every N...  steps with commits (replays the staged change file; smoke uses synthetic edits)
   --restart           fresh processes with an empty and a populated cache directory
   (none)              read-only steps with first-pass and steady-state rows
-Options after `--` go to livebench (e.g. --block-cache-mib 32 --ssd-mib 4096 --repeats 3).
+Options after `--` go to livebench (e.g. --memory-mib 32 --ssd-mib 4096 --repeats 3).
 """
 import argparse
 import re
@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="Directory for raw JSON and index URLs")
     parser.add_argument("--segments", type=int, nargs="+", default=[8])
-    parser.add_argument("--variants", default="ram,file-disk,foyer")
+    parser.add_argument("--variants", default="memory,foyer")
     parser.add_argument("--repeats", type=int, default=3)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write-every", type=int, nargs="+")

@@ -74,7 +74,7 @@ Every task is done when, besides its own checks:
   - re-running a failed batch gives the same docs.
 
 ### P1.7 Cold-read path (built and reviewed together with P1.5)
-- **Does:** async warm-up rounds (terms, postings, docs); block cache (memory LRU plus optional disk dir); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
+- **Does:** async warm-up rounds (terms, postings, docs); block fetcher in front of one Foyer cache (memory tier plus optional disk tier); round accounting in the counters; follow root with `ArcSwap`, reusing open segments.
 - **Files:** `src/index/{directory,cache}.rs`, `src/query/search.rs`, `src/reader.rs`, `tests/cold.rs`.
 - **Done when** tests show that:
   - a fresh view's open plus first query take ≤ 5 + 3 rounds, and the sync search step makes no reads;
@@ -135,12 +135,12 @@ Every task is done when, besides its own checks:
   - an index outside the namespace returns 404;
   - `cargo build` without the feature pulls in no axum.
 - **Deferred from P1.2 (done):** `_doc` responses flatten `_source` the same way (`query::opensearch::flatten_source`; `_search` is done in P2.2).
-- **Deferred from P1.7 (done):** block-cache disk I/O and `SegmentReader::inverted_index` run on `spawn_blocking`, never on async workers.
+- **Deferred from P1.7 (done):** disk-cache lookups are async, and `SegmentReader::inverted_index` runs on `spawn_blocking`, never on async workers.
 - **Deferred from P2.4a (done, timer flush in the cache plus no parking in the server):** a read whose future is polled once and then parked (neither polled nor dropped) stalls other requests waiting on its coalesced blocks; make sure request handling never parks futures, or flush on a timer.
-- **Deferred from P2.4a (done, `BlockCache::housekeeping` at `serve` startup):** old-format disk-cache files (`hash-N.blk`, from before `BLOCK` was in the name) are never cleaned; add cache-dir housekeeping with the server's cache config.
+- **Deferred from P2.4a (superseded):** old-format disk-cache files were never cleaned. The file-per-block disk tier is gone; Foyer is the only cache, and a cache directory whose block size, capacity or layout differs from the marker file is wiped on open.
 - **Deferred from P2.3 review:**
   - Client compatibility, query parameters: accept `track_total_hits=true` (totals are always exact); reject `rest_total_hits_as_int`, `filter_path`, `scroll`, and `_source`, `_source_includes`, `_source_excludes` on `GET _doc` with 400 instead of ignoring them.
-  - Server memory: each opened index has its own block cache of `--cache-mib` and open indexes are never evicted; add a shared budget or LRU eviction of idle handles.
+  - Server memory: the server opens one Foyer cache of `--cache-mib` shared by all indexes, but open indexes are never evicted; add a shared budget or LRU eviction of idle handles.
   - Hardening: a request for a valid but missing index name costs one root GET each time; cache 404s for the refresh interval.
 
 ### P2.4 Bench harness

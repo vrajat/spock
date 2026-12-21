@@ -61,7 +61,7 @@ def head(run, name):
         "segments": run.get("start_segments"),
         "build": run.get("build_profile"),
         "commit": (run.get("git_commit") or "")[:10],
-        "block_mib": s.get("block_cache_mib"),
+        "block_mib": s.get("memory_mib"),
         "ssd_mib": s.get("ssd_mib"),
         "repeats": run.get("repeats"),
         "latency": run.get("latency_note"),

@@ -1,6 +1,7 @@
-//! Block cache for segment objects: a memory LRU with a byte budget, and underneath it at
-//! most one disk tier: a plain directory of block files, or a bounded [`SegmentCache`] (Foyer).
-//! Objects are immutable, so entries never go stale.
+//! The block fetcher in front of the Foyer cache ([`SegmentCache`]). A block read looks in
+//! Foyer (its memory tier, then its disk tier), then fetches what is missing from the store
+//! with coalesced range GETs and inserts the blocks into Foyer. Objects are immutable, so
+//! entries never go stale.
 //!
 //! Reads split into blocks of [`BLOCK`] bytes keyed by (object URL, block). Missing blocks of one
 //! object that are wanted together are fetched with one range GET per run: the reads of a
@@ -12,17 +13,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use lru::LruCache;
+use foyer::Source;
 use tantivy::directory::OwnedBytes;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::index::SegmentCache;
+use crate::index::{ClassStats, SegmentCache};
 use crate::storage::store::{capture_scope, in_scope};
 use crate::storage::{Counters, Store};
 use crate::{Error, Result};
@@ -39,7 +39,7 @@ pub const COALESCE_EXTRA: u64 = 256 << 10;
 type BlockKey = (Arc<str>, u64);
 
 /// What a fetch publishes for one block: bytes, or the error text.
-type Fetched = Option<std::result::Result<OwnedBytes, FetchError>>;
+type Fetched = Option<std::result::Result<Bytes, FetchError>>;
 
 /// A failed fetch as its waiters see it. A missing object stays `NotFound` so callers can
 /// tell a file the snapshot references but the store lacks from other I/O errors.
@@ -155,44 +155,26 @@ impl FlushJob {
                     return;
                 }
             };
-            // One copy of each block out of the run's buffer, into the RAM cache. The SSD tier
-            // gets its own copy: it must not keep the whole run buffer alive.
-            let blocks: Vec<(u64, OwnedBytes)> = run
+            // One copy of each block out of the run's buffer: Foyer must not keep the whole
+            // run buffer alive. Gap blocks are cached too: they were paid for. Foyer takes
+            // them first (a disk write is queued, not awaited), then the waiters are told.
+            let blocks: Vec<Bytes> = run
                 .clone()
                 .map(|id| {
                     let start = ((id - run.start) * BLOCK) as usize;
                     let end = (start + BLOCK as usize).min(bytes.len());
-                    (id, OwnedBytes::new(bytes[start..end].to_vec()))
+                    Bytes::copy_from_slice(&bytes[start..end])
                 })
                 .collect();
             drop(bytes);
-            // Gap blocks are cached too: they were paid for. Memory first, then the SSD tier
-            // (queued, not awaited) or the disk files on a blocking thread, then the waiters
-            // are told.
-            for (id, b) in &blocks {
-                cache.insert((url.clone(), *id), b.clone());
-                if let Some(ssd) = &cache.ssd {
-                    ssd.put_block(&url, size, *id, Bytes::copy_from_slice(b.as_slice()));
-                }
+            for (id, b) in run.clone().zip(&blocks) {
+                cache.cache.put_block(&url, size, id, b.clone());
             }
-            let blocks = if cache.disk.is_some() {
-                let (c, u) = (cache.clone(), url.clone());
-                crate::storage::spawn_blocking(move || {
-                    for (id, b) in &blocks {
-                        c.write_disk(&u, *id, b);
-                    }
-                    blocks
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                blocks
-            };
             cache
                 .fetched
                 .fetch_add(run.end - run.start, Ordering::Relaxed);
             for (id, tx) in &wanted {
-                if let Some((_, b)) = blocks.get((id - run.start) as usize) {
+                if let Some(b) = blocks.get((id - run.start) as usize) {
                     tx.send_replace(Some(Ok(b.clone())));
                 }
             }
@@ -214,38 +196,20 @@ impl Drop for FlushOnDrop {
     }
 }
 
-/// Counts of block lookups since the cache was made.
+/// Counters by cache class: `segments` (the reader's own block lookups, plus Foyer's dropped
+/// writes for the shared cache) and `metadata` (whole Iceberg objects, for the shared cache).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CacheStats {
-    pub memory_hits: u64,
-    pub disk_hits: u64,
-    /// Blocks found in the SSD [`SegmentCache`] and promoted to memory: the sum of
-    /// `ssd_memory_hits` and `ssd_disk_hits`.
-    pub ssd_hits: u64,
-    /// SSD-tier hits that Foyer served from its own memory tier.
-    pub ssd_memory_hits: u64,
-    /// SSD-tier hits that Foyer read from disk.
-    pub ssd_disk_hits: u64,
-    /// Blocks fetched from the store.
-    pub fetched: u64,
+    pub segments: ClassStats,
+    pub metadata: ClassStats,
 }
 
-struct Memory {
-    lru: LruCache<BlockKey, OwnedBytes>,
-    bytes: usize,
-}
-
-/// A block cache shared by every view of a reader.
+/// A block fetcher shared by every view of a reader.
 pub struct BlockCache {
-    memory: Mutex<Memory>,
-    budget: usize,
-    disk: Option<PathBuf>,
-    ssd: Option<SegmentCache>,
+    cache: SegmentCache,
     fetches: Mutex<Fetches>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
-    ssd_hits: AtomicU64,
-    ssd_memory_hits: AtomicU64,
     fetched: AtomicU64,
     generation: AtomicU64,
 }
@@ -253,75 +217,47 @@ pub struct BlockCache {
 impl std::fmt::Debug for BlockCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockCache")
-            .field("budget", &self.budget)
-            .field("disk", &self.disk)
-            .field("ssd", &self.ssd.is_some())
+            .field("disk", &self.cache.has_disk())
             .field("stats", &self.stats())
             .finish()
     }
 }
 
 impl BlockCache {
-    /// A cache of at most `budget` bytes in memory, plus `disk` if given (created if missing).
-    pub fn new(budget: usize, disk: Option<PathBuf>) -> Result<Arc<BlockCache>> {
-        Self::with_ssd(budget, disk, None)
-    }
-
-    /// [`BlockCache::new`] with a bounded SSD tier. A block read goes memory, then the SSD
-    /// tier, then the store; a block fetched from the store is written to the SSD tier, and
-    /// a block found there is promoted to memory. `disk` and `ssd` are two disk tiers: give
-    /// one of them.
-    pub fn with_ssd(
-        budget: usize,
-        disk: Option<PathBuf>,
-        ssd: Option<SegmentCache>,
-    ) -> Result<Arc<BlockCache>> {
-        if disk.is_some() && ssd.is_some() {
-            return Err(Error::Invalid(
-                "the block cache takes a disk directory or an SSD segment cache, not both".into(),
-            ));
-        }
-        if let Some(dir) = &disk {
-            std::fs::create_dir_all(dir)?;
-        }
-        Ok(Arc::new(BlockCache {
-            memory: Mutex::new(Memory {
-                lru: LruCache::unbounded(),
-                bytes: 0,
-            }),
-            budget,
-            disk,
-            ssd,
+    /// A fetcher in front of `cache`: a block read goes to Foyer's memory tier, then its disk
+    /// tier, then the store; a block fetched from the store is inserted into Foyer.
+    pub fn new(cache: SegmentCache) -> Arc<BlockCache> {
+        Arc::new(BlockCache {
+            cache,
             fetches: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
-            ssd_hits: AtomicU64::new(0),
-            ssd_memory_hits: AtomicU64::new(0),
             fetched: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-        }))
+        })
     }
 
     pub fn stats(&self) -> CacheStats {
+        let dropped = self.cache.dropped_writes();
         CacheStats {
-            memory_hits: self.memory_hits.load(Ordering::Relaxed),
-            disk_hits: self.disk_hits.load(Ordering::Relaxed),
-            ssd_hits: self.ssd_hits.load(Ordering::Relaxed),
-            ssd_memory_hits: self.ssd_memory_hits.load(Ordering::Relaxed),
-            ssd_disk_hits: self
-                .ssd_hits
-                .load(Ordering::Relaxed)
-                .saturating_sub(self.ssd_memory_hits.load(Ordering::Relaxed)),
-            fetched: self.fetched.load(Ordering::Relaxed),
+            segments: ClassStats {
+                memory_hits: self.memory_hits.load(Ordering::Relaxed),
+                disk_hits: self.disk_hits.load(Ordering::Relaxed),
+                misses: self.fetched.load(Ordering::Relaxed),
+                dropped_writes_channel: dropped.channel,
+                dropped_writes_buffer: dropped.buffer,
+            },
+            metadata: self.cache.metadata_stats(),
         }
     }
 
-    /// Bytes held in memory.
+    /// Bytes held by the segments cache's memory tier.
     pub fn memory_bytes(&self) -> usize {
-        self.memory.lock().unwrap().bytes
+        self.cache.memory_bytes()
     }
 
-    /// The bytes of `range` of the object `url` (of `size` bytes) if every block is cached.
+    /// The bytes of `range` of the object `url` (of `size` bytes) if Foyer's memory tier has
+    /// every block. Never waits for the disk tier or the store.
     pub fn get(&self, url: &Arc<str>, size: u64, range: Range<u64>) -> Option<OwnedBytes> {
         if range.is_empty() {
             return Some(OwnedBytes::empty());
@@ -330,7 +266,7 @@ impl BlockCache {
             return None;
         }
         let blocks: Option<Vec<_>> = blocks_of(&range)
-            .map(|b| self.block(url, size, b))
+            .map(|b| self.block_in_memory(url, size, b))
             .collect();
         blocks.map(|b| assemble(&b, &range))
     }
@@ -355,8 +291,8 @@ impl BlockCache {
             )));
         }
         let first = range.start / BLOCK;
-        let mut blocks: Vec<Option<OwnedBytes>> = blocks_of(&range)
-            .map(|b| self.block_in_memory(url, b))
+        let mut blocks: Vec<Option<Bytes>> = blocks_of(&range)
+            .map(|b| self.block_in_memory(url, size, b))
             .collect();
         if blocks.iter().any(Option::is_none) {
             let (waits, slot, armed) = self.register(store, url, key, size, first, &blocks);
@@ -395,7 +331,7 @@ impl BlockCache {
         key: &str,
         size: u64,
         first: u64,
-        blocks: &[Option<OwnedBytes>],
+        blocks: &[Option<Bytes>],
     ) -> Registered {
         let scope = capture_scope();
         let mut armed = None;
@@ -413,9 +349,8 @@ impl BlockCache {
                 continue;
             }
             // A fetch may have landed since the lookup: it caches before it leaves `inflight`.
-            if let Some(b) = self.memory.lock().unwrap().lru.get(&bk) {
-                self.memory_hits.fetch_add(1, Ordering::Relaxed);
-                waits.push((i, watch::channel(Some(Ok(b.clone()))).1));
+            if let Some(b) = self.block_in_memory(url, size, id) {
+                waits.push((i, watch::channel(Some(Ok(b))).1));
                 continue;
             }
             let (tx, rx) = watch::channel(None);
@@ -502,30 +437,16 @@ impl BlockCache {
             scope: scope.clone(),
         };
         let blocks: Vec<(u64, watch::Sender<Fetched>)> = blocks.into_iter().collect();
-        if self.disk.is_some() || self.ssd.is_some() {
+        if self.cache.has_disk() {
             // The disk lookup happens here, after the whole round has registered, so it cannot
-            // split the round. It never runs on an async worker.
+            // split the round, and it never blocks an async worker.
             rt.spawn(in_scope(scope, async move {
                 let (cache, url) = (job.cache.clone(), job.url.clone());
                 let size = job.size;
-                let mut found: Vec<Option<OwnedBytes>> = vec![None; blocks.len()];
-                if cache.disk.is_some() {
-                    let ids: Vec<u64> = blocks.iter().map(|(id, _)| *id).collect();
-                    let (c, u) = (cache.clone(), url.clone());
-                    found = crate::storage::spawn_blocking(move || {
-                        ids.iter()
-                            .map(|&id| c.block_on_disk(&u, size, id))
-                            .collect::<Vec<_>>()
-                    })
-                    .await
-                    .unwrap_or_else(|_| vec![None; blocks.len()]);
-                }
-                if let Some(ssd) = &cache.ssd {
-                    let lookups = blocks
-                        .iter()
-                        .map(|(id, _)| cache.block_on_ssd(ssd, &url, size, *id));
-                    found = futures::future::join_all(lookups).await;
-                }
+                let lookups = blocks
+                    .iter()
+                    .map(|(id, _)| cache.block_in_foyer(&url, size, *id));
+                let found = futures::future::join_all(lookups).await;
                 let mut missing = vec![];
                 for ((id, tx), b) in blocks.into_iter().zip(found) {
                     match b {
@@ -546,154 +467,35 @@ impl BlockCache {
         }
     }
 
-    /// A block from the SSD tier, promoted to memory, so the next read of it is a memory hit.
-    async fn block_on_ssd(
-        &self,
-        ssd: &SegmentCache,
-        url: &Arc<str>,
-        size: u64,
-        block: u64,
-    ) -> Option<OwnedBytes> {
+    /// A block from Foyer's memory or disk tier (a disk hit is promoted to memory by Foyer).
+    async fn block_in_foyer(&self, url: &Arc<str>, size: u64, block: u64) -> Option<Bytes> {
         let expected = BLOCK.min(size - block * BLOCK) as usize;
-        let (bytes, source) = ssd.block(url, size, block).await?;
+        let (bytes, source) = self.cache.block(url, size, block).await?;
         if bytes.len() != expected {
             return None;
         }
-        self.ssd_hits.fetch_add(1, Ordering::Relaxed);
-        if source == foyer::Source::Memory {
-            self.ssd_memory_hits.fetch_add(1, Ordering::Relaxed);
+        let hits = match source {
+            Source::Memory => &self.memory_hits,
+            _ => &self.disk_hits,
+        };
+        hits.fetch_add(1, Ordering::Relaxed);
+        Some(bytes)
+    }
+
+    /// A block from Foyer's memory tier.
+    fn block_in_memory(&self, url: &Arc<str>, size: u64, block: u64) -> Option<Bytes> {
+        let expected = BLOCK.min(size - block * BLOCK) as usize;
+        let bytes = self.cache.block_in_memory(url, size, block)?;
+        if bytes.len() != expected {
+            return None;
         }
-        let b = OwnedBytes::new(bytes.to_vec());
-        self.insert((url.clone(), block), b.clone());
-        Some(b)
-    }
-
-    /// A block from memory, else from disk (then promoted to memory). Blocks on the disk read:
-    /// async code uses [`BlockCache::read`].
-    fn block(&self, url: &Arc<str>, size: u64, block: u64) -> Option<OwnedBytes> {
-        self.block_in_memory(url, block)
-            .or_else(|| self.block_on_disk(url, size, block))
-    }
-
-    fn block_in_memory(&self, url: &Arc<str>, block: u64) -> Option<OwnedBytes> {
-        let key = (url.clone(), block);
-        let b = self.memory.lock().unwrap().lru.get(&key).cloned()?;
         self.memory_hits.fetch_add(1, Ordering::Relaxed);
-        Some(b)
-    }
-
-    /// A block from the disk tier, promoted to memory. Blocking I/O.
-    fn block_on_disk(&self, url: &Arc<str>, size: u64, block: u64) -> Option<OwnedBytes> {
-        let key = (url.clone(), block);
-        let expected = BLOCK.min(size - block * BLOCK) as usize;
-        let bytes = std::fs::read(self.disk_path(url, block)?).ok()?;
-        if bytes.len() != expected {
-            return None;
-        }
-        self.disk_hits.fetch_add(1, Ordering::Relaxed);
-        let b = OwnedBytes::new(bytes);
-        self.insert(key, b.clone());
-        Some(b)
-    }
-
-    /// Writes a block to the disk directory, if there is one. Blocking I/O. A failed write is
-    /// ignored: the cache is an optimization.
-    fn write_disk(&self, url: &Arc<str>, block: u64, bytes: &OwnedBytes) {
-        if let Some(path) = self.disk_path(url, block) {
-            let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-            if std::fs::write(&tmp, bytes.as_slice()).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-
-    /// Removes the files in `dir` that are cache files of an older layout or leftovers of a
-    /// crashed write: `<hash>-<N>.blk` (before the block size was in the name),
-    /// `<hash>-<size>-<N>.blk` with another block size, and `*.tmp-*` files older than an hour. Files of the
-    /// current layout and files that are not cache files at all stay. Returns the number
-    /// removed. Blocking I/O; call it before the cache is used, from a blocking thread.
-    pub fn housekeeping(dir: &std::path::Path) -> io::Result<usize> {
-        let mut removed = 0;
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // A temporary file may belong to a write that is running in another process.
-            let old_enough = || {
-                !name.contains(".tmp-")
-                    || entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > TMP_GRACE)
-            };
-            if entry.file_type()?.is_file()
-                && is_stale_cache_file(name)
-                && old_enough()
-                && std::fs::remove_file(entry.path()).is_ok()
-            {
-                removed += 1;
-            }
-        }
-        Ok(removed)
-    }
-
-    fn insert(&self, key: BlockKey, bytes: OwnedBytes) {
-        let mut m = self.memory.lock().unwrap();
-        m.bytes += bytes.len();
-        if let Some(old) = m.lru.put(key, bytes) {
-            m.bytes -= old.len();
-        }
-        while m.bytes > self.budget {
-            match m.lru.pop_lru() {
-                Some((_, b)) => m.bytes -= b.len(),
-                None => break,
-            }
-        }
-    }
-
-    fn disk_path(&self, url: &str, block: u64) -> Option<PathBuf> {
-        let dir = self.disk.as_ref()?;
-        Some(dir.join(format!("{:016x}-{BLOCK}-{block}.blk", fnv1a(url))))
+        Some(bytes)
     }
 }
 
 /// How long a registered block waits for its read to flush it before the timer does.
 pub const FLUSH_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Age after which a temporary cache file is a leftover.
-const TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// A file name that an older layout wrote, or a temporary file of a write that did not finish.
-fn is_stale_cache_file(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let is_hash = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if let Some((stem, tmp)) = name.split_once(".tmp-") {
-        let mut parts = stem.split('-');
-        let (hash, a, b) = (parts.next(), parts.next(), parts.next());
-        return !tmp.is_empty() && hash.is_some_and(is_hash) && a.is_some_and(digits) && {
-            b.is_none_or(digits) && parts.next().is_none()
-        };
-    }
-    let Some(stem) = name.strip_suffix(".blk") else {
-        return false;
-    };
-    let parts: Vec<&str> = stem.split('-').collect();
-    match parts.as_slice() {
-        [hash, n] => is_hash(hash) && digits(n),
-        [hash, size, n] => is_hash(hash) && digits(size) && digits(n) && *size != BLOCK.to_string(),
-        _ => false,
-    }
-}
-
-/// FNV-1a: a fixed hash, so disk entries keep their names across runs.
-fn fnv1a(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
 
 /// Groups the sorted block ids into runs, one GET each, as slices of `ids`. Runs are joined
 /// across the smallest gaps first while the gap bytes of all joins stay within
@@ -737,17 +539,17 @@ fn blocks_of(range: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
 }
 
 /// The bytes of `range` from the consecutive blocks that cover it.
-fn assemble(blocks: &[OwnedBytes], range: &Range<u64>) -> OwnedBytes {
+fn assemble(blocks: &[Bytes], range: &Range<u64>) -> OwnedBytes {
     let skip = (range.start % BLOCK) as usize;
     let len = (range.end - range.start) as usize;
     if let [one] = blocks {
-        return one.slice(skip..skip + len);
+        return OwnedBytes::new(one[skip..skip + len].to_vec());
     }
     let mut out = Vec::with_capacity(len);
     for b in blocks {
         let take = (len - out.len()).min(b.len() - if out.is_empty() { skip } else { 0 });
         let from = if out.is_empty() { skip } else { 0 };
-        out.extend_from_slice(&b.as_slice()[from..from + take]);
+        out.extend_from_slice(&b[from..from + take]);
     }
     OwnedBytes::new(out)
 }

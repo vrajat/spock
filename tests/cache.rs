@@ -1,7 +1,9 @@
-//! The block cache over a real local store: block splitting, coalescing, eviction and disk.
+//! The block fetcher over a real local store: block splitting, coalescing, eviction and disk.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use spock::index::CacheConfig;
 use spock::index::cache::{BLOCK, BlockCache, COALESCE_EXTRA, plan_runs};
 use spock::storage::{Kind, Store};
 use tempfile::TempDir;
@@ -23,12 +25,23 @@ fn range_gets(store: &Store) -> u64 {
     store.counters().snapshot().requests(Kind::RangeGet)
 }
 
+/// A cache of `memory` bytes, with a 32 MiB disk tier in `disk` if given. Close the config's
+/// cache before another one opens the same directory.
+async fn cache_with(memory: usize, disk: Option<&Path>) -> (CacheConfig, Arc<BlockCache>) {
+    let config = match disk {
+        Some(dir) => CacheConfig::with_disk(memory, dir, 32 << 20),
+        None => CacheConfig::memory(memory),
+    };
+    let cache = BlockCache::new(config.open().await.unwrap());
+    (config, cache)
+}
+
 #[tokio::test]
 async fn reads_split_into_blocks_and_coalesce_misses() {
     let dir = TempDir::new().unwrap();
     let size = 5 * BLOCK + 123;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, None).unwrap();
+    let (_config, cache) = cache_with(64 << 20, None).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
     // A read across three blocks is one range GET; the bytes are right.
@@ -85,14 +98,16 @@ async fn the_memory_budget_evicts_the_least_recently_used_block() {
     let dir = TempDir::new().unwrap();
     let size = 6 * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(2 * BLOCK as usize, None).unwrap();
+    // Foyer weighs an entry as its key plus its value: room for two blocks and their keys.
+    let budget = 2 * BLOCK as usize + 1024;
+    let (_config, cache) = cache_with(budget, None).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
     let block = |i: u64| i * BLOCK..(i + 1) * BLOCK;
 
     for i in 0..3 {
         cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
     }
-    assert!(cache.memory_bytes() <= 2 * BLOCK as usize);
+    assert!(cache.memory_bytes() <= budget);
     // Blocks 1 and 2 stay; block 0 was evicted.
     assert!(cache.get(&url, size, block(0)).is_none());
     assert!(cache.get(&url, size, block(1)).is_some());
@@ -101,10 +116,10 @@ async fn the_memory_budget_evicts_the_least_recently_used_block() {
     assert!(cache.get(&url, size, block(2)).is_none());
     assert!(cache.get(&url, size, block(1)).is_some());
     assert!(cache.get(&url, size, block(3)).is_some());
-    assert!(cache.memory_bytes() <= 2 * BLOCK as usize);
+    assert!(cache.memory_bytes() <= budget);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_disk_tier_survives_a_new_cache() {
     let dir = TempDir::new().unwrap();
     let disk = TempDir::new().unwrap();
@@ -112,34 +127,28 @@ async fn the_disk_tier_survives_a_new_cache() {
     let store = store_with_object(&dir, size);
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
-    let first = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+    let (config, first) = cache_with(8 << 20, Some(disk.path())).await;
     first.read(&store, &url, KEY, size, 0..size).await.unwrap();
-    assert_eq!(first.stats().fetched, 3);
+    assert_eq!(first.stats().segments.misses, 3);
+    config.close().await.unwrap();
 
     let before = range_gets(&store);
-    let second = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+    let (config, second) = cache_with(8 << 20, Some(disk.path())).await;
     let got = second
         .read(&store, &url, KEY, size, 10..size - 10)
         .await
         .unwrap();
     assert_eq!(got.as_slice(), expected(10..size - 10));
     assert_eq!(range_gets(&store), before);
-    assert_eq!(second.stats().disk_hits, 3);
-    assert_eq!(second.stats().fetched, 0);
+    assert_eq!(second.stats().segments.disk_hits, 3);
+    assert_eq!(second.stats().segments.misses, 0);
 
-    // A damaged block file is ignored and fetched again.
-    for e in std::fs::read_dir(disk.path()).unwrap() {
-        std::fs::write(e.unwrap().path(), b"short").unwrap();
-    }
-    let third = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
-    let got = third.read(&store, &url, KEY, size, 0..size).await.unwrap();
-    assert_eq!(got.as_slice(), expected(0..size));
-    assert_eq!(third.stats().fetched, 3);
+    config.close().await.unwrap();
 }
 
 /// Reads issued together merge while their gaps fit the extra-bytes budget, so a round makes one
 /// GET per run; a block that two reads want is fetched once.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_reads_merge_across_small_gaps_and_share_blocks() {
     merge_across_small_gaps(false).await;
     merge_across_small_gaps(true).await;
@@ -152,7 +161,7 @@ async fn merge_across_small_gaps(disk: bool) {
     let (a, b, c) = (1, 1 + 1 + gap, 1 + 1 + gap + 1 + gap + 1);
     let size = (c + 3) * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, disk.then(|| disk_dir.path().to_path_buf())).unwrap();
+    let (_config, cache) = cache_with(64 << 20, disk.then(|| disk_dir.path())).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
     let block = |i: u64| i * BLOCK + 3..i * BLOCK + 9;
 
@@ -204,7 +213,7 @@ fn plan_runs_joins_within_the_gap_budget_and_splits_at_the_largest_gaps() {
 
 /// A read that is polled once and then parked (neither polled nor dropped) has registered
 /// blocks that other reads wait on; the timer flush fetches them, so those reads finish.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_parked_read_cannot_stall_another() {
     parked_read(false).await;
     parked_read(true).await;
@@ -215,7 +224,7 @@ async fn parked_read(disk: bool) {
     let disk_dir = TempDir::new().unwrap();
     let size = 4 * BLOCK;
     let store = store_with_object(&dir, size);
-    let cache = BlockCache::new(1 << 30, disk.then(|| disk_dir.path().to_path_buf())).unwrap();
+    let (_config, cache) = cache_with(64 << 20, disk.then(|| disk_dir.path())).await;
     let url: Arc<str> = Arc::from(store.url_of(KEY));
 
     let r = BLOCK / 2..2 * BLOCK;
@@ -250,7 +259,7 @@ async fn round_of_distinct_blocks() {
 
     for iteration in 0..20 {
         let _ = std::fs::remove_dir_all(disk.path());
-        let cache = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+        let (config, cache) = cache_with(64 << 20, Some(disk.path())).await;
         let before = range_gets(&store);
         let reads = (0..32).map(|i| {
             let (cache, store, url) = (cache.clone(), store.clone(), url.clone());
@@ -263,7 +272,8 @@ async fn round_of_distinct_blocks() {
         assert_eq!(range_gets(&store), before + 1, "iteration {iteration}");
 
         // A second cache over the same directory serves the same round from disk.
-        let second = BlockCache::new(1 << 30, Some(disk.path().to_path_buf())).unwrap();
+        config.close().await.unwrap();
+        let (config, second) = cache_with(64 << 20, Some(disk.path())).await;
         let before = range_gets(&store);
         let reads = (0..32).map(|i| {
             let (cache, store, url) = (second.clone(), store.clone(), url.clone());
@@ -274,7 +284,8 @@ async fn round_of_distinct_blocks() {
             assert_eq!(g.as_slice(), expected(block(i as u64)));
         }
         assert_eq!(range_gets(&store), before, "iteration {iteration}");
-        assert_eq!(second.stats().fetched, 0);
+        assert_eq!(second.stats().segments.misses, 0);
+        config.close().await.unwrap();
     }
 }
 
@@ -286,33 +297,4 @@ async fn a_round_with_a_disk_tier_is_one_get_on_a_multi_thread_runtime() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_round_with_a_disk_tier_is_one_get_on_a_current_thread_runtime() {
     round_of_distinct_blocks().await;
-}
-
-/// Housekeeping removes the files of older layouts and leftover temp files, and nothing else.
-#[test]
-fn housekeeping_removes_only_stale_cache_files() {
-    let dir = TempDir::new().unwrap();
-    let current = format!("00000000000000ff-{BLOCK}-7.blk");
-    let stale = [
-        "00000000000000ff-7.blk".to_string(),
-        "00000000000000ff-65536-7.blk".to_string(),
-    ];
-    let keep = [
-        current.clone(),
-        "notes.txt".to_string(),
-        "short-7.blk".to_string(),
-        // A recent temp file may belong to a write in progress.
-        format!("00000000000000ff-{BLOCK}-7.tmp-abc"),
-    ];
-    for n in stale.iter().chain(&keep) {
-        std::fs::write(dir.path().join(n), b"x").unwrap();
-    }
-    std::fs::create_dir(dir.path().join("00000000000000ff-9.blk.d")).unwrap();
-    assert_eq!(BlockCache::housekeeping(dir.path()).unwrap(), stale.len());
-    for n in &stale {
-        assert!(!dir.path().join(n).exists(), "{n}");
-    }
-    for n in &keep {
-        assert!(dir.path().join(n).exists(), "{n}");
-    }
 }

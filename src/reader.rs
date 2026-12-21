@@ -4,7 +4,6 @@
 //! [`Reader`] swaps its current view with `ArcSwap`; a request in flight keeps its view.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,9 +22,9 @@ use crate::format::schema::{
     self, ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
-use crate::index::SegmentCache;
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
+use crate::index::{CacheConfig, SegmentCache};
 use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
 use crate::query::search::{Hit, SearchRequest, SearchResult, SnapshotSearcher};
@@ -38,17 +37,11 @@ use crate::{Error, Result};
 pub struct ReaderConfig {
     /// Bytes of the first suffix read of a segment file; a longer suffix costs a second read.
     pub first_read: u64,
-    /// Memory budget of the block cache.
-    pub cache_bytes: usize,
-    /// Directory of block files for the block cache's disk tier, if any. It cannot be set
-    /// together with `segment_cache`: they are two choices for the same tier.
-    pub disk_cache: Option<PathBuf>,
-    /// Memory budget for immutable Iceberg metadata. Zero disables the Moka tier.
-    pub metadata_cache_bytes: usize,
-    /// Optional bounded SSD tier under the block cache. It holds blocks of segments of any
-    /// size, plus immutable Iceberg metadata and deletion vectors. A segment's suffix is read
-    /// through the same block cache.
-    pub segment_cache: Option<SegmentCache>,
+    /// The one cache: a Foyer hybrid cache whose memory tier is the RAM cache and whose
+    /// optional disk tier is the SSD cache. It holds segment blocks (a segment's suffix is
+    /// read through it), immutable Iceberg metadata and deletion vectors. Clones of the
+    /// config, and so every reader and server index built from them, share one opened cache.
+    pub cache: CacheConfig,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
 }
@@ -57,10 +50,7 @@ impl Default for ReaderConfig {
     fn default() -> Self {
         ReaderConfig {
             first_read: DEFAULT_FIRST_READ,
-            cache_bytes: 256 << 20,
-            disk_cache: None,
-            metadata_cache_bytes: 0,
-            segment_cache: None,
+            cache: CacheConfig::default(),
             reload_secs: 10,
         }
     }
@@ -79,6 +69,7 @@ struct Shared {
     catalog: SpockCatalog,
     index: IndexRef,
     config: ReaderConfig,
+    foyer: SegmentCache,
     cache: Arc<BlockCache>,
     segments: Mutex<HashMap<String, Arc<OpenSegment>>>,
     dvs: Mutex<HashMap<DvKey, Arc<RoaringTreemap>>>,
@@ -198,26 +189,15 @@ pub struct Reader {
 impl Reader {
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
-        if config.disk_cache.is_some() && config.segment_cache.is_some() {
-            return Err(Error::Invalid(
-                "disk_cache and segment_cache are both disk tiers of the block cache; set one"
-                    .into(),
-            ));
-        }
-        let catalog = SpockCatalog::for_reader(
-            Root::from_store(index.store().clone()),
-            config.metadata_cache_bytes,
-            config.segment_cache.clone(),
-        );
-        let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
-        let ssd = config.segment_cache.clone();
-        let cache = crate::storage::spawn_blocking(move || BlockCache::with_ssd(bytes, disk, ssd))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e)))??;
+        let foyer = config.cache.open().await?;
+        let catalog =
+            SpockCatalog::for_reader(Root::from_store(index.store().clone()), foyer.clone());
+        let cache = BlockCache::new(foyer.clone());
         let shared = Arc::new(Shared {
             catalog,
             index: index.clone(),
             config,
+            foyer,
             cache,
             segments: Mutex::default(),
             dvs: Mutex::default(),
@@ -508,8 +488,7 @@ impl Shared {
             .suffix_start
             .map_or(self.config.first_read, |s| size.saturating_sub(s))
             .min(size);
-        // Every variant reads the head through the block cache, so the suffix blocks are
-        // cached the same way with or without the SSD tier.
+        // The head is read through the block cache, so its blocks are cached like any other.
         let read = |r: std::ops::Range<u64>| {
             let (cache, url, key) = (self.cache.clone(), url.clone(), key.clone());
             async move {
@@ -529,15 +508,11 @@ impl Shared {
     }
 
     async fn read_dv(&self, k: &DvKey) -> Result<RoaringTreemap> {
-        let Some(cache) = &self.config.segment_cache else {
-            return dv::read(self.index.store(), &k.path, k.offset, k.len)
-                .await
-                .map_err(missing);
-        };
+        let cache = &self.foyer;
         let size = u64::try_from(k.len)
             .map_err(|_| Error::Invalid("negative deletion vector length".into()))?;
         let key = format!("dv:{}:{}", k.offset, k.path);
-        if size <= cache.disk_bytes()
+        if size <= cache.capacity()
             && let Some(bytes) = cache.read(&key, size, 0..size).await
         {
             return dv::decode(&bytes);
@@ -546,7 +521,7 @@ impl Shared {
             .await
             .map_err(missing)?;
         let deleted = dv::decode(&bytes)?;
-        if size <= cache.disk_bytes() {
+        if size <= cache.capacity() {
             cache.insert(&key, &bytes);
         }
         Ok(deleted)
@@ -586,7 +561,10 @@ impl Shared {
         Ok(Some(searcher))
     }
 
-    /// Drops open segments and DVs that no view holds any more.
+    /// Drops open segments and DVs that no view holds any more. This forgets the in-memory
+    /// handles only: the cache entries stay, keyed by the immutable object, because a new
+    /// snapshot does not rewrite segments and the next snapshot reads the same ones. Nothing
+    /// removes cache entries because a snapshot appeared; Foyer evicts by its own budget.
     fn prune(&self) {
         self.segments
             .lock()

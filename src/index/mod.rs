@@ -4,4 +4,4 @@ pub mod cache;
 pub mod directory;
 mod segment_cache;
 
-pub use segment_cache::SegmentCache;
+pub use segment_cache::{CacheConfig, ClassStats, DroppedWrites, SegmentCache};
