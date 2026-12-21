@@ -2,6 +2,14 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 workloads, segment-cache-review@7440bc1
+
+The replayed luceneutil passes only measure a fully warm cache. Two candidate realistic workloads were checked.
+
+Natural Questions (`7440bc1`): `scripts/bench/nq-queries.py` turns NQ-open questions into `match`-style OR queries on `body` (lowercased words, no stop-word removal); the first 10,000 are 9,996 distinct, median 8 terms, dominated by common words. `summarize-live.py --windows N` reports latency, GETs and block hit rate per window of a single pass. No Rust change: `livebench --queries 0 --passes 1 --repeats 1` runs the file once in order. Box run started 13:48 UTC (tmux `nq`, `~/box-nq.sh`, log `~/nq.log`): 8 segments, 256 MiB memory, disk tier 256 MiB (paired with no disk tier), 1 GiB and 4 GiB, then the ignored test `open_time_by_disk_size` on NVMe. Results: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m-nq/f1dc8fa/`.
+
+OpenSearch Benchmark `pmc` (engineer trial with OSB 2.5.0 against `spock serve` on 1,000 sampled PMC docs, file:// root; scratch in the job tmp dir, nothing in the repo): it does not run stock. OSB aborts on `GET /_cluster/health` and `/_cat/indices` (404) and on `GET /` (needs version >= 1.0.0 and `build_hash`). With `--include-tasks="type:search" --test-mode` it does not create indexes or download the corpus. Of pmc's search operations Spock answers `match_all` and `match_phrase`; `term` on `body`, `sort`, the monthly `date_histogram` and `scroll` are refused. The pmc mix is 3 fixed query bodies run hundreds of times each, so it is no use for the cache question. Smallest path to use OSB at all: a version block and `_cluster/health` in `spock serve` (about 15 lines) plus a custom OSB workload of match, match_phrase and match_all fed from a query file. Not pursued now.
+
 ## 2026-12-21 results and review, segment-cache-review@f1dc8fa
 
 Real-S3 box run, `f1dc8fa` (variants `memory`, `foyer`) against `56a7a48` (`ram`, `file-disk`, `foyer`). m6gd.xlarge on-demand, ap-south-1, W1M, release, disk tier on instance-store NVMe, `--ssd-mib 4096`. All runs passed: 0 retries, 0 throttled, 0 dropped writes. Raw JSON and logs: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m/<sha>/`. The public summary is `website/data/cache-w1m-s3.json` (from `website/scripts/cache_extract.py`), shown on `website/docs/benchmarks/segment-cache.md`. `594fa81` was dropped from the run.
