@@ -31,6 +31,8 @@ def main(src):
     for segs in (1, 8):
         for r in rows(src / f"steps-{segs}seg-b32.json"):
             data["commit"] = r["commit"][:7]
+            if r["variant"] != "foyer":
+                continue
             data["steps"].setdefault(str(segs), []).append({
                 "variant": r["variant"], "phase": r["phase"], "n": int(r["n"]),
                 **{k: num(r, f"query_{k}") for k in PCT},
@@ -47,6 +49,8 @@ def main(src):
                 "first_query_gets": int(float(r["first_query_gets"])),
             })
     for r in rows(src / "qps-8seg-b32.json"):
+        if r["variant"] != "foyer":
+            continue
         data["qps"].append({
             "variant": r["variant"], "offered": int(float(r["offered_qps"])), "phase": r["phase"],
             "achieved": num(r, "achieved_qps"), "distinct_queries": int(float(r["distinct_queries"])),
@@ -57,6 +61,8 @@ def main(src):
     for row in w["rows"]:
         by_variant.setdefault(row.get("variant", "all"), []).append(row)
     for variant, rs in by_variant.items():
+        if variant != "foyer":
+            continue
         commit = [r["refresh"] for r in rs if r.get("committed")]
         poll = [r["refresh"] for r in rs if not r.get("committed")]
         data["refresh"][variant] = {

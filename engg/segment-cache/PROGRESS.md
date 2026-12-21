@@ -17,6 +17,8 @@ Results (lead review recomputed from the JSON):
 
 Superseded: in the decision entry at `708cf17`, "Restart with a populated cache: open 36 to 81 ms with 1 GET, against 111 to 231 ms" was measured through the proxy and does not hold on real S3.
 
+The 32 MiB memory tier in steps and QPS was chosen to force reads to the disk tier. Its memory-only rows are not a valid comparison against a disk tier and are not published; a fair one needs a memory tier sized to the working set.
+
 Docs: cache.md wording fixed (warm 0 GETs only with a disk tier holding the working set; per-reader in-flight dedupe). segment-cache.md publishes the supported results and lists what is not measured.
 
 Next:

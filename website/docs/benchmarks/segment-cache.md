@@ -2,26 +2,16 @@
 
 How the cache works is on [How it works: Cache](../how-it-works/cache.md). This page is what it does on W1M on S3.
 
-- A warm reader answers in 2.6 ms at p50 on 1 segment and 4.7 ms on 8, with no GETs. With only 32 MiB of RAM to cache in, the same reader takes 80 and 95 ms and makes 11 and 29 GETs per query.
-- At 192 queries per second the p50 stays at 5.5 ms and the p99 at 21 ms, against 96 and 219 ms with RAM only. S3 did not throttle and no request was retried.
+- A warm reader answers in 2.6 ms at p50 on 1 segment and 4.7 ms on 8, with no GETs. Filling the cache, the first pass takes 73 and 69 ms and makes 9 and 19 GETs per query.
+- At 192 queries per second the p50 stays at 5.5 ms and the p99 at 21 ms. S3 did not throttle and no request was retried.
 - A commit costs a reader about 135 ms and 8 GETs to pick up. When nothing changed, the check costs 23 ms and 1 GET.
 - A reader restarted on a filled cache opens with 1 GET and answers a query it has seen in 7 ms. Opening the cache itself takes about 180 ms, so the restart is slower than one with no disk cache. I have not explained that yet.
 
-All runs are on real S3 from one m6gd.xlarge box (arm64, 4 vCPU) in the bucket's region, release build `f1dc8fa`, with the disk tier on the box's local NVMe. The cache has a 32 MiB memory tier and a 4 GiB disk tier, except the restart runs, which use the default 256 MiB memory tier. "RAM only" is the same cache with no disk tier. The index is W1M split into 1 or 8 segments.
+All runs are on real S3 from one m6gd.xlarge box (arm64, 4 vCPU) in the bucket's region, release build `f1dc8fa`, with the disk tier on the box's local NVMe. The disk tier is 4 GiB. The index is W1M split into 1 or 8 segments.
 
 ## Warm queries
 
-500 queries, 3 passes, repeated 3 times. The chart is the passes after the first: 3,000 queries per row. Across the 3 repeats the p50 moved by less than 2%.
-
---8<-- "snippets/charts/cache-steady.html"
-
-RAM only does not get faster after the first pass. 32 MiB holds too little of the working set, so the cache keeps evicting blocks it needs again. With the disk tier, everything the queries touch stays local.
-
-Going from 1 to 8 segments almost doubles the warm p50, with no GETs in either case. Tantivy searches each segment separately, so a query does every term lookup once per segment. That cost is CPU, and merging removes it.
-
-## Filling the cache
-
-The first pass of the same queries, on an empty cache:
+500 queries, 3 passes, repeated 3 times. The first pass starts on an empty cache. The passes after it are 3,000 queries per row, and across the 3 repeats their p50 moved by less than 2%.
 
 --8<-- "snippets/charts/cache-fill.html"
 
@@ -31,13 +21,15 @@ The first pass of the same queries, on an empty cache:
 | KiB per query, first pass | 337 | 479 |
 | GETs per query, after | 0 | 0 |
 
+Going from 1 to 8 segments almost doubles the warm p50, with no GETs in either case. Tantivy searches each segment separately, so a query does every term lookup once per segment. That cost is CPU, and merging removes it.
+
 ## Under load
 
 The reader is offered 12, 48 and 192 queries per second for 30 s, at 8 segments, and kept up at every rate. The chart is the second wave, which replays the queries of the first, so it shows a warm cache under load.
 
 --8<-- "snippets/charts/cache-qps.html"
 
-RAM only is where load shows: its p99 goes from 129 ms at 12 per second to 219 ms at 192, when it is making about 4,900 GETs per second. With the disk tier the reader makes no GETs and the latency stays flat.
+The reader makes no GETs in the second wave, and the latency stays flat from 12 to 192 queries per second.
 
 ## Commits
 
