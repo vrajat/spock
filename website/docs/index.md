@@ -6,7 +6,7 @@ This project explores the cost of serving a slow-changing search index.
 
 -   <span class="stat">$141 a month</span>
 
-    to serve 100M documents at 10 queries a second, with 100,000 changes a day. The reader machine is 92% of it. [Cost](cost.md)
+    for 100M documents at 10 queries a second. [Cost](cost.md)
 
 -   <span class="stat">35 ms</span>
 
