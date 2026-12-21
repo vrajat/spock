@@ -42,7 +42,7 @@ pub struct ReaderConfig {
     pub cache_bytes: usize,
     /// Directory for the block cache's disk tier, if any.
     pub disk_cache: Option<PathBuf>,
-    /// Memory budget for immutable Iceberg metadata. Zero disables caching.
+    /// Memory budget for immutable Iceberg metadata. Zero disables the Moka tier.
     pub metadata_cache_bytes: usize,
     /// Optional shared SSD cache for small segment objects.
     pub segment_cache: Option<SegmentCache>,
@@ -198,6 +198,7 @@ impl Reader {
         let catalog = SpockCatalog::for_reader(
             Root::from_store(index.store().clone()),
             config.metadata_cache_bytes,
+            config.segment_cache.clone(),
         );
         let (bytes, disk) = (config.cache_bytes, config.disk_cache.clone());
         let cache = crate::storage::spawn_blocking(move || BlockCache::new(bytes, disk))
@@ -544,9 +545,27 @@ impl Shared {
     }
 
     async fn read_dv(&self, k: &DvKey) -> Result<RoaringTreemap> {
-        dv::read(self.index.store(), &k.path, k.offset, k.len)
+        let Some(cache) = &self.config.segment_cache else {
+            return dv::read(self.index.store(), &k.path, k.offset, k.len)
+                .await
+                .map_err(missing);
+        };
+        let size = u64::try_from(k.len)
+            .map_err(|_| Error::Invalid("negative deletion vector length".into()))?;
+        let key = format!("dv:{}:{}", k.offset, k.path);
+        if size <= cache.disk_bytes()
+            && let Some(bytes) = cache.read(&key, size, 0..size).await
+        {
+            return dv::decode(&bytes);
+        }
+        let bytes = dv::read_blob(self.index.store(), &k.path, k.offset, k.len)
             .await
-            .map_err(missing)
+            .map_err(missing)?;
+        let deleted = dv::decode(&bytes)?;
+        if size <= cache.disk_bytes() {
+            cache.insert(&key, &bytes).await;
+        }
+        Ok(deleted)
     }
 
     /// Opens the Tantivy index over `inputs` on a blocking thread: opening reads the hotcache

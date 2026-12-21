@@ -371,7 +371,6 @@ async fn whole_segment_cache_trades_open_bytes_for_fewer_first_query_reads() {
     assert!(baseline_query.total_requests() > 0);
     assert_eq!(cached_query.total_requests(), 0);
 
-    let segments = reader.view().segment_count() as u64;
     drop(reader);
     cache.close().await.unwrap();
     drop(cache);
@@ -385,10 +384,9 @@ async fn whole_segment_cache_trades_open_bytes_for_fewer_first_query_reads() {
     let (reader, reopened) = Reader::open_with_counts(&f.index, config).await.unwrap();
     let (actual, query) = reader.search_with_counts(&query).await.unwrap();
     assert_eq!(scored(&actual), scored(&expected));
-    assert_eq!(
-        reopened.total_requests() + segments,
-        cached_open.total_requests()
-    );
+    // Metadata, deletion vectors and segment bytes survived the restart.
+    assert_eq!(reopened.total_requests(), 1);
+    assert_eq!(reopened.requests(Kind::Get), 1);
     assert_eq!(query.total_requests(), 0);
     drop(reader);
     reopened_cache.close().await.unwrap();

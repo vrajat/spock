@@ -8,6 +8,7 @@ pub mod data;
 pub mod fixture;
 pub mod inflight;
 pub mod ingest;
+pub mod live;
 pub mod parity;
 pub mod probe;
 pub mod race;

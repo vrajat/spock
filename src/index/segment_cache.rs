@@ -65,6 +65,27 @@ impl SegmentCache {
         })
     }
 
+    /// Immutable metadata shares the disk budget with segment chunks. Use a length
+    /// record so even a large manifest can be recovered in bounded cache entries.
+    pub(crate) async fn metadata(&self, path: &str) -> Option<Bytes> {
+        let key = format!("metadata-length:{path}");
+        let entry = self.chunks.get(&key).await.ok()??;
+        let size = u64::from_le_bytes(entry.value().as_ref().try_into().ok()?);
+        self.read(path, size, 0..size).await.map(Bytes::from)
+    }
+
+    pub(crate) async fn cache_metadata(&self, path: &str, bytes: &Bytes) {
+        let size = bytes.len() as u64;
+        if size > self.disk_bytes() {
+            return;
+        }
+        self.insert(path, bytes).await;
+        self.chunks.insert(
+            format!("metadata-length:{path}"),
+            Bytes::copy_from_slice(&size.to_le_bytes()),
+        );
+    }
+
     pub(crate) fn disk_bytes(&self) -> u64 {
         self.disk_bytes as u64
     }

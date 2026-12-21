@@ -32,8 +32,12 @@ impl SpockCatalog {
         SpockCatalog { root, file_io }
     }
 
-    pub(crate) fn for_reader(root: Root, metadata_cache_bytes: usize) -> SpockCatalog {
-        let file_io = iceberg_io::reader_file_io(root.store(), metadata_cache_bytes);
+    pub(crate) fn for_reader(
+        root: Root,
+        metadata_cache_bytes: usize,
+        disk: Option<crate::index::SegmentCache>,
+    ) -> SpockCatalog {
+        let file_io = iceberg_io::reader_file_io(root.store(), metadata_cache_bytes, disk);
         SpockCatalog { root, file_io }
     }
 

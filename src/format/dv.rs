@@ -55,11 +55,15 @@ pub fn decode(blob: &[u8]) -> Result<RoaringTreemap> {
 /// Reads and decodes the DV blob at `offset..offset + len` of the file at `url` (one
 /// range GET). The values come from the delete-file entry.
 pub async fn read(store: &Store, url: &str, offset: i64, len: i64) -> Result<RoaringTreemap> {
+    decode(&read_blob(store, url, offset, len).await?)
+}
+
+pub(crate) async fn read_blob(store: &Store, url: &str, offset: i64, len: i64) -> Result<Bytes> {
     let (Ok(offset), Ok(len)) = (u64::try_from(offset), u64::try_from(len)) else {
         return Err(Error::Invalid(format!("{url}: negative DV range")));
     };
     let key = store.key_of(url)?;
-    decode(&store.read_range(key, offset..offset + len).await?)
+    store.read_range(key, offset..offset + len).await
 }
 
 /// Reads the DV of a delete-file entry.

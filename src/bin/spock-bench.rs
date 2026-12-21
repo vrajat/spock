@@ -125,6 +125,8 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Measure two long-lived readers on the same snapshots.
+    Livebench(bench::live::LiveArgs),
     /// Writes a small deterministic dataset (`batches/smoke`, `queries/smoke.jsonl`).
     #[command(hide = true)]
     Fixture {
@@ -201,6 +203,15 @@ fn main() -> ExitCode {
 
 async fn run_main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::Livebench(args)) = cli.command {
+        return match bench::live::run(args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("livebench: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(Command::Fixture { out, docs }) = &cli.command {
         return match bench::fixture::make_data(out, *docs) {
             Ok(()) => ExitCode::SUCCESS,

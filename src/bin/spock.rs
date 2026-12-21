@@ -135,10 +135,10 @@ enum Command {
         /// Bytes of the first suffix read of a segment file.
         #[arg(long)]
         first_read: Option<u64>,
-        /// Memory for immutable Iceberg metadata per index in MiB (0 disables caching).
+        /// RAM for immutable Iceberg metadata per index in MiB (0 disables the RAM cache).
         #[arg(long, default_value_t = 0)]
         metadata_cache_mib: u16,
-        /// Dedicated local directory for the shared segment cache.
+        /// Dedicated SSD directory for immutable Iceberg metadata, deletion vectors and small segments.
         #[arg(long)]
         segment_cache_dir: Option<PathBuf>,
         /// Disk capacity of the shared segment cache in MiB.

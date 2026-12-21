@@ -16,28 +16,38 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::store::{Store, StoreWriter};
 use crate::Error;
+use crate::index::SegmentCache;
 
 /// A `FileIO` whose every request goes through `store` and its counters.
 pub fn file_io(store: &Store) -> FileIO {
-    build_file_io(store, None)
+    build_file_io(store, None, None)
 }
 
 /// Cache immutable Iceberg metadata reads across tables opened by one reader.
-pub(crate) fn reader_file_io(store: &Store, max_bytes: usize) -> FileIO {
+pub(crate) fn reader_file_io(
+    store: &Store,
+    max_bytes: usize,
+    disk: Option<SegmentCache>,
+) -> FileIO {
     if max_bytes == 0 {
-        return file_io(store);
+        return build_file_io(store, None, disk);
     }
     let cache = Cache::builder()
         .max_capacity(max_bytes as u64)
         .weigher(|_: &String, bytes: &Bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
         .build();
-    build_file_io(store, Some(cache))
+    build_file_io(store, Some(cache), disk)
 }
 
-fn build_file_io(store: &Store, metadata_cache: Option<Cache<String, Bytes>>) -> FileIO {
+fn build_file_io(
+    store: &Store,
+    metadata_cache: Option<Cache<String, Bytes>>,
+    disk: Option<SegmentCache>,
+) -> FileIO {
     FileIOBuilder::new(Arc::new(SpockStorageFactory {
         store: store.clone(),
         metadata_cache,
+        disk,
     }))
     .build()
 }
@@ -47,6 +57,7 @@ fn build_file_io(store: &Store, metadata_cache: Option<Cache<String, Bytes>>) ->
 pub struct SpockStorageFactory {
     store: Store,
     metadata_cache: Option<Cache<String, Bytes>>,
+    disk: Option<SegmentCache>,
 }
 
 #[typetag::serde]
@@ -55,6 +66,7 @@ impl StorageFactory for SpockStorageFactory {
         Ok(Arc::new(SpockStorage {
             store: self.store.clone(),
             metadata_cache: self.metadata_cache.clone(),
+            disk: self.disk.clone(),
         }))
     }
 }
@@ -64,6 +76,7 @@ impl StorageFactory for SpockStorageFactory {
 pub struct SpockStorage {
     store: Store,
     metadata_cache: Option<Cache<String, Bytes>>,
+    disk: Option<SegmentCache>,
 }
 
 impl SpockStorage {
@@ -92,12 +105,26 @@ impl Storage for SpockStorage {
         let read = async { self.store.read(key).await.map_err(|e| file_error(e, path)) };
         // Spock writes metadata JSON, manifest lists, and manifests under new names.
         // The mutable root pointer is read separately through RootFile.
-        if let Some(cache) = &self.metadata_cache
-            && key.rsplit_once('/').is_some_and(|(dir, name)| {
-                dir.ends_with("/metadata")
-                    && (name.ends_with(".metadata.json") || name.ends_with(".avro"))
-            })
-        {
+        let immutable = key.rsplit_once('/').is_some_and(|(dir, name)| {
+            dir.ends_with("/metadata")
+                && (name.ends_with(".metadata.json") || name.ends_with(".avro"))
+        });
+        if !immutable {
+            return read.await;
+        }
+        let read = async {
+            if let Some(cache) = &self.disk
+                && let Some(bytes) = cache.metadata(path).await
+            {
+                return Ok(bytes);
+            }
+            let bytes = read.await?;
+            if let Some(cache) = &self.disk {
+                cache.cache_metadata(path, &bytes).await;
+            }
+            Ok::<_, iceberg::Error>(bytes)
+        };
+        if let Some(cache) = &self.metadata_cache {
             return cache
                 .try_get_with(key.to_string(), read)
                 .await
