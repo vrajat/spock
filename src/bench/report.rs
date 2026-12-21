@@ -5,11 +5,38 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::Result;
+use crate::index::cache::CacheStats;
 use crate::storage::{Counts, Kind};
 
 /// The git commit this binary was built from, or "unknown".
 pub fn git_commit() -> &'static str {
     option_env!("SPOCK_GIT_COMMIT").unwrap_or("unknown")
+}
+
+/// Block-cache counters as JSON. The one place that names `CacheStats` fields; extend it when
+/// the struct grows (or serialize it directly).
+pub fn cache_json(s: &CacheStats) -> Value {
+    json!({"memory_hits": s.memory_hits, "disk_hits": s.disk_hits,
+        "ssd_hits": s.ssd_hits, "fetched": s.fetched})
+}
+
+/// Counters accumulated between two readings of the same cache.
+pub fn cache_delta(after: &CacheStats, before: &CacheStats) -> Value {
+    json!({"memory_hits": after.memory_hits.saturating_sub(before.memory_hits),
+        "disk_hits": after.disk_hits.saturating_sub(before.disk_hits),
+        "ssd_hits": after.ssd_hits.saturating_sub(before.ssd_hits),
+        "fetched": after.fetched.saturating_sub(before.fetched)})
+}
+
+/// The stack description written by `minio-up.sh` (`SPOCK_BENCH_STACK`, default
+/// `target/bench-tools/stack.json`), or null when absent or unreadable.
+pub fn stack_info() -> Value {
+    let path = std::env::var("SPOCK_BENCH_STACK")
+        .unwrap_or_else(|_| "target/bench-tools/stack.json".into());
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 fn kind_name(k: Kind) -> &'static str {

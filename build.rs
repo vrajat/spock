@@ -17,11 +17,19 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_BENCH").is_none() {
         return;
     }
+    // `-dirty` marks tracked changes (untracked files such as results/ do not count).
+    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).is_some();
     let commit = std::env::var("SPOCK_GIT_COMMIT")
         .ok()
-        .or_else(|| git(&["rev-parse", "HEAD"]))
+        .or_else(|| {
+            git(&["rev-parse", "HEAD"]).map(|c| if dirty { format!("{c}-dirty") } else { c })
+        })
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=SPOCK_GIT_COMMIT={commit}");
+    // Tracked edits change the dirty flag without touching HEAD; watch the index and sources.
+    for p in ["src", "Cargo.toml", "Cargo.lock"] {
+        println!("cargo:rerun-if-changed={p}");
+    }
     // Watch HEAD, the branch ref it names, and packed-refs; only existing paths (a missing path reruns every build).
     let mut refs = vec!["HEAD".to_string(), "packed-refs".to_string()];
     if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {

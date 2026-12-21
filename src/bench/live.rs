@@ -84,7 +84,8 @@ pub struct LiveArgs {
     /// Foyer RAM tier, in MiB.
     #[arg(long, default_value_t = 8)]
     pub foyer_memory_mib: usize,
-    /// Largest segment object Foyer caches whole, in MiB.
+    /// Largest segment object Foyer caches whole, in MiB. Meaningless once whole-segment
+    /// prefetch is removed; still accepted and recorded.
     #[arg(long, default_value_t = 4)]
     pub segment_max_mib: u64,
     /// Load segments (batches) of the base load.
@@ -123,9 +124,14 @@ pub struct LiveArgs {
     /// Duration of each fixed-arrival wave.
     #[arg(long, default_value_t = 3)]
     pub qps_secs: u64,
-    /// Run one untimed pass over the queries (with an equality check) before the QPS waves.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// Run one untimed pass over the queries before the QPS waves (default off: the first wave
+    /// of a fresh reader is a cold measurement and is reported as such).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     pub qps_warm: bool,
+    /// Consecutive waves per fresh reader and rate; wave 0 is the first (cold) wave, later
+    /// waves replay the same queries.
+    #[arg(long, default_value_t = 2)]
+    pub qps_waves: usize,
     /// Restart measurement: fresh processes with an empty and with a populated cache directory.
     #[arg(long)]
     pub restart: bool,
@@ -135,6 +141,10 @@ pub struct LiveArgs {
     /// Queries each measured process runs in `--restart`.
     #[arg(long, default_value_t = 5)]
     pub restart_queries: usize,
+    /// Queries a process on the populated directory runs that the populating process has not
+    /// seen (the slice after the populating range), in `--restart`; 0 skips the measurement.
+    #[arg(long, default_value_t = 0)]
+    pub restart_unseen: usize,
     /// Parent directory for cache directories and split files (default: the system temp dir).
     #[arg(long)]
     pub scratch: Option<PathBuf>,
@@ -253,6 +263,7 @@ async fn open_variant(
     dir: &Path,
 ) -> Result<(Open, Value)> {
     let start = Instant::now();
+    let mut cache_open_ms = 0.0;
     let mut config = ReaderConfig {
         cache_bytes: a.block_cache_mib << 20,
         metadata_cache_bytes: a.metadata_cache_mib << 20,
@@ -272,10 +283,20 @@ async fn open_variant(
             .await?;
             config.segment_cache = Some(c.clone());
             cache = Some(c);
+            cache_open_ms = start.elapsed().as_secs_f64() * 1000.0;
         }
     }
+    let reader_start = Instant::now();
     let (reader, io) = Reader::open_with_counts(index, config).await?;
-    let open = measured(start, &io);
+    let mut open = measured(start, &io);
+    // `ms` is the whole open; the cache (SegmentCache::open, including recovery of its disk
+    // index) and the reader are also reported apart.
+    open["cache_open_ms"] = json!(cache_open_ms);
+    open["reader_open_ms"] = json!(reader_start.elapsed().as_secs_f64() * 1000.0);
+    if v == Variant::Foyer {
+        open["foyer"] = json!({"memory_mib": a.foyer_memory_mib, "disk_mib": a.ssd_mib});
+    }
+    open["cache"] = report::cache_json(&reader.cache_stats());
     Ok((
         Open {
             variant: v,
@@ -327,6 +348,7 @@ fn meta(a: &LiveArgs, mode: &str, index: &IndexRef) -> Value {
         "repeats": a.repeats,
         "start_segments": a.segments,
         "latency_note": a.latency_note,
+        "stack": report::stack_info(),
         "settings": {
             "block_cache_mib": a.block_cache_mib,
             "metadata_cache_mib": a.metadata_cache_mib,
@@ -407,7 +429,7 @@ pub async fn run(a: LiveArgs) -> Result<()> {
         let index = shared
             .as_ref()
             .ok_or_else(|| invalid("QPS needs an index"))?;
-        run_qps(&a, index, &plan, work.path()).await?
+        run_qps(&a, index, &queries, work.path()).await?
     } else {
         run_steps(&a, shared.as_ref(), &plan, work.path()).await?
     };
@@ -550,9 +572,11 @@ async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) ->
                     o.variant.name()
                 )));
             }
+            let before_cache = o.reader.cache_stats();
             let start = Instant::now();
             let (result, io) = o.reader.search_with_counts(&req).await?;
             let query = measured(start, &io);
+            let cache = report::cache_delta(&o.reader.cache_stats(), &before_cache);
             match &first {
                 Some((j, r)) => same(
                     &format!("rep {rep} step {step} query {:?}", q.q),
@@ -565,7 +589,7 @@ async fn run_rep(ctx: &StepCtx<'_>, rep: usize, index: &IndexRef, dir: &Path) ->
             rows.push(json!({
                 "rep":rep,"variant":o.variant.name(),"step":step,"pass":pass,"qidx":qidx,
                 "category":q.category,"committed":due,"segments":o.reader.view().segment_count(),
-                "total":result.total,"query":query,"refresh":refresh,
+                "total":result.total,"query":query,"refresh":refresh,"cache":cache,
             }));
             last[i] = Some((req.clone(), result));
         }
@@ -644,81 +668,103 @@ async fn check_commit(
     Ok(())
 }
 
-async fn run_qps(a: &LiveArgs, index: &IndexRef, plan: &Plan, work: &Path) -> Result<Value> {
-    let requests: Vec<_> = plan
-        .queries
-        .iter()
-        .map(|q| SearchRequest::new(&q.q, q.top_k))
-        .collect();
+/// The distinct queries of one wave: `rate * secs` of them spread over the pool without
+/// repetition when the pool is large enough, else the pool cycled (repetitions recorded).
+fn wave_queries(pool: &[data::Query], count: usize) -> (Vec<SearchRequest>, usize, usize) {
+    let picked = data::spread(pool, count);
+    let distinct = count.min(pool.len());
+    let reps = count.div_ceil(pool.len().max(1));
+    (
+        picked
+            .iter()
+            .map(|q| SearchRequest::new(&q.q, q.top_k))
+            .collect(),
+        distinct,
+        reps,
+    )
+}
+
+/// Fixed-arrival waves. For every repetition, rate and variant a fresh reader (and cache
+/// directory) runs `--qps-waves` waves at that rate; the rate order rotates per repetition and
+/// the variant order per rate. Wave 0 of a reader is its first, cold wave.
+async fn run_qps(
+    a: &LiveArgs,
+    index: &IndexRef,
+    queries: &[data::Query],
+    work: &Path,
+) -> Result<Value> {
+    let pool = if a.queries == 0 {
+        queries.to_vec()
+    } else {
+        data::spread(queries, a.queries.min(queries.len()))
+    };
     let mut waves = vec![];
     let mut opens = vec![];
     for rep in 0..a.repeats {
-        let dir = tempfile::tempdir_in(work)?;
-        let mut open = vec![];
-        for (pos, v) in rotate(&a.variants, rep).into_iter().enumerate() {
-            let (o, cost) = open_variant(a, v, index, &dir.path().join(v.name())).await?;
-            opens.push(json!({"rep":rep,"variant":v.name(),"order":pos,"open":cost}));
-            open.push(o);
-        }
-        if a.qps_warm {
-            for req in &requests {
-                let mut first: Option<(&str, SearchResult)> = None;
-                for o in &open {
-                    let r = o.reader.view().search(req).await?;
-                    match &first {
-                        Some((name, f)) => same("QPS warm-up", (name, o.variant.name()), f, &r)?,
-                        None => first = Some((o.variant.name(), r)),
-                    }
-                }
-            }
-        }
-        let views: Vec<_> = open.iter().map(|o| o.reader.view()).collect();
-        for (ri, &rate) in a.qps.iter().enumerate() {
+        for (ri, rate) in rotate(&a.qps, rep).into_iter().enumerate() {
             let count = rate
                 .checked_mul(a.qps_secs)
                 .ok_or_else(|| invalid("too many requests in QPS wave"))?;
-            for k in 0..open.len() {
-                let i = (k + rep + ri) % open.len();
-                let view = views[i].clone();
-                let start = Instant::now();
-                let mut tasks = tokio::task::JoinSet::new();
-                for n in 0..count {
-                    let deadline = start + Duration::from_secs_f64(n as f64 / rate as f64);
-                    tokio::time::sleep_until(deadline.into()).await;
-                    let view = view.clone();
-                    let req = requests[n as usize % requests.len()].clone();
-                    tasks.spawn(async move {
-                        let (_, io) = view.search_with_counts(&req).await?;
-                        Ok::<_, Error>((
-                            deadline.elapsed().as_secs_f64() * 1000.0,
-                            report::gets(&io),
-                            report::bytes_read(&io),
-                        ))
-                    });
+            let (requests, distinct, per_query) = wave_queries(&pool, count as usize);
+            for (order, v) in rotate(&a.variants, rep + ri).into_iter().enumerate() {
+                let dir = tempfile::tempdir_in(work)?;
+                let (o, cost) = open_variant(a, v, index, &dir.path().join(v.name())).await?;
+                opens.push(
+                    json!({"rep":rep,"variant":v.name(),"qps":rate,"order":order,"open":cost}),
+                );
+                let view = o.reader.view();
+                if a.qps_warm {
+                    for req in &requests {
+                        view.search(req).await?;
+                    }
                 }
-                let (mut latencies, mut gets, mut bytes) = (vec![], 0, 0);
-                while let Some(result) = tasks.join_next().await {
-                    let (lat, g, b) = result.map_err(|e| invalid(e.to_string()))??;
-                    latencies.push(lat);
-                    gets += g;
-                    bytes += b;
+                for wave in 0..a.qps_waves.max(1) {
+                    let before = o.reader.cache_stats();
+                    let start = Instant::now();
+                    let mut tasks = tokio::task::JoinSet::new();
+                    for (n, req) in requests.iter().enumerate() {
+                        let deadline = start + Duration::from_secs_f64(n as f64 / rate as f64);
+                        tokio::time::sleep_until(deadline.into()).await;
+                        let (view, req) = (view.clone(), req.clone());
+                        tasks.spawn(async move {
+                            let (r, io) = view.search_with_counts(&req).await?;
+                            Ok::<_, Error>((
+                                deadline.elapsed().as_secs_f64() * 1000.0,
+                                report::gets(&io),
+                                report::bytes_read(&io),
+                                r.total,
+                            ))
+                        });
+                    }
+                    let (mut latencies, mut gets, mut bytes, mut total) = (vec![], 0, 0, 0u64);
+                    while let Some(result) = tasks.join_next().await {
+                        let (lat, g, b, t) = result.map_err(|e| invalid(e.to_string()))??;
+                        latencies.push(lat);
+                        gets += g;
+                        bytes += b;
+                        total += t;
+                    }
+                    let elapsed = start.elapsed().as_secs_f64().max(a.qps_secs as f64);
+                    waves.push(json!({
+                        "rep":rep,"variant":v.name(),"qps":rate,"order":order,"rate_order":ri,
+                        "wave":wave,"first_wave":wave == 0,
+                        "completed":latencies.len(),"achieved_qps":latencies.len() as f64/elapsed,
+                        "distinct_queries":distinct,"repetitions_per_query":per_query,
+                        "total_sum":total,
+                        "gets":gets,"bytes_read":bytes,"duration_secs":a.qps_secs,
+                        "cache":report::cache_delta(&o.reader.cache_stats(), &before),
+                        "latencies_ms":latencies,
+                    }));
                 }
-                let elapsed = start.elapsed().as_secs_f64().max(a.qps_secs as f64);
-                waves.push(json!({
-                    "rep":rep,"variant":open[i].variant.name(),"qps":rate,"order":k,
-                    "completed":latencies.len(),"achieved_qps":latencies.len() as f64/elapsed,
-                    "gets":gets,"bytes_read":bytes,"duration_secs":a.qps_secs,"latencies_ms":latencies,
-                }));
+                drop(view);
+                o.close().await?;
             }
-        }
-        drop(views);
-        for o in open {
-            o.close().await?;
         }
     }
     Ok(json!({
-        "mode":"qps","rates":a.qps,"qps_secs":a.qps_secs,"warmed":a.qps_warm,
-        "queries_per_pass":plan.per_pass,"samples":{"waves":waves.len()},"opens":opens,"waves":waves,
+        "mode":"qps","rates":a.qps,"qps_secs":a.qps_secs,"qps_waves":a.qps_waves.max(1),
+        "warmed":a.qps_warm,"pool_queries":pool.len(),
+        "samples":{"waves":waves.len()},"opens":opens,"waves":waves,
     }))
 }
 
@@ -729,6 +775,7 @@ async fn probe(
     v: Variant,
     dir: &Path,
     queries: &Path,
+    skip: usize,
     count: usize,
 ) -> Result<Value> {
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
@@ -738,6 +785,8 @@ async fn probe(
         .arg("--queries-file")
         .arg(queries)
         .args(["--query-count", &count.to_string()])
+        .args(["--query-skip", &skip.to_string()])
+        .args(["--foyer-memory-mib", &a.foyer_memory_mib.to_string()])
         .args(["--block-cache-mib", &a.block_cache_mib.to_string()])
         .args(["--metadata-cache-mib", &a.metadata_cache_mib.to_string()])
         .args(["--ssd-mib", &a.ssd_mib.to_string()])
@@ -769,7 +818,10 @@ async fn probe(
     Ok(v)
 }
 
-/// Fresh reader processes with an empty and with a populated cache directory.
+/// Fresh reader processes with an empty and with a populated cache directory. The populating
+/// process runs queries `0..populate`; the `populated` process then repeats the first
+/// `--restart-queries` of them (a repeat, so its first query is not a new one) and, with
+/// `--restart-unseen N`, a further process runs N queries from the slice after `populate`.
 async fn run_restart(
     a: &LiveArgs,
     index: &IndexRef,
@@ -779,18 +831,30 @@ async fn run_restart(
     let file = data::query_file(&a.data, &a.dataset, a.query_file.as_deref())?;
     let count = a.restart_queries.max(1).min(queries.len());
     let populate = a.restart_populate.max(count).min(queries.len());
+    let unseen = a.restart_unseen.min(queries.len().saturating_sub(populate));
+    if a.restart_unseen > unseen {
+        eprintln!(
+            "--restart-unseen {} reduced to {unseen}: the query file has {} queries, {populate} used to populate",
+            a.restart_unseen,
+            queries.len()
+        );
+    }
     let mut rows = vec![];
     for rep in 0..a.repeats {
         for (pos, v) in rotate(&a.variants, rep).into_iter().enumerate() {
             let dir = work.join(format!("restart-{rep}-{}", v.name()));
             let _ = std::fs::remove_dir_all(&dir);
-            let sequence = [
-                ("empty", count),
-                ("populate", populate),
-                ("populated", count),
+            // (state, query kind, skip, count)
+            let mut sequence = vec![
+                ("empty", "first", 0, count),
+                ("populate", "populate", 0, populate),
+                ("populated", "repeat", 0, count),
             ];
-            for (state, n) in sequence {
-                let r = probe(a, index, v, &dir, &file, n).await?;
+            if unseen > 0 {
+                sequence.push(("populated-unseen", "unseen", populate, unseen));
+            }
+            for (state, kind, skip, n) in sequence {
+                let r = probe(a, index, v, &dir, &file, skip, n).await?;
                 if state == "populate" {
                     continue;
                 }
@@ -799,19 +863,19 @@ async fn run_restart(
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|q| json!({"ms":q["ms"],"gets":q["gets"],"bytes":q["bytes"]}))
+                    .map(|q| json!({"ms":q["ms"],"gets":q["gets"],"bytes":q["bytes"],"cache":q["cache"]}))
                     .collect();
                 rows.push(json!({
-                    "rep":rep,"variant":v.name(),"order":pos,"state":state,
-                    "open":{"ms":r["open_ms"],"gets":r["open_gets"],"bytes":r["open_bytes"]},
+                    "rep":rep,"variant":v.name(),"order":pos,"state":state,"query_kind":kind,
+                    "open":{"ms":r["open_ms"],"cache_open_ms":r["cache_open_ms"],"reader_open_ms":r["reader_open_ms"],"settings":r["settings"],"gets":r["open_gets"],"bytes":r["open_bytes"],"cache":r["open_cache"]},
                     "first_query":q.first().cloned().unwrap_or(Value::Null),
-                    "queries":q,"peak_rss_bytes":r["peak_rss_bytes"],
+                    "queries":q,"peak_rss_bytes":r["peak_rss_bytes"],"stack":r["stack"],
                 }));
             }
         }
     }
     Ok(json!({
-        "mode":"restart","restart_populate":populate,"restart_queries":count,
+        "mode":"restart","restart_populate":populate,"restart_queries":count,"restart_unseen":unseen,
         "samples":{"rows":rows.len()},"rows":rows,
     }))
 }

@@ -161,9 +161,15 @@ enum Command {
         metadata_cache_mib: usize,
         #[arg(long, default_value_t = 1024)]
         ssd_mib: usize,
+        /// Foyer RAM tier, in MiB.
+        #[arg(long, default_value_t = 8)]
+        foyer_memory_mib: usize,
         #[arg(long, default_value_t = 4)]
         segment_max_mib: u64,
-        /// Run the first `--query-count` queries of this JSONL file in one process.
+        /// Skip this many queries of `--queries-file` first.
+        #[arg(long, default_value_t = 0)]
+        query_skip: usize,
+        /// Run `--query-count` queries of this JSONL file (after the skipped ones) in one process.
         #[arg(long)]
         queries_file: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
@@ -249,7 +255,9 @@ async fn run_main() -> ExitCode {
         block_cache_mib,
         metadata_cache_mib,
         ssd_mib,
+        foyer_memory_mib,
         segment_max_mib,
+        query_skip,
         queries_file,
         query_count,
     }) = cli.command
@@ -266,9 +274,11 @@ async fn run_main() -> ExitCode {
             block_cache_mib,
             metadata_cache_mib,
             ssd_mib,
+            foyer_memory_mib,
             segment_max_mib,
             queries_file,
             query_count,
+            query_skip,
         })
         .await;
         println!("{report}");
