@@ -3,10 +3,9 @@
 All results are from one W1M run (1M documents) on S3, from one m6gd.xlarge box (arm64, 4 vCPU) in the same region as the bucket. They show where the design stands, not what production would do.
 
 - A fresh process answers its first query in 326 ms at p50: 193 ms to open the index and 135 ms for the query, with 13 GETs. [Reads](reads.md)
-- A warm reader with a disk cache answers in 2.0 ms at p50 and 14.1 ms at p99, with no S3 requests. [Reads](reads.md#cold-and-warm)
+- A warm reader answers from its cache in 2.0 ms at p50 and 14.1 ms at p99, with no S3 requests. [Reads](reads.md#cold-and-warm)
 - Cold latency stays flat from 1 to 10 segments. Warm p50 grows from 2.0 to 4.5 ms. [Reads](reads.md#segment-count)
 - Loading 1M documents takes 95 s, a 1% batch 2.1 s and a 10% batch 19 s, all far under their limits. [Writes](writes.md)
-- The segment cache on W1M is being measured on S3 now. [Segment cache](segment-cache.md)
 
 16 of the 18 goals are met or measured. G5 (warm queries on local disk) and G12 (writer memory on PMC) were not run. The real-S3 tests in `tests/s3.rs` passed 4 of 4 on the box. The second dataset, PMC, was not run in this POC.
 
