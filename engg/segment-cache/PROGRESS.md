@@ -2,7 +2,7 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
-## 2026-12-21 open-time instrumentation, open-timing@UNCOMMITTED
+## 2026-12-21 open-time instrumentation, open-timing@9c39ec8
 
 Code only; no box run yet. `SegmentCache::open_timings()` (`src/index/segment_cache.rs`) returns `OpenTimings`: lock spawn/lock/legacy clean, and per class (`segments`, `metadata`) blocking-pool spawn, `prepare_dir`, device build, Foyer `build()` and the class total. `spock-bench probe` prints them as `open_phases.cache_open` next to `cache_open_ms` and `reader_open_ms`; `--prewarm-cache` first opens and closes a throwaway 16 MiB memory + 64 MiB disk cache in a temp dir (`open_phases.prewarm_ms`). `SPOCK_CACHE_DIRECT=1` opens the disk tier with `O_DIRECT | O_NOATIME` (Linux only; Foyer's `with_direct` does not exist elsewhere); default unchanged.
 
