@@ -129,8 +129,9 @@ enum Command {
         #[arg(long, default_value_t = 256)]
         cache_mib: usize,
         /// Directory of the caches' disk tiers (`segments/` and `metadata/` inside). Without it the cache is memory-only. The
-        /// directory belongs to this process alone; a directory written with another block
-        /// size is wiped at startup.
+        /// directory belongs to this process alone (a second process fails to start on it).
+        /// Any change of block size or capacity (--cache-disk-mib, --cache-metadata-disk-mib)
+        /// wipes the directory at startup: a cold restart.
         #[arg(long)]
         cache_dir: Option<PathBuf>,
         /// Disk capacity of the segments cache in MiB (with --cache-dir).
@@ -139,7 +140,8 @@ enum Command {
         /// Memory of the metadata cache (Iceberg metadata, manifest lists, manifests) in MiB.
         #[arg(long, default_value_t = 32)]
         cache_metadata_mib: usize,
-        /// Disk capacity of the metadata cache in MiB (with --cache-dir).
+        /// Disk capacity of the metadata cache in MiB (with --cache-dir); 0 keeps the metadata
+        /// cache in memory only.
         #[arg(long, default_value_t = 256, requires = "cache_dir")]
         cache_metadata_disk_mib: usize,
         /// Bytes of the first suffix read of a segment file.
@@ -404,7 +406,20 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("spock: serving {ns} on http://{}", listener.local_addr()?);
             let stop = async {
-                let _ = tokio::signal::ctrl_c().await;
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let term = async {
+                    match term.as_mut() {
+                        Some(t) => {
+                            t.recv().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    () = term => {}
+                }
             };
             let cache = config.reader.cache.clone();
             let served = spock::server::serve(namespace, config, listener, stop).await;

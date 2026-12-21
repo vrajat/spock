@@ -89,18 +89,11 @@ impl Storage for SpockStorage {
             dir.ends_with("/metadata")
                 && (name.ends_with(".metadata.json") || name.ends_with(".avro"))
         });
-        if !immutable {
-            return read.await;
+        match &self.cache {
+            // Concurrent reads of one object share a single GET.
+            Some(cache) if immutable => cache.metadata_or_fetch(path, || read).await,
+            _ => read.await,
         }
-        let Some(cache) = &self.cache else {
-            return read.await;
-        };
-        if let Some(bytes) = cache.metadata(path).await {
-            return Ok(bytes);
-        }
-        let bytes = read.await?;
-        cache.cache_metadata(path, &bytes);
-        Ok(bytes)
     }
 
     async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {

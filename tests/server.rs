@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Namespace, Root};
 use spock::index::CacheConfig;
 use spock::server::{ServerConfig, serve};
+use spock::storage::Kind;
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
 
@@ -460,7 +461,7 @@ async fn concurrent_requests_and_disconnects() {
 /// directory; a second server on the same directory serves from it.
 #[tokio::test]
 async fn the_server_cache_directory_is_used_and_reused() {
-    let (_dir, ns, _) = docs_root().await;
+    let (_dir, ns, index) = docs_root().await;
     let cache = TempDir::new().unwrap();
     let cfg_for = || {
         let mut cfg = config(Duration::from_secs(1));
@@ -479,11 +480,46 @@ async fn the_server_cache_directory_is_used_and_reused() {
             && cache.path().join("metadata/spock-cache.json").exists()
     );
 
-    // A new server on the same directory serves from it.
+    // A new server on the same directory serves from it: no segment bytes are fetched.
+    let range_gets = || index.store().counters().snapshot().requests(Kind::RangeGet);
+    let before = range_gets();
+    assert!(before > 0, "the first server read segment blocks");
     let again_cfg = cfg_for();
-    let again = Server::start(ns, again_cfg.clone()).await;
+    let again = Server::start(ns.clone(), again_cfg.clone()).await;
     let v = again.search("docs", query).await;
     assert_eq!(v["hits"]["total"]["value"], 1);
+    assert_eq!(range_gets(), before, "the repeat query read the disk tier");
     drop(again);
     again_cfg.reader.cache.close().await.unwrap();
+}
+
+/// Two indexes of one server share one cache: the directory is opened (and locked) once, so
+/// a second cache on it is refused while the server runs.
+#[tokio::test]
+async fn two_indexes_in_one_server_share_one_cache() {
+    let (_dir, ns, _) = docs_root().await;
+    load(&ns.index("more").unwrap(), &batch("load.jsonl"), 1).await;
+    let cache = TempDir::new().unwrap();
+    let mut cfg = config(Duration::from_secs(1));
+    cfg.reader.cache = CacheConfig::with_disk(8 << 20, cache.path(), 32 << 20);
+    let server = Server::start(ns, cfg.clone()).await;
+    let query = json!({"query": {"match": {"body": "tantivy"}}});
+    for index in ["docs", "more"] {
+        let v = server.search(index, query.clone()).await;
+        assert_eq!(v["hits"]["total"]["value"], 1, "{index}");
+    }
+    // Both opened the one cache: one set of Foyer directories, and the lock is held.
+    let mut dirs: Vec<_> = std::fs::read_dir(cache.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    dirs.sort();
+    assert_eq!(dirs, ["LOCK", "metadata", "segments"]);
+    let other = CacheConfig::with_disk(8 << 20, cache.path(), 32 << 20);
+    let err = other.open().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    drop(server);
+    cfg.reader.cache.close().await.unwrap();
+    other.open().await.unwrap();
+    other.close().await.unwrap();
 }

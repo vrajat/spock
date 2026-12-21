@@ -12,12 +12,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::ops::Deref;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use foyer::Source;
+use stable_deref_trait::StableDeref;
 use tantivy::directory::OwnedBytes;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -38,8 +40,16 @@ pub const COALESCE_EXTRA: u64 = 256 << 10;
 
 type BlockKey = (Arc<str>, u64);
 
-/// What a fetch publishes for one block: bytes, or the error text.
-type Fetched = Option<std::result::Result<Bytes, FetchError>>;
+/// Where a block came from, which decides how every read that waited for it counts it.
+#[derive(Clone, Copy, Debug)]
+enum Origin {
+    Memory,
+    Disk,
+    Store,
+}
+
+/// What a fetch publishes for one block: bytes and where they came from, or the error.
+type Fetched = Option<std::result::Result<(Bytes, Origin), FetchError>>;
 
 /// A failed fetch as its waiters see it. A missing object stays `NotFound` so callers can
 /// tell a file the snapshot references but the store lacks from other I/O errors.
@@ -170,12 +180,14 @@ impl FlushJob {
             for (id, b) in run.clone().zip(&blocks) {
                 cache.cache.put_block(&url, size, id, b.clone());
             }
-            cache
-                .fetched
-                .fetch_add(run.end - run.start, Ordering::Relaxed);
+            // The run's blocks that nobody asked for were fetched to save GETs.
+            cache.gap_blocks.fetch_add(
+                (run.end - run.start).saturating_sub(wanted.len() as u64),
+                Ordering::Relaxed,
+            );
             for (id, tx) in &wanted {
                 if let Some(b) = blocks.get((id - run.start) as usize) {
-                    tx.send_replace(Some(Ok(b.clone())));
+                    tx.send_replace(Some(Ok((b.clone(), Origin::Store))));
                 }
             }
         };
@@ -210,7 +222,8 @@ pub struct BlockCache {
     fetches: Mutex<Fetches>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
-    fetched: AtomicU64,
+    misses: AtomicU64,
+    gap_blocks: AtomicU64,
     generation: AtomicU64,
 }
 
@@ -232,7 +245,8 @@ impl BlockCache {
             fetches: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
-            fetched: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            gap_blocks: AtomicU64::new(0),
             generation: AtomicU64::new(0),
         })
     }
@@ -243,7 +257,8 @@ impl BlockCache {
             segments: ClassStats {
                 memory_hits: self.memory_hits.load(Ordering::Relaxed),
                 disk_hits: self.disk_hits.load(Ordering::Relaxed),
-                misses: self.fetched.load(Ordering::Relaxed),
+                misses: self.misses.load(Ordering::Relaxed),
+                gap_blocks: self.gap_blocks.load(Ordering::Relaxed),
                 dropped_writes_channel: dropped.channel,
                 dropped_writes_buffer: dropped.buffer,
             },
@@ -266,9 +281,14 @@ impl BlockCache {
             return None;
         }
         let blocks: Option<Vec<_>> = blocks_of(&range)
-            .map(|b| self.block_in_memory(url, size, b))
+            .map(|b| self.peek_block(url, size, b))
             .collect();
-        blocks.map(|b| assemble(&b, &range))
+        let blocks = blocks?;
+        // Counted only when the read is served; a read that falls through counts its blocks
+        // in `read`.
+        self.memory_hits
+            .fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        Some(assemble(&blocks, &range))
     }
 
     /// The bytes of `range` of the object `key` (of `size` bytes): cached blocks, plus the
@@ -292,8 +312,10 @@ impl BlockCache {
         }
         let first = range.start / BLOCK;
         let mut blocks: Vec<Option<Bytes>> = blocks_of(&range)
-            .map(|b| self.block_in_memory(url, size, b))
+            .map(|b| self.peek_block(url, size, b))
             .collect();
+        let found = blocks.iter().flatten().count() as u64;
+        self.memory_hits.fetch_add(found, Ordering::Relaxed);
         if blocks.iter().any(Option::is_none) {
             let (waits, slot, armed) = self.register(store, url, key, size, first, &blocks);
             if let Some(generation) = armed {
@@ -312,7 +334,16 @@ impl BlockCache {
                     .map_err(|_| io::Error::other(format!("{key}: block fetch was lost")))?
                     .clone();
                 match got.expect("waited for a value") {
-                    Ok(b) => blocks[i] = Some(b),
+                    Ok((b, origin)) => {
+                        // Counted here, once per block of this read, by where it came from.
+                        let counter = match origin {
+                            Origin::Memory => &self.memory_hits,
+                            Origin::Disk => &self.disk_hits,
+                            Origin::Store => &self.misses,
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        blocks[i] = Some(b);
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -345,12 +376,13 @@ impl BlockCache {
             let id = first + i as u64;
             let bk = (url.clone(), id);
             if let Some(rx) = f.inflight.get(&bk) {
+                // Someone else is fetching it: no second GET; counted when it lands.
                 waits.push((i, rx.clone()));
                 continue;
             }
             // A fetch may have landed since the lookup: it caches before it leaves `inflight`.
-            if let Some(b) = self.block_in_memory(url, size, id) {
-                waits.push((i, watch::channel(Some(Ok(b))).1));
+            if let Some(b) = self.peek_block(url, size, id) {
+                waits.push((i, watch::channel(Some(Ok((b, Origin::Memory)))).1));
                 continue;
             }
             let (tx, rx) = watch::channel(None);
@@ -450,8 +482,8 @@ impl BlockCache {
                 let mut missing = vec![];
                 for ((id, tx), b) in blocks.into_iter().zip(found) {
                     match b {
-                        Some(b) => {
-                            tx.send_replace(Some(Ok(b)));
+                        Some((b, origin)) => {
+                            tx.send_replace(Some(Ok((b, origin))));
                             let _landed = Landed {
                                 cache: job.cache.clone(),
                                 keys: vec![(job.url.clone(), id)],
@@ -467,30 +499,31 @@ impl BlockCache {
         }
     }
 
-    /// A block from Foyer's memory or disk tier (a disk hit is promoted to memory by Foyer).
-    async fn block_in_foyer(&self, url: &Arc<str>, size: u64, block: u64) -> Option<Bytes> {
+    /// A block from Foyer's memory or disk tier (a disk hit is promoted to memory by Foyer),
+    /// with where it was found. Not counted.
+    async fn block_in_foyer(
+        &self,
+        url: &Arc<str>,
+        size: u64,
+        block: u64,
+    ) -> Option<(Bytes, Origin)> {
         let expected = BLOCK.min(size - block * BLOCK) as usize;
         let (bytes, source) = self.cache.block(url, size, block).await?;
         if bytes.len() != expected {
             return None;
         }
-        let hits = match source {
-            Source::Memory => &self.memory_hits,
-            _ => &self.disk_hits,
+        let origin = match source {
+            Source::Memory => Origin::Memory,
+            _ => Origin::Disk,
         };
-        hits.fetch_add(1, Ordering::Relaxed);
-        Some(bytes)
+        Some((bytes, origin))
     }
 
-    /// A block from Foyer's memory tier.
-    fn block_in_memory(&self, url: &Arc<str>, size: u64, block: u64) -> Option<Bytes> {
+    /// A block from Foyer's memory tier, not counted.
+    fn peek_block(&self, url: &Arc<str>, size: u64, block: u64) -> Option<Bytes> {
         let expected = BLOCK.min(size - block * BLOCK) as usize;
         let bytes = self.cache.block_in_memory(url, size, block)?;
-        if bytes.len() != expected {
-            return None;
-        }
-        self.memory_hits.fetch_add(1, Ordering::Relaxed);
-        Some(bytes)
+        (bytes.len() == expected).then_some(bytes)
     }
 }
 
@@ -538,12 +571,30 @@ fn blocks_of(range: &Range<u64>) -> impl Iterator<Item = u64> + use<> {
     range.start / BLOCK..=(range.end - 1) / BLOCK
 }
 
-/// The bytes of `range` from the consecutive blocks that cover it.
+/// A cached block (or a slice of one) as the owner of the bytes an `OwnedBytes` serves, so a
+/// read inside one block shares the cache's memory instead of copying it.
+struct Shared(Bytes);
+
+impl Deref for Shared {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+// SAFETY: `Bytes` derefs to a slice of a reference-counted heap (or static) buffer that is
+// neither moved nor freed while a handle to it lives, so the slice address is stable across
+// moves of the handle.
+unsafe impl StableDeref for Shared {}
+
+/// The bytes of `range` from the consecutive blocks that cover it. One block is sliced, not
+/// copied; several are assembled into a new buffer.
 fn assemble(blocks: &[Bytes], range: &Range<u64>) -> OwnedBytes {
     let skip = (range.start % BLOCK) as usize;
     let len = (range.end - range.start) as usize;
     if let [one] = blocks {
-        return OwnedBytes::new(one[skip..skip + len].to_vec());
+        return OwnedBytes::new(Shared(one.slice(skip..skip + len)));
     }
     let mut out = Vec::with_capacity(len);
     for b in blocks {
@@ -552,4 +603,31 @@ fn assemble(blocks: &[Bytes], range: &Range<u64>) -> OwnedBytes {
         out.extend_from_slice(&b[from..from + take]);
     }
     OwnedBytes::new(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::CacheConfig;
+
+    /// A read inside one cached block is a slice of the cached `Bytes`, not a copy.
+    #[tokio::test]
+    async fn a_single_block_hit_shares_the_cached_memory() {
+        let cache = CacheConfig::memory(8 << 20).open().await.unwrap();
+        let url: Arc<str> = Arc::from("file:///seg");
+        let size = 4 * BLOCK;
+        let block = Bytes::from((0..BLOCK as usize).map(|i| i as u8).collect::<Vec<_>>());
+        cache.put_block(&url, size, 1, block);
+        let cached = cache.block_in_memory(&url, size, 1).unwrap();
+        let blocks = BlockCache::new(cache);
+        let range = BLOCK + 100..BLOCK + 612;
+        let got = blocks.get(&url, size, range).unwrap();
+        assert_eq!(got.as_slice(), &cached[100..612]);
+        assert_eq!(got.as_slice().as_ptr(), cached[100..].as_ptr());
+        let stats = blocks.stats().segments;
+        assert_eq!(
+            (stats.memory_hits, stats.misses, stats.gap_blocks),
+            (1, 0, 0)
+        );
+    }
 }
