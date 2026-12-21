@@ -86,8 +86,9 @@
         .map((r, i) => `<span class="seg c${i}" style="flex-basis:${(100 * r.v) / total}%" title="${r.k}: ${usd(r.v)}"></span>`)
         .join("");
       root.querySelector(".calc-table tbody").innerHTML = rows
-        .map((r, i) => `<tr><td><span class="sw c${i}"></span>${r.k}</td><td>${r.how}</td><td style="text-align:right">${usd(r.v)}</td></tr>`)
-        .join("");
+        .map((r, i) => `<tr><td><span class="sw c${i}"></span>${r.k}</td><td class="num">${usd(r.v)}</td><td class="det">${r.how}</td></tr>`)
+        .join("") +
+        `<tr class="tot"><td>Total</td><td class="num">${usd(total)}</td><td class="det"></td></tr>`;
 
       const ws = WORKING_SET_GIB_PER_MDOC * mdocs;
       let note = "";

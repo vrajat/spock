@@ -166,8 +166,13 @@
 .calc .c0 { background: var(--c0); } .calc .c1 { background: var(--c1); } .calc .c2 { background: var(--c2); }
 .calc .c3 { background: var(--c3); } .calc .c4 { background: var(--c4); } .calc .c5 { background: var(--c5); }
 .calc .sw { display: inline-block; width: 0.7em; height: 0.7em; border-radius: 2px; margin-right: 0.45em; vertical-align: baseline; }
-.md-typeset .calc-table { font-size: 0.75rem; margin-top: 0.6rem; }
-.md-typeset .calc-table td:last-child { font-variant-numeric: tabular-nums; }
+.md-typeset table.calc-table { display: table; width: 100%; margin-top: 0.8rem; font-size: 0.78rem; border: 1px solid var(--md-default-fg-color--lightest); border-radius: 0.3rem; border-collapse: separate; border-spacing: 0; overflow: hidden; }
+.md-typeset .calc-table th { background: var(--md-default-fg-color--lightest); font-weight: 600; padding: 0.5em 0.9em; text-align: left; }
+.md-typeset .calc-table th.num { text-align: right; }
+.md-typeset .calc-table td { padding: 0.45em 0.9em; border-top: 1px solid var(--md-default-fg-color--lightest); vertical-align: middle; }
+.md-typeset .calc-table .num { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.md-typeset .calc-table .det { font-size: 0.68rem; opacity: 0.75; }
+.md-typeset .calc-table tr.tot td { border-top: 2px solid var(--md-default-fg-color--lighter); font-weight: 700; }
 .calc-note:empty { display: none; }
 .calc-note { font-size: 0.8rem; opacity: 0.85; }
 .calc-main { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 0.2rem 1.2rem; }
