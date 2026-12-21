@@ -2,6 +2,21 @@
 
 Entries are newest first. Each heading names the date, the kind of entry, and the commit it describes as `branch@sha`, with `+ uncommitted` when it covers changes not yet committed. Reviews cite the commit they reviewed. When a later entry overturns an earlier one, mark the earlier one `Superseded by <heading>` instead of editing its findings.
 
+## 2026-12-21 fixes and review, segment-cache-review@f1dc8fa
+
+Fixes for the review at `594fa81` (merged from `fix-hot` at `1302915` and `fix-bench` at `029d33f`). Single-block hits are zero-copy again and keys are a structured `CacheKey` over an `Arc<str>` (marker layout 2 wipes older dirs). A `LOCK` file allows one cache per dir. Each block is counted once per read, with coalescing gap blocks in `gap_blocks`. Concurrent reads of one metadata object share a fetch. The metadata buffer pool floor is 16 MiB; segments keep 64 MiB. `spock serve` closes caches on SIGTERM. Bench rows carry `retries` and `throttled`; warm modes size each reader's copy to the warmed working set and record copy cost; `summarize-live.py` reads old and new result shapes. `cargo test --offline --locked --features bench,server --no-fail-fast`: 22 targets pass; clippy and fmt clean.
+
+Lead review of `0c9b29f..f1dc8fa`: no blockers, nothing blocks the W1M rerun. Open:
+1. Warm-mode auto-sizing does not check the second pass is fully warm (flusher blocks and the submit queue can drop writes at small budgets). Compare pass 2 used bytes and dropped writes with pass 1, or size as used + (flushers + 2) x block.
+2. Scale and inflight `fetched` is segment misses (waiters counted, gap blocks excluded), not blocks fetched; rename and add `gap_blocks`. Compare GETs, not misses.
+3. `seg_misses_per_q` is not comparable between old (`fetched`) and new result shapes; use `gets_per_q`.
+4. Minor: drop without close releases the lock while Foyer may still flush (in-process reopen only); the crash test does not assert recovery and is not a kill; TRD and DESIGN still say a 64 MiB pool for every class and "until a crash test exists"; DESIGN does not mention `gap_blocks` or that `LOCK` enforces one process; how-it-works says separate readers fetch a block once each; the inflight `s3_throttling` label fires on any retry; the summarizer misses open and refresh retries; SIGTERM code is not `cfg(unix)`; two counting edge cases.
+5. The hot path (zero-copy, no key allocation) is not yet measured against `56a7a48`.
+
+The harness entry further down uses removed flags (`--segment-max-mib`, `--metadata-cache-mib`, `--variants ram,file-disk`); its run commands are superseded by the box scripts below.
+
+Box run (m6gd.xlarge on-demand, ap-south-1, real S3, Amazon Linux 2023, cache disk on instance-store NVMe). Builds `56a7a48`, `594fa81`, then `f1dc8fa`, each: restart 1 and 8 segments, steps 8 and 1 segments at 32 MiB, QPS 12/48/192 on 8 segments, write on 8 segments. Results: `s3://hevo-iceberg-test/slatesearch/spock/results/cache-w1m/<sha>/`. The baseline's 8-segment steps run failed at 10:27 UTC on one transient S3 connection error ("error sending request", marked temporary); `56a7a48` has no retry, so one error ends a run. The queued step reruns failed runs of the first two builds before building `f1dc8fa`. Box sessions: tmux `bench` (`box-all.sh`) and `next` (`box-next.sh f1dc8fa`); logs `~/all.log`, `~/next.log`.
+
 ## 2026-12-21 review, segment-cache-review@594fa81
 
 Lead review of `708cf17..594fa81`: the Foyer-only cache (`fa176f4`, two Foyer caches: segments and metadata) and read retry (`4f2f181`). No blockers. Read path ordering, in-flight dedup, the insert mutex and key immutability (segments, DVs, metadata files, manifests; `root.json` never cached) check out. Full suite and clippy pass on the merge.
