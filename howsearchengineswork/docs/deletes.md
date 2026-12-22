@@ -50,6 +50,6 @@ Iceberg snapshot
 - **Atomic visibility:** a new snapshot publishes the deletes and B′ together. An old reader keeps its view while its files are retained.
 - **One format:** writer and reader use the same Tantivy `.del` serialization. Readers serve the stored bytes directly; Iceberg does not introduce another bitmap encoding.
 - **Replacement:** an Overwrite unions new deletes with the current alive set, writes replacement per-segment `.del` blobs, and removes the old entries in the same snapshot.
-- **[BM25 statistics](bm25.md):** deleted documents can remain in counts and token totals until merge, even though they cannot appear in results.
-- **Merge:** copies stored `.del` bytes unchanged into the local Tantivy directory, then writes live-only replacement segments. The next snapshot drops the old segments and delete companions.
+- **[BM25 statistics](bm25.md):** deleted documents can remain in counts and token totals until [merge](merging.md), even though they cannot appear in results.
+- **[Merge](merging.md):** copies stored `.del` bytes unchanged into the local Tantivy directory, then writes live-only replacement segments. The next snapshot drops the old segments and delete companions.
 - **Expiration and garbage collection:** remove old files later; neither is needed to hide a deleted document.
