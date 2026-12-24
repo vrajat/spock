@@ -1,51 +1,42 @@
-# What a commit writes
+# Metadata for large search indexes
 
-A commit names the files that make up the current version of the index. In Iceberg, the writer puts the new data file in storage. The commit adds a manifest entry for it, writes a new manifest list and a new `metadata.json`, and swaps the catalog's pointer to that file. Nothing is overwritten. A reader that pinned v1 keeps reading the v1 files. [Iceberg snapshots](https://iceberg.apache.org/spec/#snapshots)
+A writer uses metadata to publish changes to a dataset. A reader uses it to find the current version and decide what to read. Start with one Tantivy segment containing events A and B.
 
-In Tantivy, the commit writes the new segment's component files and rewrites `meta.json`, the one file that lists the searchable segments. The previous `meta.json` is not archived. It is replaced. The old component files stay on disk, unreferenced, until garbage collection deletes them.
+## Writers publish changes
+
+One batch adds C and updates B. Tantivy writes B′ and C into a new segment and marks old B deleted in a separate `.del` file. A delete on its own needs only the delete state. Replacing `meta.json` publishes the new segment list and delete state together. [Deletes in immutable segments](deletes.md)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/metadata-files.png">
-  <img src="assets/metadata-files.gif" width="800" height="540" alt="Iceberg and Tantivy after one commit. Iceberg: the catalog points to metadata.json v2, which leads through a new manifest list and manifest to data file 2; the v1 chain, ending at data file 1, is retained and still readable until expire_snapshots removes it. Tantivy: the rewritten meta.json points at merged segment M only; the previous meta.json is gone; S1 and S2 sit unreferenced until garbage collection deletes them.">
+  <img src="assets/metadata-files.gif" width="750" height="360" alt="Tantivy starts with segment S1 containing A and B. The writer prepares a .del file for S1 to hide B and writes segment S2 with B′ and C. Replacing meta.json publishes both changes together.">
 </picture>
 
-## Three levels in Iceberg, one file in Tantivy
+## Readers open the current version
 
-Iceberg puts three metadata levels between a reader and the data. The table's `metadata.json` holds the schema, properties, the `snapshots` list and `current-snapshot-id`. Each snapshot points to a manifest list, and each manifest carries one entry per data file, with column statistics for planning. Tantivy collapses the three into one file: `meta.json` lists the segments directly, next to the schema and the last commit's opstamp, a counter that orders operations. A segment entry is three facts:
+On reload, Tantivy reads `meta.json` and opens a reader for each listed segment. The new searcher sees S1, its delete bitset, and S2. A searcher obtained before the reload keeps its earlier view.
 
-```text
-{"segment_id": "<uuid>", "max_doc": 3,
- "deletes": {"num_deleted_docs": 1, "opstamp": 42}}
-```
+## Filters narrow the search
 
-`deletes` is `null` when the segment has none. That entry is the whole per-file record. There are no column statistics, nothing like a manifest entry's value counts, null counts and lower and upper bounds, so Tantivy's metadata cannot prune a segment by the values inside it. `max_doc` and the delete count are all a reader gets. [Tantivy's IndexMeta source](https://docs.rs/tantivy/latest/src/tantivy/index/index_meta.rs.html)
+Take a filter for December 15–31. Store `event_date` as a [fast field](segments.md), so Tantivy can look for dates in a column within each segment. The dates for old B and B′ both match. S1’s live-document bitset excludes old B, so the query returns B′. [How a query runs](query-execution.md)
 
-The delete entry is also a filename: the `.del` companion is `<segment-id>.<opstamp>.del`. An entry references exactly one generation. A commit with new deletes starts from the segment's current alive bitset, applies the new operations, and writes the full result as a new `.del` under the new opstamp. The next `meta.json` names that generation; the old `.del` joins the unreferenced files. [Tantivy's advance_deletes](https://docs.rs/tantivy/latest/tantivy/indexer/fn.advance_deletes.html)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/metadata-reader.png">
+  <img src="assets/metadata-reader.gif" width="750" height="360" alt="For December 15–31, both old B on December 18 and B′ on December 20 match the date. S1’s delete bitset hides old B. A and C fall outside the date range, leaving B′. Starting the filter on December 19 rules out S1 from its date bounds.">
+</picture>
 
-There is no snapshot chain. `meta.json` has no parent ids, no snapshot list, no timestamped log, nothing an earlier version could be rebuilt from. The atomic write that replaces it guarantees a reader sees the old file or the new one, never a half-written one. There is no history to roll back to.
+Move the start date to December 19. Tantivy checks both segment readers. S1’s date column ends on December 18, so Tantivy skips its date scan and finds B′ in S2. `meta.json` lists the segments and their delete state. The date bounds are in the segment’s fast field, which Tantivy accesses through the open segment reader.
 
-## How each engine cleans up
+## How Iceberg manages files
 
-Both engines leak files on purpose. A commit that stops referencing a file does not delete it, because a reader may still need the old version. The cleanup is where they diverge.
+Iceberg describes a version of a table with a **snapshot**. The snapshot points to **manifests** that list its data and delete files. A commit publishes the new snapshot with an atomic change to the table’s metadata pointer. A reader can keep using the snapshot it opened. [Iceberg snapshots](https://iceberg.apache.org/spec/#snapshots)
 
-Iceberg deletes a data file only when no retained snapshot references it. `expire_snapshots` removes snapshots older than a timestamp from the metadata, which is what eventually makes those files deletable. [Iceberg maintenance](https://iceberg.apache.org/docs/latest/maintenance/#expire-snapshots)
+- **Independent writers.** Writers can prepare files in parallel. If two writers append from the same snapshot, one publishes first and the other can retry its append against the new snapshot. [Iceberg commit retries](https://iceberg.apache.org/spec/#commit-conflict-resolution-and-retry)
+- **Pruning before files are opened.** Manifests can record per-file bounds. If a manifest records the date bounds for S1 and S2, a query for December 19–31 can skip opening S1 because its latest date is December 18. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning)
 
-Tantivy's directory keeps `.managed.json`, a registry of files Tantivy has created and not deleted. Garbage collection lists the files of the segments the index still tracks, each segment's components plus exactly one `.del` at its current opstamp, and deletes every managed file outside that set. Superseded `.del` generations and replaced segments go here. It is `expire_snapshots` with no timestamps and no snapshot list, because the referenced set is exactly one version big. [Tantivy's ManagedDirectory](https://docs.rs/tantivy/latest/tantivy/directory/struct.ManagedDirectory.html)
+![The manifest records that S1 spans November 20 through December 18 and S2 spans December 3 through December 20. For a query starting December 19, the storage system skips S1 and opens only S2. Tantivy finds B′ in S2.](assets/metadata-pruning.png)
 
-## What plays the role of delete files
+## Spock uses Iceberg to manage Tantivy segments
 
-Iceberg hides rows with companion delete files applied at read time: positional deletes (data file path and row position) and equality deletes (column values, like `id = 5`). Tantivy hides documents with one alive bitset per segment, the `.del` file above, also applied at read time. The bitset leaves when a merge writes the live documents into a new segment. The mechanism is in [Deletes in immutable segments](deletes.md); the cleanup is in [Merging segments](merging.md).
+Spock stores Tantivy segments in object storage as Iceberg data files. In the example above, a Spock writer would publish S2 and the delete file for old B in the same snapshot. On S3, Spock uses `If-Match` to update the metadata pointer. If another writer commits first, Spock resolves the changes against the new snapshot before retrying. [Spock’s commit protocol](https://spock.vrajat.com/how-it-works/#commit-protocol)
 
-## The two systems in one table
-
-| | Iceberg | Tantivy |
-| --- | --- | --- |
-| Current version | A catalog pointer to the newest `metadata.json` | `meta.json` itself, atomically replaced |
-| Version history | Snapshot list with parent ids; time travel | None: the replaced file is gone |
-| Per-file statistics | Manifest entries: value counts, null counts, bounds | None: `max_doc` and delete counts |
-| Delete companions | Positional and equality delete files, applied at read | Per-segment alive bitsets, applied at read, dropped by merges |
-| Unreferenced files | `expire_snapshots`, then delete what no snapshot references | `.managed.json` GC deletes files outside the live set |
-
-## Where Spock draws the boundary
-
-Spock keeps Tantivy's segment format and Iceberg's metadata tree, and drops Tantivy's own metadata files. Every Puffin segment object is an Iceberg data file, so a snapshot's manifest entries are the segment list. The Iceberg snapshot does `meta.json`'s job. When a reader needs real `meta.json` bytes, Spock builds them from each segment's `spock-segment-meta-v1` blob and serves them from memory; a merge writes the same bytes into its working directory. No `meta.json` object exists in storage. Tantivy never offered a choice of version; in Spock, the version is the snapshot a reader pins. [Snapshots](segments.md#snapshots)
+A Spock reader opens the segments and delete files listed in its snapshot and builds the `meta.json` that Tantivy needs. For the date query above, Spock opens S1 and S2 and runs the filter in Tantivy. [Spock’s read path](https://spock.vrajat.com/how-it-works/#reader-rounds)

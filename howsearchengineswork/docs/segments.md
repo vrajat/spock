@@ -6,7 +6,7 @@ A **segment** is a self-contained index for a subset of the documents. A searche
 
 An Iceberg **snapshot** is a committed version of a table. A reader pins one snapshot and sees the files recorded by that version, even if a later write publishes another. [Spock’s snapshot read path](https://spock.vrajat.com/how-it-works/#reader-rounds)
 
-Tantivy covers the same job with one `meta.json` and none of the history: [What a commit writes](metadata.md).
+[Metadata for large search indexes](metadata.md) explains how readers find the files in a snapshot and how writers publish the next one.
 
 ## The segment on disk
 

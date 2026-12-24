@@ -4,6 +4,34 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-24 Iceberg and Spock sections, learn-metadata@b3f1d07
+
+Retitled the [lesson](../../howsearchengineswork/docs/metadata.md) **Metadata for large search indexes** and updated the navigation and segments link. The Iceberg section introduces snapshots, manifests, independent commits, and file pruning. The Spock section uses the same example to explain snapshot commits and the current reader path. `make learn-build UV='uv --offline'` and `git diff --check` passed. HTTP checks confirmed the new title, section order, diagram, and segments link on the port 8004 preview.
+
+## 2026-12-24 Iceberg as the metadata layer, learn-metadata@b3f1d07
+
+Reframed the [Iceberg section](../../howsearchengineswork/docs/metadata.md) around a storage system that uses Iceberg to manage Tantivy segments. The diagram now shows how manifest bounds let the system open just S2 from the same S1/S2 example. The site build and `git diff --check` passed, and HTTP checks verified the revised section and diagram on port 8004.
+
+## 2026-12-24 Iceberg comparison, learn-metadata@b3f1d07
+
+The [lesson’s comparison](../../howsearchengineswork/docs/metadata.md) focuses on independent writers and pruning before opening data files. The pruning diagram now uses the same December 19–31 range as the Tantivy example. Verified Tantivy 0.27’s segment metadata fields and writer lock. The learning-site build and `git diff --check` passed, and the port 8004 preview serves the updated section and diagram.
+
+## 2026-12-24 reader filtering example, learn-metadata@b3f1d07
+
+Split reload and filtering in the [metadata lesson](../../howsearchengineswork/docs/metadata.md). The reader animation now narrows the date range to show Tantivy ruling out S1 from its fast-field bounds after the segment reader is open. Checked the behavior against Tantivy 0.27’s `open_segment_readers`, `search_with_executor`, and `search_on_u64_ff`. The build and `git diff --check` passed. HTTP checks confirmed both headings and the updated GIF and still on the port 8004 preview.
+
+## 2026-12-24 metadata visuals, learn-metadata@b3f1d07
+
+The [metadata lesson](../../howsearchengineswork/docs/metadata.md) now starts with Tantivy. Two animations follow the same events through a commit, a reload, and a date query. A short Iceberg comparison and a static diagram show how file bounds can rule out a file before opening it. [metadata-files.py](../../howsearchengineswork/scripts/metadata-files.py) regenerates the GIFs and PNGs with Pillow and DejaVu Sans.
+
+`make learn-build UV='uv --offline'` and `git diff --check` passed. Chromium verified the animations at 1280px and 390px, the static fallbacks at 390px with reduced motion, and no page-level horizontal overflow. Local edits are ready for review at `http://192.168.0.128:8004/metadata/`.
+
+## 2026-12-24 metadata lesson revision, learn-metadata@b3f1d07
+
+Local edits revise the [writing guide](../../AGENTS.md#writing-style) around how an explanation develops from a workload, observation, or design choice. The [metadata lesson](../../howsearchengineswork/docs/metadata.md) follows one event dataset through scan planning, an append, and a merge. The snapshot table replaces the original animation and shows which files each version keeps. The navigation and [segments lesson](../../howsearchengineswork/docs/segments.md) use the new title.
+
+`make learn-build UV='uv --offline'` and `git diff --check` passed. The dev server rebuilt the final edit, and HTTP checks verified the lesson headings and links between the metadata, segments, and merging pages. The preview is at `http://192.168.0.128:8004/metadata/`, started with `make learn-serve UV='uv --offline' LEARN_HOST=192.168.0.128 LEARN_PORT=8004`. The next step is author review.
+
 ## 2026-12-22 merge lesson complete, learn-merge@14cfae8
 
 Built the [merging lesson](../../howsearchengineswork/docs/merging.md) at 583 `wc -w` words, in family with deletes (598) and segments (614). Its two idea-led sections: **Merging in Tantivy** continues the deletes corpus (S1 with A alive and C deleted, S2 with old B deleted, S3 with B′) into one live-only segment M with renumbered IDs and no delete file, then prices the trade — measured cold GETs 16.9/22.8/40.1/68.9 at 1/2/5/10 segments, every input byte rewritten, M cold for a warm reader until the cache covers it, old files until expire. **Merging in Spock** covers the manual `spock merge`, the pick policy (all live segments at two or more, a tenth-deleted threshold for one, reclaim when all deleted), MERGE_FANIN rounds with Tantivy's own policy off, the atomic Replace with stale retries and orphan cleanup, the exact token-total patch, and the measured merge cost (1,210 requests, $0.0011; storage 2.08 GB before expire, 1.00 GB after). The [diagram](../../howsearchengineswork/scripts/merge-segments.py) regenerates the pinned example deterministically; navigation adds the lesson after deletes, with cross-links from [segments](../../howsearchengineswork/docs/segments.md), [deletes](../../howsearchengineswork/docs/deletes.md) and [bm25](../../howsearchengineswork/docs/bm25.md).
