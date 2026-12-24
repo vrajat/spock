@@ -1,5 +1,15 @@
 # Learning site revisions
 
+## Research paper theme
+
+Readers should be able to follow an inverted-index walkthrough with the same visual cues they would find in a computer science proceedings paper. Use LaTeX-like serif typography, a ruled masthead, numbered figure captions, restrained rules around tables, and diagrams that use the same paper and ink palette as the lessons. Keep one reading column at web widths, with site and section navigation available beside it or in a mobile drawer.
+
+The theme covers the learning site’s eight pages and its existing figures. Keep lesson wording, URLs, anchors, search, and navigation. Redraw diagrams from editable generators with a shared palette. Animated figures keep their existing stages and provide a matching still for reduced motion. [AGENTS.md](../../AGENTS.md) records the maintenance workflow.
+
+Accept the theme when the site builds, all local links and images resolve, figures regenerate deterministically, and desktop and mobile checks cover navigation, typography, caption layout, dark mode, and reduced motion. Leave a live Zensical preview running on a dedicated port.
+
+## Earlier lesson revisions
+
 The lead review found that a beginner has to learn storage terms before seeing what a search engine does, and that the storage and query pages omit details needed to connect the examples to Spock. This revision addresses the seven improvements in [PROGRESS.md](PROGRESS.md). The candidate topics stay in the backlog for separate lessons.
 
 ## Page plan

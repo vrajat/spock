@@ -17,7 +17,10 @@ Deleting C changes the delete state, not the postings or stored source:
 - Tantivy writes `<segment-id>.<delete-opstamp>.del` as a new companion.
 - Its alive bitset uses `1` for alive and `0` for deleted: `[1, 0]`.
 
-![Segment 1 keeps A at local ID 0 and C at local ID 1. Its Tantivy .del companion has alive bits 1 and 0, so C is hidden without changing the segment. For the query storage, postings produce A and C, the alive bitset removes C, and only A remains.](assets/deletion-vector.png)
+<figure>
+  <img src="assets/deletion-vector.png" width="800" height="600" alt="Segment 1 keeps A at local ID 0 and C at local ID 1. Its Tantivy .del companion has alive bits 1 and 0, so C is hidden without changing the segment. For the query storage, postings produce A and C, the alive bitset removes C, and only A remains.">
+  <figcaption><strong>Figure 1.</strong> The alive bitset filters C from the query results while its postings remain in the segment.</figcaption>
+</figure>
 
 An update combines the same delete with an add. Suppose one batch deletes C and replaces B in S2 with B′ in S3:
 

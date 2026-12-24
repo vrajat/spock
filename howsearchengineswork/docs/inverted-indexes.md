@@ -18,10 +18,13 @@ For `iceberg AND storage`, intersect the document IDs in the two postings lists.
 
 In a sorted intersection, advance the cursor with the smaller document ID. When the two IDs agree, emit the match and advance both cursors. The search can stop as soon as one list runs out. Spock’s first segment gives a small example.
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/postings-intersection.png">
-  <img src="assets/postings-intersection.gif" width="800" height="540" alt="In Spock’s first segment, the iceberg list contains A and the storage list contains A and C. Both cursors start at A, so the AND query emits A. The iceberg list then runs out, so the intersection ends.">
-</picture>
+<figure>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/postings-intersection.png">
+    <img src="assets/postings-intersection.gif" width="800" height="540" alt="In Spock’s first segment, the iceberg list contains A and the storage list contains A and C. Both cursors start at A, so the AND query emits A. The iceberg list then runs out, so the intersection ends.">
+  </picture>
+  <figcaption><strong>Figure 1.</strong> A sorted postings intersection emits A and stops when the first list is exhausted.</figcaption>
+</figure>
 
 ## Check a phrase with positions
 
@@ -37,7 +40,10 @@ Positions depend on the analyzer and field. The indexer and query parser need co
 
 Spock indexes positions for `title` and `body`. For a `match_phrase` query over `body`, it analyzes the query text and passes the terms and their offsets to Tantivy. Tantivy checks positions for candidate documents within each segment. [Spock’s query clauses](https://spock.vrajat.com/opensearch/#query-clauses)
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/phrase-positions.png">
-  <img src="assets/phrase-positions.gif" width="800" height="540" alt="Spock reads the postings for iceberg and storage in each segment. Both terms occur in A and B. The phrase matches A at positions 1 and 2, and B at positions 2 and 3.">
-</picture>
+<figure>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/phrase-positions.png">
+    <img src="assets/phrase-positions.gif" width="800" height="540" alt="Spock reads the postings for iceberg and storage in each segment. Both terms occur in A and B. The phrase matches A at positions 1 and 2, and B at positions 2 and 3.">
+  </picture>
+  <figcaption><strong>Figure 2.</strong> Position checks find the phrase in A and B across two segments.</figcaption>
+</figure>

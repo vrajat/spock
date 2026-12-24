@@ -1,0 +1,351 @@
+@font-face {
+  font-family: KaTeX Main;
+  src: url("../assets/fonts/KaTeX_Main-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: KaTeX Main;
+  src: url("../assets/fonts/KaTeX_Main-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: KaTeX Main;
+  src: url("../assets/fonts/KaTeX_Main-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: KaTeX Main;
+  src: url("../assets/fonts/KaTeX_Main-BoldItalic.woff2") format("woff2");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  --paper-serif: "KaTeX Main", "Latin Modern Roman", "Times New Roman", serif;
+  --md-text-font-family: system-ui, sans-serif;
+  --md-code-font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+[data-md-color-scheme="default"] {
+  --paper-sheet: #fbf9f4;
+  --paper-surround: #f1ede4;
+  --paper-rule: #c5bcb0;
+  --paper-strong-rule: #82776b;
+  --paper-link: #243d63;
+  --md-default-bg-color: var(--paper-sheet);
+  --md-default-fg-color: #22201d;
+  --md-default-fg-color--light: #5f5750;
+  --md-default-fg-color--lighter: #dad1c6;
+  --md-default-fg-color--lightest: #eee7dd;
+  --md-primary-fg-color: var(--paper-sheet);
+  --md-primary-bg-color: var(--md-default-fg-color);
+  --md-accent-fg-color: #842f2b;
+  --md-accent-fg-color--transparent: #842f2b12;
+  --md-code-fg-color: #302925;
+  --md-code-bg-color: #f1ebe3;
+}
+
+[data-md-color-scheme="slate"] {
+  --paper-sheet: #24201e;
+  --paper-surround: #1d1a18;
+  --paper-rule: #514943;
+  --paper-strong-rule: #a29486;
+  --paper-link: #b5cbf0;
+  --md-default-bg-color: var(--paper-sheet);
+  --md-default-fg-color: #eee6da;
+  --md-default-fg-color--light: #c5b9ad;
+  --md-default-fg-color--lighter: #504842;
+  --md-default-fg-color--lightest: #37302b;
+  --md-primary-fg-color: var(--paper-sheet);
+  --md-primary-bg-color: var(--md-default-fg-color);
+  --md-accent-fg-color: #f2ada0;
+  --md-accent-fg-color--transparent: #f2ada01f;
+  --md-code-fg-color: #eee6da;
+  --md-code-bg-color: #302923;
+}
+
+/* The header, navigation, and footer retain Zensical's layout and controls. */
+.md-header {
+  color: var(--md-default-fg-color);
+  background: var(--paper-sheet);
+  border-block-start: 3px solid var(--md-accent-fg-color);
+  border-block-end: 1px solid var(--paper-rule);
+  box-shadow: none;
+}
+
+.md-grid {
+  max-inline-size: 74rem;
+}
+
+.md-header .md-logo {
+  color: var(--md-accent-fg-color);
+}
+
+.md-header__title {
+  font-family: var(--paper-serif);
+  font-size: clamp(.92rem, 2vw, 1.22rem);
+  letter-spacing: -.025em;
+}
+
+.md-header__topic + .md-header__topic {
+  font-size: .95rem;
+}
+
+.md-search .md-search__button {
+  background: var(--paper-surround);
+  border: 1px solid var(--paper-rule);
+  border-radius: 0;
+}
+
+.md-search .md-search__button:hover,
+.md-search .md-search__button:focus {
+  background: var(--md-default-fg-color--lightest);
+}
+
+.md-nav__item .md-nav__link {
+  line-height: 1.35;
+  border-radius: 0;
+}
+
+.md-nav--primary .md-nav__item .md-nav__link--active {
+  box-shadow: inset 2px 0 var(--md-accent-fg-color);
+}
+
+.md-nav--secondary .md-nav__title,
+.md-nav--primary > .md-nav__list > .md-nav__item--section > .md-nav__link {
+  color: var(--md-default-fg-color);
+  font-size: .62rem;
+  font-weight: 700;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+
+.md-main {
+  background: var(--paper-surround);
+}
+
+.md-footer {
+  --md-footer-bg-color: var(--paper-sheet);
+  --md-footer-bg-color--dark: var(--paper-sheet);
+  --md-footer-fg-color: var(--md-default-fg-color);
+  --md-footer-fg-color--light: var(--md-default-fg-color--light);
+  --md-footer-fg-color--lighter: var(--md-default-fg-color--light);
+  border-block-start: 1px solid var(--paper-rule);
+}
+
+/* Use a reading measure that also leaves room for full-width figures. */
+.md-main .md-content__inner {
+  --md-typeset-a-color: var(--paper-link);
+  counter-reset: paper-section;
+  max-inline-size: 41rem;
+  margin-inline: auto;
+  padding: clamp(1.25rem, 3vw, 2.35rem);
+  background: var(--paper-sheet);
+  font-family: var(--paper-serif);
+  font-size: 1rem;
+  line-height: 1.55;
+}
+
+.md-main .md-content__inner::before {
+  display: none;
+}
+
+.md-content__inner h1,
+.md-content__inner h2,
+.md-content__inner h3 {
+  color: var(--md-default-fg-color);
+  font-weight: 700;
+  line-height: 1.16;
+  text-wrap: balance;
+}
+
+.md-content__inner h1 {
+  padding-block: .85rem 1.15rem;
+  margin-block: 0 1.35rem;
+  border-block: 3px double var(--paper-strong-rule);
+  font-size: clamp(1.65rem, 4.1vw, 2.75rem);
+  letter-spacing: -.04em;
+  text-align: center;
+}
+
+.md-content__inner h2 {
+  padding-block-start: .7rem;
+  margin-block: 1.75rem .55rem;
+  border-block-start: 1px solid var(--paper-rule);
+  font-size: 1.43rem;
+  letter-spacing: -.025em;
+}
+
+.md-content__inner h2::before {
+  counter-increment: paper-section;
+  content: counter(paper-section) ". " / "";
+  color: var(--md-accent-fg-color);
+}
+
+.md-content__inner h3 {
+  font-size: 1.18rem;
+  letter-spacing: -.015em;
+}
+
+.md-content__inner :is(p, ul, ol, dd) a:not(.headerlink) {
+  text-decoration: underline;
+  text-decoration-thickness: .055em;
+  text-underline-offset: .16em;
+}
+
+.md-content__inner .headerlink {
+  color: var(--md-accent-fg-color);
+  font-size: .72em;
+}
+
+.md-content__inner code {
+  border-radius: 0;
+  font-size: .76em;
+}
+
+.md-content__inner pre {
+  border-block: 1px solid var(--paper-rule);
+}
+
+.md-content__inner table:not([class]) {
+  width: 100%;
+  border: 0;
+  border-block: 2px solid var(--paper-strong-rule);
+  border-radius: 0;
+  background: transparent;
+  font-size: .9em;
+  line-height: 1.35;
+}
+
+.md-content__inner table:not([class]) :is(th, td) {
+  padding: .5em .75em;
+  border-block-end: 0;
+}
+
+.md-content__inner table:not([class]) th {
+  border-block-end: 1px solid var(--paper-strong-rule);
+  background: transparent;
+}
+
+.md-content__inner table:not([class]) tbody tr + tr td {
+  border-block-start: 1px solid var(--paper-rule);
+}
+
+.md-content__inner figure {
+  width: 100%;
+  max-width: none;
+  padding-block: .7rem .65rem;
+  margin: 1.35rem 0;
+  border-block: 1px solid var(--paper-rule);
+}
+
+.md-content__inner figure picture {
+  display: block;
+}
+
+.md-content__inner figure img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+.md-content__inner figcaption {
+  max-width: none;
+  margin: .7rem .1rem 0;
+  color: var(--md-default-fg-color--light);
+  font-size: .85em;
+  font-style: normal;
+  line-height: 1.4;
+  text-align: start;
+}
+
+.md-content__inner figcaption strong {
+  color: var(--md-default-fg-color);
+}
+
+@media screen and (min-width: 76.25em) {
+  .md-main .md-content__inner {
+    margin-block: 1.15rem 2rem;
+    border: 1px solid var(--paper-rule);
+  }
+
+  .md-sidebar--secondary .md-sidebar__inner {
+    border-inline-start: 1px solid var(--paper-rule);
+  }
+}
+
+@media screen and (max-width: 44.984375em) {
+  .md-header__title {
+    min-inline-size: 0;
+    margin-inline: .2rem;
+    font-size: .86rem;
+  }
+
+  .md-header__topic {
+    inset-block: 0;
+    align-items: center;
+    line-height: 1.1;
+    white-space: normal;
+  }
+
+  .md-header__topic .md-ellipsis {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .md-main__inner {
+    margin-block-start: 0;
+  }
+
+  .md-main .md-content__inner {
+    padding-inline: .85rem;
+  }
+}
+
+@media print {
+  body {
+    background: #fff;
+  }
+
+  .md-main {
+    --paper-sheet: #fff;
+    --paper-surround: #fff;
+    --paper-rule: #aaa;
+    --paper-strong-rule: #666;
+    --paper-link: #243d63;
+    --md-default-fg-color: #22201d;
+    --md-default-fg-color--light: #5f5750;
+    --md-accent-fg-color: #842f2b;
+    --md-code-fg-color: #22201d;
+    --md-code-bg-color: #f3f3f3;
+    color: var(--md-default-fg-color);
+    color-scheme: light;
+  }
+
+  .md-header,
+  .md-sidebar,
+  .md-footer,
+  .md-content__inner .headerlink {
+    display: none;
+  }
+
+  .md-main .md-content__inner {
+    max-inline-size: none;
+    padding: 0;
+    border: 0;
+  }
+
+  .md-content__inner figure {
+    break-inside: avoid;
+  }
+}

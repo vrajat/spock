@@ -4,6 +4,22 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-24 research paper theme implementation, main@17d58bf + uncommitted
+
+The learning site now uses self-hosted Computer Modern-derived fonts, a ruled masthead, numbered sections, and compact tables. [paper.css](../../howsearchengineswork/docs/stylesheets/paper.css) also styles dark mode and print. Eleven numbered captions accompany the existing diagrams. [paper.py](../../howsearchengineswork/scripts/paper.py) supplies the figure palette and type. [render-figures.py](../../howsearchengineswork/scripts/render-figures.py) rebuilds all 20 assets, including five recovered animation generators. [AGENTS.md](../../AGENTS.md#learning-site-theme-and-figures) records how to maintain the theme.
+
+The independent review of `main@17d58bf + uncommitted` passed a strict offline Zensical build and found two styling issues. The follow-up corrected the dark link color and gave print output a light palette. The final `make learn-build UV='uv --offline'` and `git diff --check` passed. Two isolated regeneration runs with Pillow 12.3.0 reproduced all 20 assets byte-for-byte. GIF dimensions, frame count, timing, and loop behavior match `17d58bf`. Checked 306 local references, 11 captions, and seven reduced-motion alternatives. Chromium verified all eight lessons at 1440, 390, and 320 px, including light and dark themes, navigation, search, reduced motion, and print colors. The local checks and screenshots are in `/tmp/spock-check-paper.*`, `/tmp/spock-check-print.cjs`, and `/tmp/spock-paper-*.png`.
+
+The live preview is at `http://192.168.0.128:8005/`, started with `UV_CACHE_DIR=/tmp/spock-uv-cache make learn-serve UV='uv --offline' LEARN_HOST=0.0.0.0 LEARN_PORT=8005`. The next step is review of the preview. Browser checks were run in Chromium on Linux.
+
+## 2026-12-24 research paper theme plan, main@17d58bf + uncommitted
+
+1. **Site theme.** Owns `howsearchengineswork/zensical.toml` and `howsearchengineswork/docs/stylesheets/` (and `docs/assets/fonts/` if needed). Deliver a responsive computer science proceedings style with LaTeX-like serif typography, a ruled masthead, readable tables and code, and native search and navigation. Verify with `make learn-build UV='uv --offline'` and inspect the home and metadata pages in desktop and mobile browsers.
+2. **Figure generation.** Owns `howsearchengineswork/scripts/` and the existing PNG/GIF files in `howsearchengineswork/docs/assets/`. Ship reproducible paper-style figures and animations. Preserve diagrams' data, motion, and still equivalents. Verify by running the regeneration entry point twice and checking the output hashes and GIF/still pairs.
+3. **Captions and contributor guidance.** Owns `AGENTS.md` and the learning site's figure-bearing Markdown pages. Add semantic numbered captions, preserve the lesson text and reduced-motion sources, and document typography, figure generation, and preview commands. Verify with `git diff --check` and rendered HTML checks.
+
+The manager integrates and checks all eight pages, starts an independent live preview, and records the handoff.
+
 ## 2026-12-24 approved lesson, learn-metadata@59fb808
 
 The author approved [Metadata for large search indexes](../../howsearchengineswork/docs/metadata.md). The merge into `main` preserves `origin/main` at `ffc9a08` and `rkvv/main` at `93733fe`. It updates learning-site links to the public site’s reorganized read, write, and storage layout pages. `make learn-build docs-build UV='uv --offline'` passed, and all six distinct links from the built learning site to the built public site resolved, including their anchors.

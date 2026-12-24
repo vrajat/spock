@@ -8,7 +8,10 @@ Continue the deletes lesson: S1 holds A at local ID 0 and a deleted C at 1 (`[1,
 
 A merge reads all three with their alive bitsets, drops the deleted documents, renumbers the survivors, and writes one live-only segment M: local ID 0 holds A, local ID 1 holds B′, fully alive with contiguous IDs, no `.del`. Only alive documents enter the doc-ID mapping (`StackedWithDeletes` when any input has deletes); field norms merge first, for alive documents only; postings are filtered by that bitset and remapped.
 
-![Segments S1, S2 and S3 merge into one live-only segment. S1 keeps A at local ID 0 and hides C at local ID 1 with alive bits 1 and 0. S2 hides old B with alive bit 0. S3 holds B′ at local ID 0. The merged segment holds live documents only, A at local ID 0 and B′ at 1, with no delete file.](assets/merging.png)
+<figure>
+  <img src="assets/merging.png" width="800" height="600" alt="Segments S1, S2 and S3 merge into one live-only segment. S1 keeps A at local ID 0 and hides C at local ID 1 with alive bits 1 and 0. S2 hides old B with alive bit 0. S3 holds B′ at local ID 0. The merged segment holds live documents only, A at local ID 0 and B′ at 1, with no delete file.">
+  <figcaption><strong>Figure 1.</strong> Merging S1, S2, and S3 writes only A and B′, with contiguous local document IDs.</figcaption>
+</figure>
 
 C and old B stop existing in M:
 

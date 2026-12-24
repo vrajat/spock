@@ -1,37 +1,37 @@
-"""Draw the metadata lesson animations and stills using Pillow and DejaVu Sans."""
+"""Draw the metadata lesson animations and stills."""
 
-from pathlib import Path
+from PIL import Image, ImageDraw
 
-from PIL import Image, ImageDraw, ImageFont
+from paper import (
+    ASSETS, GRAY_FILL, GREEN, GREEN_FILL, INK, MUTED, NAVY, NAVY_FILL,
+    PAPER, RED, RED_FILL, RULE, WHITE, font, save_animation,
+)
 
-ASSETS = Path(__file__).resolve().parents[1] / "docs/assets"
-FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
 SIZE = (750, 360)
-REGULAR = ImageFont.truetype(FONT_DIR / "DejaVuSans.ttf", 23)
-BOLD = ImageFont.truetype(FONT_DIR / "DejaVuSans-Bold.ttf", 23)
-TITLE = ImageFont.truetype(FONT_DIR / "DejaVuSans-Bold.ttf", 30)
+REGULAR = font(23)
+BOLD = font(23, True)
+TITLE = font(30, True, "serif")
 
-INK = "#173149"
-MUTED = "#4e6376"
-BLUE = ("#e5f0fb", "#466686")
-GREEN = ("#e6f3eb", "#397353")
-RED = ("#faedea", "#965549")
-GRAY = ("#edf1f4", "#8091a0")
-WHITE = ("#ffffff", "#b2c0cc")
+READ_STATE = (NAVY_FILL, NAVY)
+LIVE_STATE = (GREEN_FILL, GREEN)
+DELETED_STATE = (RED_FILL, RED)
+SKIPPED_STATE = (GRAY_FILL, RULE)
+INITIAL_STATE = (WHITE, RULE)
 
 
 def frame(title, footer):
-    canvas = Image.new("RGB", SIZE, "#f4f7fa")
+    canvas = Image.new("RGB", SIZE, PAPER)
     draw = ImageDraw.Draw(canvas)
     draw.text((28, 20), title, font=TITLE, fill=INK, anchor="lt")
-    draw.line((28, 305, 722, 305), fill=WHITE[1], width=2)
+    draw.line((28, 57, 722, 57), fill=RULE, width=2)
+    draw.line((28, 305, 722, 305), fill=RULE, width=2)
     draw.text((28, 323), footer, font=REGULAR, fill=INK, anchor="lt")
     return canvas, draw
 
 
 def card(draw, rect, label, detail, colors):
     fill, outline = colors
-    draw.rounded_rectangle(rect, radius=12, fill=fill, outline=outline, width=2)
+    draw.rectangle(rect, fill=fill, outline=outline, width=2)
     x, y = rect[:2]
     draw.text((x + 15, y + 13), label, font=BOLD, fill=INK, anchor="lt")
     if detail:
@@ -41,10 +41,10 @@ def card(draw, rect, label, detail, colors):
 def writer(view, footer, prepared=False, published=False):
     canvas, draw = frame(view, footer)
     listed = "S1 + delete bitset, S2" if published else "S1"
-    card(draw, (28, 69, 722, 150), "Current meta.json", listed, BLUE)
-    card(draw, (28, 173, 248, 269), "Segment S1", "A, old B", WHITE)
+    card(draw, (28, 69, 722, 150), "Current meta.json", listed, READ_STATE)
+    card(draw, (28, 173, 248, 269), "Segment S1", "A, old B", INITIAL_STATE)
     if prepared:
-        color = GREEN if published else BLUE
+        color = LIVE_STATE if published else READ_STATE
         detail = "Old B hidden" if published else "Mark old B"
         card(draw, (265, 173, 485, 269), "S1 .del", detail, color)
         card(draw, (502, 173, 722, 269), "Segment S2", "B′, C", color)
@@ -70,30 +70,17 @@ def range_check():
     canvas, draw = frame("Query Dec 19–31", "S1’s date bounds rule it out. S2 returns B′.")
     draw.text((30, 74), "Segment S1", font=BOLD, fill=INK, anchor="lt")
     draw.text((383, 74), "Segment S2", font=BOLD, fill=INK, anchor="lt")
-    card(draw, (28, 106, 367, 282), "Nov 20–Dec 18", "Skip date scan", GRAY)
-    card(draw, (383, 106, 722, 188), "B′", "Dec 20", GREEN)
-    card(draw, (383, 200, 722, 282), "C", "Dec 3", GRAY)
+    card(draw, (28, 106, 367, 282), "Nov 20–Dec 18", "Skip date scan", SKIPPED_STATE)
+    card(draw, (383, 106, 722, 188), "B′", "Dec 20", LIVE_STATE)
+    card(draw, (383, 200, 722, 282), "C", "Dec 3", SKIPPED_STATE)
     return canvas
-
-
-def save(name, frames, durations, still):
-    first, *rest = frames
-    first.save(
-        ASSETS / f"{name}.gif",
-        save_all=True,
-        append_images=rest,
-        duration=durations,
-        loop=0,
-        optimize=True,
-    )
-    still.save(ASSETS / f"{name}.png", optimize=True)
 
 
 def pruning():
     canvas, draw = frame("Query Dec 19–31", "Open only S2. Tantivy finds B′.")
     draw.text((28, 74), "Date bounds from the manifest", font=BOLD, fill=INK, anchor="lt")
-    card(draw, (28, 109, 367, 204), "Segment S1", "Nov 20–Dec 18", GRAY)
-    card(draw, (383, 109, 722, 204), "Segment S2", "Dec 3–Dec 20", BLUE)
+    card(draw, (28, 109, 367, 204), "Segment S1", "Nov 20–Dec 18", SKIPPED_STATE)
+    card(draw, (383, 109, 722, 204), "Segment S2", "Dec 3–Dec 20", READ_STATE)
     draw.text((43, 224), "Skip", font=BOLD, fill=INK, anchor="lt")
     draw.text((398, 224), "Open", font=BOLD, fill=INK, anchor="lt")
     canvas.save(ASSETS / "metadata-pruning.png", optimize=True)
@@ -104,7 +91,7 @@ def main():
         "Publish the batch", "The segment and delete bitset become visible together.",
         prepared=True, published=True,
     )
-    save(
+    save_animation(
         "metadata-files",
         [
             writer("Start with one segment", "A and B are visible."),
@@ -115,23 +102,25 @@ def main():
             committed,
         ],
         [2100, 3300, 4800],
-        committed,
     )
 
     result = reader(
         "Query Dec 15–31", "Return B′. The bitset hides the matching old B.",
-        (GRAY, RED, GREEN, GRAY),
+        (SKIPPED_STATE, DELETED_STATE, LIVE_STATE, SKIPPED_STATE),
     )
-    save(
+    save_animation(
         "metadata-reader",
         [
-            reader("Query Dec 15–31", "Check both segment readers.", (WHITE,) * 4),
-            reader("Query Dec 15–31", "Two documents match the date filter.", (GRAY, BLUE, BLUE, GRAY)),
+            reader("Query Dec 15–31", "Check both segment readers.", (INITIAL_STATE,) * 4),
+            reader(
+                "Query Dec 15–31", "Two documents match the date filter.",
+                (SKIPPED_STATE, READ_STATE, READ_STATE, SKIPPED_STATE),
+            ),
             result,
             range_check(),
         ],
         [2100, 2900, 4500, 4800],
-        result,
+        still=result,
     )
     pruning()
 

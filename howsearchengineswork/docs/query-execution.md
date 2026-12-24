@@ -15,10 +15,13 @@ Use the [three-document collection](index.md) and ask for the top two results in
 
 Spock passes the query to Tantivy, whose searcher scores and collects hits across the open segments. A and B have the highest scores. Spock uses their document references to fetch `_source` from the doc store after collection. [Spock’s search path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/query-execution.png">
-  <img src="assets/query-execution.gif" width="800" height="540" alt="Spock analyzes iceberg OR storage for the body field. Tantivy reads postings, matches A and C in segment 1 and B in segment 2, and collects the highest-scoring references by segment and local document ID. A at 0.759 and B at 0.677 are the global top two. Spock fetches their stored source documents.">
-</picture>
+<figure>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/query-execution.png">
+    <img src="assets/query-execution.gif" width="800" height="540" alt="Spock analyzes iceberg OR storage for the body field. Tantivy reads postings, matches A and C in segment 1 and B in segment 2, and collects the highest-scoring references by segment and local document ID. A at 0.759 and B at 0.677 are the global top two. Spock fetches their stored source documents.">
+  </picture>
+  <figcaption><strong>Figure 1.</strong> Spock fetches stored source after Tantivy combines the highest-scoring references across segments.</figcaption>
+</figure>
 
 The scores decide which documents survive collection. [BM25](bm25.md) works out those scores from the same three documents.
 

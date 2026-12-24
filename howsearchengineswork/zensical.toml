@@ -6,6 +6,7 @@ docs_dir = "docs"
 site_dir = "site"
 repo_url = "https://github.com/vrajat/spock"
 repo_name = "vrajat/spock"
+extra_css = ["stylesheets/paper.css"]
 nav = [
   {"What is a search engine?" = "index.md"},
   {"Index storage" = [
@@ -22,6 +23,7 @@ nav = [
 ]
 
 [project.theme]
+font = false
 features = [
   "navigation.instant",
   "navigation.sections",

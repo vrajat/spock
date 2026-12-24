@@ -57,3 +57,12 @@ When editing, preserve the author's wording, useful examples, and structure wher
 Use local MinIO for cache experiments unless the task calls for cloud measurements. Put the latency proxy in [scripts/bench](scripts/bench/) in front of it to emulate S3 request latency and per-connection bandwidth. Benchmark release builds. Record sample count, build profile, dataset, cache configuration, and the emulated latency and bandwidth. Report reader open, refresh, and query costs separately. Label what the run measured and what still needs verification.
 
 The Spock public site is under `website/`. The separate learning site is under `howsearchengineswork/`. Use the site and preview port appropriate to the task. Keep benchmark pages focused on the result, with diagrams and compact tables where they help.
+
+## Learning site theme and figures
+
+Keep the learning site in the style of computer science proceedings. Use LaTeX-like serif typography for reading and headings, monospace for code and identifiers, restrained rules for tables, and a readable article measure at desktop and mobile widths. Edit the [paper stylesheet](howsearchengineswork/docs/stylesheets/paper.css) within the learning site. Preserve the lesson navigation, search, and heading anchors when changing the theme.
+
+- Draw technical figures with the shared paper palette and typography in [paper.py](howsearchengineswork/scripts/paper.py). Use line weight, labels, or symbols alongside color to distinguish states. Keep labels legible when the figure scales down on a phone.
+- Keep the editable generator with its PNG and GIF outputs. Register new generators with [render-figures.py](howsearchengineswork/scripts/render-figures.py). Regenerate the assets from the repository root with `python3 howsearchengineswork/scripts/render-figures.py`. The generators need Pillow and DejaVu fonts under `/usr/share/fonts/truetype/dejavu`.
+- Use `<figure>` with a visible `<figcaption>` numbered in lesson order. Give each image alt text that describes the mechanism or result. For an animated figure, put the GIF and an informative same-size PNG in a `<picture>` and select the PNG with `<source media="(prefers-reduced-motion: reduce)">`.
+- Run `make learn-build` and verify the rendered lesson at desktop and mobile widths, including figure links, captions, and the reduced-motion stills. Start the learning-site preview with `make learn-serve LEARN_PORT=8005`. Set `LEARN_HOST=0.0.0.0` when a LAN preview is needed and use an open port if 8005 is occupied.
