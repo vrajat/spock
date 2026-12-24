@@ -6,6 +6,8 @@ A **segment** is a self-contained index for a subset of the documents. A searche
 
 An Iceberg **snapshot** is a committed version of a table. A reader pins one snapshot and sees the files recorded by that version, even if a later write publishes another. [Spock’s snapshot read path](https://spock.vrajat.com/how-it-works/#reader-rounds)
 
+Tantivy covers the same job with one `meta.json` and none of the history: [What a commit writes](metadata.md).
+
 ## The segment on disk
 
 Tantivy gives each segment several component files. Spock packs them into one Puffin object. Its footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. When opening a segment, Spock makes one suffix GET that returns the footer, segment metadata and hotcache together. That hotcache contains bytes Tantivy needs to open the segment, so opening it takes one object-store request. [Spock’s segment format](https://spock.vrajat.com/how-it-works/#segment-files)

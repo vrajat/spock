@@ -40,6 +40,29 @@ Build a feature in this order:
 
 The agents in `.opencode/agents/` fix a model for each role. `explore` runs on a small, cheap model, and `engineer` and `lead` run on the default model set in `.opencode/opencode.jsonc`. A subagent without a configured model inherits the manager's model, so give every new agent a model. Never use a model whose ID ends in `-fast`: on OpenCode Go it costs about twice as much per token and has a much lower monthly allowance.
 
+## Writing style
+
+All prose in this repo — lessons, website pages, project records, and agent replies — is written in Rajat's voice: pragmatic, structured, engineering-focused, and example-driven. It should read like an engineer explaining a concept to themselves and other experienced engineers.
+
+Prefer:
+
+- Concrete problem statements. Open with a plain, present-tense sentence about what the subject does: "A search engine retrieves documents from a collection and returns the best matches first." The subject is the concept, never a scene. No "One commit lands on an Iceberg table", no "Imagine", no question hooks.
+- Short paragraphs. Short sentences.
+- Bullets and tables. Use tables for comparisons, once, not repeated across sections.
+- Small, realistic examples tied to the subject: the A/B/C corpus on the learning site, measured requests and dollars on the website, real code from `src/`.
+- Explicit mental models, and a practical rule at the end of a section.
+
+Avoid:
+
+- Broad motivational framing and clever prose.
+- Leading with jargon. Introduce a term only after the reader has seen the problem it solves, and translate it in plain language.
+- Long abstract explanations before examples.
+- Covering every edge case in one piece. Keep each piece narrowly scoped.
+
+Headings describe the reader's next question, not a difficulty level ("Deep Dive", "Advanced Concepts"), and a heading must make sense before its section is read. Titles name the concept in the site's vocabulary; no lesson title names a product. "Where the three levels went" is wrong because the heading cannot say what the levels are; "Three levels in Iceberg, one file in Tantivy" is right.
+
+When improving an existing piece, preserve its flow and core content unless explicitly asked to restructure: add bridge paragraphs, define jargon before relying on it, improve headings, tighten summaries, keep correct examples intact. Do not rewrite a piece into a different article unless asked.
+
 ## Benchmarks and docs
 
 Use local MinIO for cache experiments unless the task calls for cloud measurements. Record sample count, build profile, dataset, cache configuration, and simulated latency. Report reader open, refresh, and query costs separately. Label what the run measured and what still needs verification.

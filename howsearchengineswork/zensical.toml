@@ -13,6 +13,7 @@ nav = [
     {"What’s inside a segment?" = "segments.md"},
     {"Deletes in immutable segments" = "deletes.md"},
     {"Merging segments" = "merging.md"},
+    {"What a commit writes" = "metadata.md"},
   ]},
   {"Query execution" = [
     {"How a query runs" = "query-execution.md"},
