@@ -4,6 +4,12 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-24 laptop readability preview, main@73e97f7 + uncommitted
+
+Committed the approved preview baseline locally as `73e97f7`. The follow-up in [paper.css](../../howsearchengineswork/docs/stylesheets/paper.css) uses an 18 px body and tighter heading spacing at laptop widths. The paper color now extends behind the sidebars in both palettes. A lighter rule, small corner radius, and subtle highlight soften the article edge. The mobile layout keeps the baseline styles.
+
+`make learn-build UV='uv --offline'` and `git diff --check` passed. Compared the home and metadata lessons in Chromium at 1024, 1280, and 1366 px, plus 390 px as a mobile control. At 1366 × 768, the home page's example heading moves from 587 px to 474 px from the top while the first line still fits 83 characters. All eight lessons passed the responsive, search, navigation, print, and reduced-motion checks. Before and after screenshots are in `/tmp/spock-paper-compare-*.png`. The live [preview](http://192.168.0.128:8005/) serves the follow-up for review.
+
 ## 2026-12-24 research paper theme implementation, main@17d58bf + uncommitted
 
 The learning site now uses self-hosted Computer Modern-derived fonts, a ruled masthead, numbered sections, and compact tables. [paper.css](../../howsearchengineswork/docs/stylesheets/paper.css) also styles dark mode and print. Eleven numbered captions accompany the existing diagrams. [paper.py](../../howsearchengineswork/scripts/paper.py) supplies the figure palette and type. [render-figures.py](../../howsearchengineswork/scripts/render-figures.py) rebuilds all 20 assets, including five recovered animation generators. [AGENTS.md](../../AGENTS.md#learning-site-theme-and-figures) records how to maintain the theme.
