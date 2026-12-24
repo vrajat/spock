@@ -6,6 +6,8 @@ Spock stores Tantivy segments on object storage and uses Iceberg for snapshots. 
 
 Keep `main` and all shared branches in sync across all applicable remotes. When pushing a change, fetch and compare the branch tips, push the same commit to each applicable remote, and verify that the tips match. If histories diverge, resolve the divergence before pushing. Keep local-only branches local and honor any limits on where a branch may be published.
 
+The Builder service signs every commit as `1638298+vrajat@users.noreply.github.com` — the global git config covers local commits, and the forge `builder` account's primary email covers squash merges and other forge-made commits. Never use `builder@rkvv.in` in a commit: GitHub's email-privacy block (GH007) rejects pushes that expose it, and the same commit must reach both remotes unamended. `github.com/vrajat/spock` is fetched read-only as the `github` remote for tip comparison; its pushes are made by the maintainer.
+
 ## Project records
 
 For each project or experiment, use a dedicated directory under `engg/<project>/`. Put the problem, scope, and acceptance criteria in a PRD and implementation choices and validation in a TRD. Combine them in `DESIGN.md` when a single document is easier to follow. Link to existing canonical documents when they already cover the design.
@@ -37,6 +39,18 @@ Build a feature in this order:
 ## Models
 
 The agents in `.opencode/agents/` fix a model for each role. `explore` runs on a small, cheap model, and `engineer` and `lead` run on the default model set in `.opencode/opencode.jsonc`. A subagent without a configured model inherits the manager's model, so give every new agent a model. Never use a model whose ID ends in `-fast`: on OpenCode Go it costs about twice as much per token and has a much lower monthly allowance.
+
+## Writing style
+
+Write for engineers who want to understand how a system behaves well enough to make a decision about it.
+
+- Start with a workload, an observation, or a design choice. State it plainly. In an investigation, say what you expected and what you observed when that helps explain the next step.
+- Give the reader one concrete example and carry it through the piece. Introduce each term or implementation detail when it explains what happens in that example.
+- Show the SQL, trace, measurement, or file layout when the reader needs it to follow the reasoning. Give measurements their workload and conditions. Explain what changes as the workload grows.
+- Use short paragraphs and headings that tell the reader what each section explains. Use tables for comparisons and diagrams for relationships that are easier to see. Use first person when describing work you did or a choice you made.
+- End with the conclusion the example supports. If you recommend a choice, say when it fits and what would change the decision.
+
+When editing, preserve the author's wording, useful examples, and structure where they serve the requested goal.
 
 ## Benchmarks and docs
 

@@ -30,3 +30,17 @@ The explanation has two idea-led sections: **Deletes and Updates in Tantivy** es
 - Navigation and contextual links make the lesson discoverable, and the static diagram remains legible at desktop and mobile widths.
 
 Validate Tantivy format statements against Tantivy 0.27's alive-bitset, segment metadata, and delete-advance code. Keep the assumed storage direction distinct from the current implementation in project records. Run `make learn-build`, check rendered links and assets, and inspect the lesson and diagram in a browser.
+
+## Merging segments
+
+The lesson explains what a merge does and what it buys back. Scope: Tantivy's live-only merge (alive bitsets applied, deleted documents dropped, local IDs renumbered, no delete companion in the output), what merging buys back (fewer segment readers, reclaimed bytes, corrected BM25 statistics) and its price (write-path rewrite, a new cold object for a warm reader, old files retained until expire), plus Spock's maintainer operation: the pick policy, fan-in rounds with Tantivy's own policy disabled, the atomic Replace snapshot with stale retries, the exact token-total patch, and the measured W1M costs. Out of scope: automatic background policies, since Spock merges only on request, and how expiration and garbage collection pick files, which stay with the deletes lesson's pointers.
+
+Acceptance criteria:
+
+- Two idea-led sections: **Merging in Tantivy** explains the mechanism generically, continuing the A/B/C corpus from the deletes lesson; **Merging in Spock** is the implementation example and appears last.
+- The example shows S1, S2 and S3 becoming one live-only segment with renumbered local IDs and no delete file.
+- The buys-back cites the measured cold GET counts per segment count, and the price cites the measured merge cost and the storage drop after expire, labeled as the W1M S3 run.
+- The statistics claim links back to the BM25 and deletes lessons, and navigation and cross-links make the lesson discoverable.
+- The diagram regenerates from a script under `howsearchengineswork/scripts/` and stays legible at desktop and mobile widths.
+
+Validate every statement against `src/maintainer/merge.rs`, `src/table/snapshot.rs`, `src/maintainer/tokens.rs`, `src/bin/spock.rs` and Tantivy 0.27's merger code. Run `make learn-build`, check rendered links and assets, and inspect the lesson in a browser.

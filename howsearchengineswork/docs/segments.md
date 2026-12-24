@@ -4,11 +4,13 @@ A **segment** is a self-contained index for a subset of the documents. A searche
 
 ## Snapshots
 
-An Iceberg **snapshot** is a committed version of a table. A reader pins one snapshot and sees the files recorded by that version, even if a later write publishes another. [Spock’s snapshot read path](https://spock.vrajat.com/how-it-works/#reader-rounds)
+An Iceberg **snapshot** is a committed version of a table. A reader pins one snapshot and sees the files recorded by that version, even if a later write publishes another. [Spock’s snapshot read path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)
+
+[Metadata for large search indexes](metadata.md) explains how readers find the files in a snapshot and how writers publish the next one.
 
 ## The segment on disk
 
-Tantivy gives each segment several component files. Spock packs them into one Puffin object. Its footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. When opening a segment, Spock makes one suffix GET that returns the footer, segment metadata and hotcache together. That hotcache contains bytes Tantivy needs to open the segment, so opening it takes one object-store request. [Spock’s segment format](https://spock.vrajat.com/how-it-works/#segment-files)
+Tantivy gives each segment several component files. Spock packs them into one Puffin object. Its footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. When opening a segment, Spock makes one suffix GET that returns the footer, segment metadata and hotcache together. That hotcache contains bytes Tantivy needs to open the segment, so opening it takes one object-store request. [Spock’s segment format](https://spock.vrajat.com/how-it-works/layout/#segment-files)
 
 ![A Puffin segment in byte order. The footer points to the Tantivy component files, segment metadata and hotcache. A single suffix GET covers segment metadata, hotcache and the footer.](assets/segment-layout.png)
 
@@ -26,7 +28,7 @@ Tantivy also supports fast fields, which store a field such as publication date 
 
 ## Follow a Spock hit through one segment
 
-In Spock, Tantivy reads the dictionary, postings, and positions to find the phrase in A. Scoring uses field length and collection statistics. [Spock’s search path](https://spock.vrajat.com/how-it-works/#reader-rounds)
+In Spock, Tantivy reads the dictionary, postings, and positions to find the phrase in A. Scoring uses field length and collection statistics. [Spock’s search path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/segment-components.png">
@@ -37,7 +39,7 @@ The document labels in the figure stand in for segment-local IDs. For example, A
 
 ## Why keep multiple segments?
 
-The writer can build another segment when documents arrive. A reader can search the existing segments and the new one as parts of the same index once the new segment is visible. Later, a merge can combine several small segments. This trades work on the write path for fewer segment readers on the search path. In the measured Spock run, cold queries averaged 16.9 GETs with one segment, 22.8 with two, 40.1 with five and 68.9 with ten. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
+The writer can build another segment when documents arrive. A reader can search the existing segments and the new one as parts of the same index once the new segment is visible. Later, [a merge](merging.md) can combine several small segments. This trades work on the write path for fewer segment readers on the search path. In the measured Spock run, cold queries averaged 16.9 GETs with one segment, 22.8 with two, 40.1 with five and 68.9 with ten. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
 
 Segments are immutable, so a delete cannot cross out a posting or remove a stored document in place. [Deletes in immutable segments](deletes.md) shows how a separate deletion vector hides the document until a merge reclaims its space.
 

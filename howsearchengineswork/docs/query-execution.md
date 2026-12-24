@@ -13,7 +13,7 @@ Use the [three-document collection](index.md) and ask for the top two results in
 
 ## Follow the request through Spock
 
-Spock passes the query to Tantivy, whose searcher scores and collects hits across the open segments. A and B have the highest scores. Spock uses their document references to fetch `_source` from the doc store after collection. [Spock’s search path](https://spock.vrajat.com/how-it-works/#reader-rounds)
+Spock passes the query to Tantivy, whose searcher scores and collects hits across the open segments. A and B have the highest scores. Spock uses their document references to fetch `_source` from the doc store after collection. [Spock’s search path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/query-execution.png">
