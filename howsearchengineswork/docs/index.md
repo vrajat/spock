@@ -16,4 +16,4 @@ Suppose the collection has three documents, each with a single searchable `body`
 
 The query `iceberg OR storage` matches all three documents. If the caller asks for two results, the engine scores the matches and returns the two highest-ranked documents.
 
-[Inverted indexes and phrase queries](inverted-indexes.md) shows how the engine finds these matches. [How a query runs](query-execution.md) follows the request from query text to ranked results and shows where `lang = 'en'` fits.
+[Inverted indexes and phrase queries](inverted-indexes.md) shows how the engine finds these matches. [Query Execution](query-execution.md) follows the request from query text to ranked results and shows where `lang = 'en'` fits.

@@ -49,4 +49,4 @@ The writer can build another segment when documents arrive. A reader can search 
 
 Segments are immutable, so a delete cannot cross out a posting or remove a stored document in place. [Deletes in immutable segments](deletes.md) shows how a separate deletion vector hides the document until a merge reclaims its space.
 
-The query execution section starts with [How a query runs](query-execution.md), which follows a request across both segments from query text to returned documents.
+The query execution section starts with [Query Execution](query-execution.md), which follows a request across both segments from query text to returned documents.

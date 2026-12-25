@@ -22,7 +22,7 @@ On reload, Tantivy reads `meta.json` and opens a reader for each listed segment.
 
 ## Filters narrow the search
 
-Take a filter for December 15–31. Store `event_date` as a [fast field](segments.md), so Tantivy can look for dates in a column within each segment. The dates for old B and B′ both match. S1’s live-document bitset excludes old B, so the query returns B′. [How a query runs](query-execution.md)
+Take a filter for December 15–31. Store `event_date` as a [fast field](segments.md), so Tantivy can look for dates in a column within each segment. The dates for old B and B′ both match. S1’s live-document bitset excludes old B, so the query returns B′. [Query Execution](query-execution.md)
 
 <figure>
   <picture>

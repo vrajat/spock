@@ -1,4 +1,4 @@
-# How a query runs
+# Query Execution
 
 Search execution turns a request into ranked documents. Each step works with a different representation, starting with query text, then postings and document IDs, and finally the source documents returned to the caller.
 
