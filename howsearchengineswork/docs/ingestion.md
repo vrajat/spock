@@ -1,41 +1,45 @@
 # Ingestion in search engines
 
-Ingestion turns incoming documents into the segment files a search engine serves, and two questions sort the designs. When does new data become searchable: at acknowledgment, at a commit, or at the publication of a finished index? Who consolidates the segments that frequent publication leaves behind: a background process, or an operator? Turbopuffer takes the first position: its durable, queryable WAL lets optimized indexing follow acknowledgment.
+One batch adds C and updates B. The update deletes old B and adds B′. B′ and C can arrive in that one batch or in separate writes. The difference decides when they become searchable and how many segments their readers search.
 
-## A Tantivy commit makes data searchable
+## Ingestion in Tantivy
 
-A Tantivy writer buffers documents in worker threads and publishes them at commit. Each worker builds its own segment in a memory arena and flushes it to disk when the arena reaches its budget; a flushed segment stays unsearchable until a commit publishes it. A commit cuts the indexing queue — every worker flushes whatever it holds — and publishes the prepared segment set by atomically replacing `meta.json`; [Metadata for large search indexes](metadata.md) has what a commit publishes.
+Submitted together, B′ and C fit in one worker’s flush. One commit publishes the new segment and old B’s delete at the same time. A reader that reloads after that commit sees A, B′ and C, and never old B. [Metadata for large search indexes](metadata.md) has what a commit publishes.
 
-Run the metadata lesson’s batch through it: delete old B, add B′, add C. Submitted together, B′ and C fit in one worker’s arena, so one flush writes one segment, and one commit publishes it with old B’s delete. Committed separately, B′ can become visible before C: in between, a reloading reader finds B′ and not C; after both commits, readers have two new segments to search.
+Committed separately, B′ becomes searchable first. The first commit publishes B′ and old B’s delete. The second publishes C in another segment. In between, a reader that reloads finds B′ and not C. After both commits, readers search two new segments.
 
-Segment count is not commit count, in either direction. One commit can publish several segments: several workers each flush their own, and a worker that reaches its memory budget mid-batch flushes early. And ten commits do not necessarily leave ten: Tantivy’s background merge policy consolidates segments over time — its answer to the second question ([Merging segments](merging.md) has the mechanics).
+Turbopuffer reverses the order: its durable, queryable WAL lets optimized indexing follow acknowledgment, and new data is searchable before the optimized index exists.
 
-## Spock publishes one segment per load
+One commit can publish several segments. With several workers, each flushes its own segment. A worker that reaches its memory budget flushes early and adds another. Ten commits do not necessarily leave ten segments, because the background merge policy consolidates small segments over time. [Merging segments](merging.md) explains how the policy picks and schedules its merges.
 
-Spock fixes both answers. A load with upserts — new or replaced documents — builds its segment on the way to publication: the writer consolidates its own local flushes into one segment before uploading a single object, and the commit publishes that one segment — the layout is final when the data becomes searchable. A delete-only load publishes no segment, only the replacement `.del` companions that [Deletes in immutable segments](deletes.md) covers. Every batch of documents ends as one live segment.
+## Ingestion in Spock
 
-Consolidation is the operator’s: nothing merges the live segments automatically during writes — only the separate, operator-invoked merge does ([Merging segments](merging.md)) — and an index’s segment count is the number of batches that carried documents, minus whatever an operator has retired. That design makes one-versus-ten a direct comparison of two resulting layouts.
+A load with upserts, new or replaced documents, builds several local segments while it indexes. The writer combines them into one before the upload. One commit publishes that single segment, so the layout is final when the data becomes searchable. A delete-only load publishes no segment, only the replacement `.del` companions that [Deletes in immutable segments](deletes.md) covers.
 
-Fixed answers, clean measurement: the client’s batching decision is an index-layout decision. The W1M benchmark on S3 — one million Wikipedia documents, the load split into 1, 2, 5 and 10 parts, each loaded as its own batch — measured cold and warm queries against the finished layouts (goal G15: 30 cold queries per layout). A cold query, open included, cost a mean of 16.9 GETs against one segment and 68.9 against ten, about four times the fan-out, and the dollars follow the requests: $0.0067 versus $0.0276 per 1,000 cold queries. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
+Every batch of documents ends as one live segment. Nothing merges the live segments automatically during writes. The operator runs the separate merge across loads. An index’s segment count is the number of document-carrying batches minus what merges have retired. [Merging segments](merging.md) has the command.
 
-A reader opens every live segment — one suffix GET apiece ([What’s inside a segment?](segments.md)) — and the searcher visits each, so requests per query grow with the segment count. Elapsed time did not follow the requests in this run: cold p50 stayed close, 370.0 ms against one segment and 380.6 ms against ten, because the GETs of one reader round run in parallel — request count and elapsed time can move differently. Thirty cold queries per layout is one run, not a latency law; the request count is what scales. [Spock’s measured latencies](https://spock.vrajat.com/scale/#one-reader-more-segments)
+The W1M benchmark on S3 loaded one million Wikipedia documents as 1, 2, 5 and 10 batches. Each batch published its own segment. It then ran cold queries against each finished index (goal G15: 30 cold queries per layout).
 
-Warm p50 separates cache state from layout cost. A long-lived reader’s cache covers the requests, and its p50 still grew from 1.99 to 4.49 ms from one segment to ten, because the warmed search visits every segment.
+A cold query, open included, cost a mean of 16.9 GETs against one segment and 68.9 against ten. A reader opens every live segment, one suffix GET apiece ([What’s inside a segment?](segments.md)). The search visits each one, so requests per query grow with the segment count.
+
+The ten-segment index costs about four times the GETs per cold query. The dollars follow the requests: $0.0067 versus $0.0276 per 1,000 cold queries. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
+
+Latency did not follow the requests. Cold p50 stayed close: 370.0 ms against one segment and 380.6 ms against ten. The GETs of one round run in parallel, so more segments bring more requests and not more waiting. Thirty cold queries per layout is one run, not a latency law. [Spock’s measured latencies](https://spock.vrajat.com/scale/#one-reader-more-segments)
 
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/ingestion.png">
-    <img src="assets/ingestion.gif" width="800" height="540" alt="The same 1,000,000-document corpus (W1M on S3) loads as one batch of 1,000,000 documents or as ten batches of 100,000. One publish leaves one segment holding all the documents; ten publishes leave ten segments of 100,000 each. One cold query, open included, sends a mean of 16.9 GETs against the single segment and a mean of 68.9 against the ten. Cold p50 stayed close in this run, 370.0 versus 380.6 ms, because the GETs of one round run in parallel. Warm p50 grew from 1.99 to 4.49 ms, and cost per 1,000 cold queries grew from $0.0067 to $0.0276.">
+    <img src="assets/ingestion.gif" width="800" height="540" alt="An input band of 1,000,000 documents (W1M on S3) splits into two schedules: one batch of the whole corpus, or ten batches of 100,000 documents each. One publish leaves a single segment holding all the documents. Ten publishes leave ten numbered segments of 100,000 each. Below the segments, one cold query fans out to every segment above it, labeled with a mean of 16.9 GETs, open included, against the single segment and 68.9 against the ten. A closing note records that cold p50 stayed close in this run because the GETs of one round run in parallel.">
   </picture>
-  <figcaption><strong>Figure 1.</strong> The schedule sets the segment count, and the segment count sets the read fan-out: one cold query costs a mean of 16.9 GETs against one segment and 68.9 against ten (W1M on S3), while cold p50 stayed close across 30 cold queries per layout — 370.0 vs 380.6 ms — because one round’s GETs run in parallel. A merge pays the layout down.</figcaption>
+  <figcaption><strong>Figure 1.</strong> The batch schedule sets the segment count, and the segment count sets a cold query’s read fan-out (W1M on S3).</figcaption>
 </figure>
 
 ## Freshness is a workload decision
 
-Freshness comes from the batch schedule, not a server knob. A smaller batch spends less time waiting to be submitted, and a larger, rarer one keeps the layout tight; either way, the document still has to make it through the build, the commit, and a reader’s open or refresh. The benchmark measured the query cost of the finished layouts, above; it did not measure time to first visibility under a schedule — how long a document waits until a reader can find it. That side is a design decision, not a measured result.
+Freshness comes from the batch schedule, not a server knob, because indexing sits on the path to publication. A smaller batch spends less time waiting to be submitted. A larger, rarer batch keeps the layout tight. Either way, the document still passes through the build, the commit, and a reader’s open or refresh.
 
-Visibility has a reader half too: a fresh reader sees a batch when it opens, and a long-lived reader picks up the new snapshot at its next [refresh](https://spock.vrajat.com/how-it-works/reads/#following-the-root) — the server re-reads the root at most once per second by default.
+The benchmark measured the query cost of the finished layouts. It did not measure time to first visibility under a schedule: how long a document waits, at one batch a minute versus one an hour, until a reader can find it. That side is a design decision, not a measured result.
 
-Publishing every minute rather than every hour is a choice with a condition: those loads, if they succeed, can leave dozens of live segments by the end of the hour — readers pay the fan-out above on every query until an operator pays it down with a merge ([Merging segments](merging.md)).
+Visibility has a reader half. A fresh reader sees a batch when it opens. A long-lived reader picks up the new snapshot at its next [refresh](https://spock.vrajat.com/how-it-works/reads/#following-the-root), and the server re-reads the root at most once per second by default.
 
-The batch that published B′ and C chose where they live. Scaled up, the W1M load chose one segment for a million documents; ten loads would choose ten. The client makes that decision once, with the batch size; readers pay it back on every query until a merge retires it.
+A batch a minute can leave dozens of live segments by the end of the hour if those loads succeed. The operator’s merge is what brings the count back down ([Merging segments](merging.md)). The trade is publishing sooner against keeping fewer segments live. The batch schedule is where the client makes it.
