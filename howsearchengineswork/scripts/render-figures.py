@@ -14,6 +14,7 @@ FIGURES = (
     "query-execution.py",
     "segment-layout.py",
     "segment-postings.py",
+    "write-execution.py",
 )
 
 

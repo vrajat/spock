@@ -54,3 +54,20 @@ Acceptance criteria:
 - The diagram regenerates from a script under `howsearchengineswork/scripts/` and stays legible at desktop and mobile widths.
 
 Validate every statement against `src/maintainer/merge.rs`, `src/table/snapshot.rs`, `src/maintainer/tokens.rs`, `src/bin/spock.rs` and Tantivy 0.27's merger code. Run `make learn-build`, check rendered links and assets, and inspect the lesson in a browser.
+
+## How a write runs
+
+**Under value review (2026-12-25).** The author’s read: the target reader already knows ingestion, so the mechanism walkthrough teaches nothing they don’t recognize, and turbopuffer’s ingestion doc (the ingestion-vs-indexing split, backpressure, consistency levels) is the bar for what an interesting write-path page offers — a split Spock does not have. Drop and rework are both on the table; the branch is pushed for outside ideas before either.
+
+The lesson explains how documents become segments and snapshots. Scope: Tantivy's writer — each worker thread builds a segment in its own memory arena and flushes at the budget; documents and deletes take monotonic opstamps; deletes queue as stamped operations; the commit applies queued deletes (a full replacement `.del` per touched segment), updates the segment inventory, and atomically replaces `meta.json`, which is the publish point. Then Spock's write path: no resident writer, a short-lived writer per batch with the merge policy off, one Puffin object per segment, and the Iceberg Append or Overwrite snapshot that makes the batch visible, with the measured request cost. The running example is the batch that adds C and updates B, carried from the deletes and metadata lessons. Out of scope: the `.del` format (deletes lesson), merge behavior (merging lesson), and read-side costs (query lessons).
+
+Acceptance criteria:
+
+- Two idea-led sections: **Writing in Tantivy** explains the mechanism with the A/B/C corpus; **Writing in Spock** is the implementation example and appears last.
+- The lesson separates what exists before the commit (in memory, on disk, referenced by nothing) from what the commit publishes, and states the atomic `meta.json` replacement.
+- The Spock section names the short-lived writer and the Iceberg snapshot as the publish point, and cites the measured batch cost with its workload.
+- The figure uses the shared paper palette, a numbered caption, the GIF plus reduced-motion PNG, and regenerates deterministically through `render-figures.py`.
+- Navigation adds the lesson to Index storage after Metadata for large search indexes, with one cross-link from the metadata lesson; no other wording changes.
+- Length follows the author’s direction that mechanism belongs in the figure and the Spock section explains a variation, not a design: the Tantivy section’s prose carries only the opstamp rules and the publish point, and the Spock section carries each difference with its reason. At 857 words the lesson runs just past the family range (418–729) because it covers two systems.
+
+Validate every statement against vendored Tantivy 0.27 (`index_writer.rs`, `segment_writer.rs`, `delete_queue.rs`, `segment_updater.rs`) and Spock's `src/format/segment.rs`, `src/table/snapshot.rs`, `src/bin/spock.rs`. Run `make learn-build`, check rendered links and assets, and inspect the lesson in a browser.

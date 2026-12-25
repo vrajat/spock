@@ -14,6 +14,8 @@ One batch adds C and updates B. Tantivy writes B′ and C into a new segment and
   <figcaption><strong>Figure 1.</strong> Replacing <code>meta.json</code> publishes the new segment and the companion delete file together.</figcaption>
 </figure>
 
+[How a write runs](write-execution.md) follows this batch from the worker’s memory arena to the published `meta.json`.
+
 ## Readers open the current version
 
 On reload, Tantivy reads `meta.json` and opens a reader for each listed segment. The new searcher sees S1, its delete bitset, and S2. A searcher obtained before the reload keeps its earlier view.
