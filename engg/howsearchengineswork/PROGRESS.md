@@ -5,6 +5,10 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
 
+## 2026-12-25 batching example and graph placement, learn-writers@c312e67 + uncommitted
+
+[The lesson](../../howsearchengineswork/docs/ingestion.md) now opens with five- and ten-minute batch schedules, an update just after a cutoff, and the existing Spock graph labeled with its workload. The sections explain Tantivy’s small commits and background merges, turbopuffer’s searchable WAL, and Spock’s scheduled loads. `make learn-build UV='uv --offline'` and `git diff --check` passed. The LAN preview serves the revision at `http://192.168.0.128:8006/ingestion/`. Next: author reads the revised opening.
+
 ## 2026-12-25 freshness and graph revision, learn-writers@291f500 + uncommitted
 
 I took over the revision after PR #3 comment 245. [The lesson](../../howsearchengineswork/docs/ingestion.md) follows B′ and C from Tantivy's commit choice to the rows turbopuffer can search in its WAL and then to Spock's segment-per-load design. [The graph generator](../../howsearchengineswork/scripts/ingestion.py) replaces the animation and reads the W1M results directly from the public benchmark summary. The chart shows one measured series, mean GETs per cold query including open, at 1, 2, 5 and 10 segments.
