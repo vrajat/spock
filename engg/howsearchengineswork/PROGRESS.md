@@ -5,6 +5,10 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
 
+## 2026-12-25 ingestion and query navigation, learn-writers@bce5bf7 + uncommitted
+
+[Navigation](../../howsearchengineswork/zensical.toml) now gives Ingestion its own section and shows both it and Query execution with an Overview entry. The article headings and URLs stay the same. `make learn-build UV='uv --offline'` and `git diff --check` passed.
+
 ## 2026-12-25 batching example and graph placement, learn-writers@c312e67 + uncommitted
 
 [The lesson](../../howsearchengineswork/docs/ingestion.md) now opens with five- and ten-minute batch schedules, an update just after a cutoff, and the existing Spock graph labeled with its workload. The sections explain Tantivy’s small commits and background merges, turbopuffer’s searchable WAL, and Spock’s scheduled loads. `make learn-build UV='uv --offline'` and `git diff --check` passed. The LAN preview serves the revision at `http://192.168.0.128:8006/ingestion/`. Next: author reads the revised opening.
