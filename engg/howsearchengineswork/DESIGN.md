@@ -55,7 +55,7 @@ Acceptance criteria:
 
 Validate every statement against `src/maintainer/merge.rs`, `src/table/snapshot.rs`, `src/maintainer/tokens.rs`, `src/bin/spock.rs` and Tantivy 0.27's merger code. Run `make learn-build`, check rendered links and assets, and inspect the lesson in a browser.
 
-## How a write runs
+## Ingestion in search engines
 
 **Rework in progress on the batch-schedule thesis (PR #3, comments 215–216, 2026-12-25).** The page argues that the batching decision is an index-layout decision: the same documents loaded in one batch serve from one segment, loaded in ten from ten — 16.9 vs 68.9 cold GETs including open (W1M on S3), cold p50 flat at 370–381 ms because one round's GETs run in parallel, warm p50 1.99 → 4.49 ms, $0.0067 → $0.0276 per 1,000 cold queries. The mechanism walkthrough is gone: the metadata lesson owns atomic publication, the figure carries the one-vs-ten read fan-out, and turbopuffer gets one sentence on where indexing sits relative to acknowledgment and visibility. Acceptance: a reader can explain why one vs ten batches changes the cost of serving the corpus, and which part of the freshness trade-off the benchmark measured (G15 the finished layouts, G11 the per-batch visibility lag; time-to-visibility per schedule is the labeled-unmeasured trade-off).
 

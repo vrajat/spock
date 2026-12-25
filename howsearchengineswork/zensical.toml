@@ -15,7 +15,7 @@ nav = [
     {"Deletes in immutable segments" = "deletes.md"},
     {"Merging segments" = "merging.md"},
     {"Metadata for large search indexes" = "metadata.md"},
-    {"How a write runs" = "write-execution.md"},
+    {"Ingestion in search engines" = "ingestion.md"},
   ]},
   {"Query execution" = [
     {"How a query runs" = "query-execution.md"},

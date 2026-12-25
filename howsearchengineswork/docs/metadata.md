@@ -14,7 +14,7 @@ One batch adds C and updates B. Tantivy writes B′ and C into a new segment and
   <figcaption><strong>Figure 1.</strong> Replacing <code>meta.json</code> publishes the new segment and the companion delete file together.</figcaption>
 </figure>
 
-[How a write runs](write-execution.md) follows this batch to the layout its batch size leaves behind for readers.
+[Ingestion in search engines](ingestion.md) follows this batch to the layout its batch size leaves behind for readers.
 
 ## Readers open the current version
 

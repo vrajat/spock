@@ -8,13 +8,13 @@ FIGURES = (
     "bm25-ranking.py",
     "concept-animations.py",
     "deletion-vector.py",
+    "ingestion.py",
     "merge-segments.py",
     "metadata-files.py",
     "postings-intersection.py",
     "query-execution.py",
     "segment-layout.py",
     "segment-postings.py",
-    "write-execution.py",
 )
 
 

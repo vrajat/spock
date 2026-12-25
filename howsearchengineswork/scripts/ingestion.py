@@ -66,7 +66,7 @@ def arrow(draw, start, end, color=NAVY, width=3):
 def scaffold(stage, note, subnote=None):
     image = Image.new("RGB", SIZE, PAPER)
     draw = ImageDraw.Draw(image)
-    label(draw, 34, 22, "HOW A WRITE RUNS", KICKER, RED)
+    label(draw, 34, 22, "INGESTION IN SEARCH ENGINES", KICKER, RED)
     label(draw, 34, 46, "Batch size chooses the layout", TITLE, INK, limit=732)
     draw.rectangle((34, 100, 766, 148), fill=NAVY_FILL)
     label(draw, 49, 113, "input: 1,000,000 documents", BAND, NAVY, limit=520)
@@ -90,8 +90,8 @@ def scaffold(stage, note, subnote=None):
 
 def input_arrows(draw):
     """The one input reaches both schedules; the client picks one."""
-    arrow(draw, (210, 148), (210, 226), MUTED, 2)
-    arrow(draw, (596, 148), (596, 226), MUTED, 2)
+    arrow(draw, (210, 148), (210, 222), MUTED, 2)
+    arrow(draw, (596, 148), (596, 222), MUTED, 2)
 
 
 def schedule(draw):
@@ -99,16 +99,16 @@ def schedule(draw):
         (34, "One publish", "1 batch × 1,000,000 docs"),
         (414, "Ten publishes", "10 batches × 100,000 docs"),
     ):
-        draw.rectangle((x0, 226, x0 + 352, 272), fill=PLAIN[0], outline=PLAIN[1], width=2)
-        label(draw, x0 + 16, 234, title, CARD, INK, limit=x0 + 336)
-        label(draw, x0 + 16, 256, sub, SUB, MUTED, limit=x0 + 336)
+        draw.rectangle((x0, 222, x0 + 352, 276), fill=PLAIN[0], outline=PLAIN[1], width=2)
+        label(draw, x0 + 16, 228, title, CARD, INK, limit=x0 + 336)
+        label(draw, x0 + 16, 250, sub, SUB, MUTED, limit=x0 + 336)
 
 
 def publishes(draw):
     """Each batch publishes one segment: one arrow on the left, ten on the right."""
-    arrow(draw, (210, 272), (210, 306), GREEN)
+    arrow(draw, (210, 276), (210, 306), GREEN)
     for cx in TEN_CX:
-        arrow(draw, (590, 272), (cx, 306), GREEN)
+        arrow(draw, (590, 276), (cx, 306), GREEN)
 
 
 def segments(draw):
@@ -121,7 +121,7 @@ def segments(draw):
 
 def queries(draw):
     """One cold query opens every live segment: the read fan-out mirrors the publish fan."""
-    for x0, count in ((34, "16.9 GETs · open included"), (414, "68.9 GETs · open included")):
+    for x0, count in ((34, "mean 16.9 GETs · open included"), (414, "mean 68.9 GETs · open included")):
         draw.rectangle((x0, 388, x0 + 352, 436), fill=READ[0], outline=READ[1], width=2)
         center(draw, x0 + 176, 397, "one cold query", QUERY, NAVY, 336)
         center(draw, x0 + 176, 418, count, COUNT, NAVY, 336)
@@ -150,7 +150,7 @@ if __name__ == "__main__":
         layout(3, FLAT, "$0.0067 vs $0.0276 per 1,000 cold queries · warm p50 1.99 → 4.49 ms"),
     ]
     save_animation(
-        "write-execution",
+        "ingestion",
         frames,
         [2400, 2600, 2800, 3600],
         still=frames[-1],
