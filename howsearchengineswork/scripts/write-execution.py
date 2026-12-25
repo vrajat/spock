@@ -1,31 +1,34 @@
-"""Animate the write path: buffer, unreferenced files, the commit, the reader."""
+"""Animate the batching choice: one publish or ten, and the read fan-out each leaves."""
 
 from PIL import Image, ImageDraw
 
 from paper import (
-    GREEN, GREEN_FILL, INK, MUTED, NAVY, NAVY_FILL, PAPER, RED, RED_FILL,
-    RULE, WHITE, font, save_animation,
+    GREEN, GREEN_FILL, INK, MUTED, NAVY, NAVY_FILL, PAPER, RED, RULE, WHITE,
+    font, save_animation,
 )
 
 SIZE = (800, 540)
-STEPS = ("Buffer", "Flush + queue", "Commit", "Read")
-OPS = (("delete old B", "k"), ("add B′", "k+1"), ("add C", "k+2"))
+STEPS = ("Same input", "Publish", "Read fan-out", "Pay")
+FLAT = "Cold p50 stayed close: 370.0 vs 380.6 ms — one round’s GETs run in parallel."
+TEN_X = [423 + 34 * index for index in range(10)]  # left edges of the ten segment boxes
+TEN_CX = [x + 14 for x in TEN_X]  # their centers
 
 KICKER = font(16, True)
 TITLE = font(31, True, "serif")
-STEP = font(15, True)
-BATCH = font(20, family="mono")
-CARD = font(21, True)
-ROW = font(19, family="mono")
-SMALL = font(16)
-BOLD16 = font(16, True)
-CHIP = font(15, True)
-MONO18 = font(18, family="mono")
-TAKEAWAY = font(19)
+STEP = font(16, True)
+BAND = font(20, family="mono")
+CARD = font(19, True)
+SUB = font(16, family="mono")
+BOX = font(18, True)
+DIGIT = font(16, True, "mono")
+QUERY = font(17, True)
+COUNT = font(16, family="mono")
+NOTE = font(16)
+SUBNOTE = font(16)
+FOOT = font(16)
 
 READ = (NAVY_FILL, NAVY)
 LIVE = (GREEN_FILL, GREEN)
-DELETED = (RED_FILL, RED)
 PLAIN = (WHITE, RULE)
 
 
@@ -39,144 +42,117 @@ def label(draw, x, y, text, f, color, anchor="la", limit=None):
     draw.text((x, y), text, font=f, fill=color, anchor=anchor)
 
 
-def card(draw, rect, title, colors, cards):
-    x0, y0, x1, y1 = rect
-    assert 28 <= x0 < x1 <= 772 and 210 <= y0 < y1 <= 470, rect
-    for other in cards:
-        assert rect[0] >= other[2] or rect[2] <= other[0] or \
-            rect[1] >= other[3] or rect[3] <= other[1], (rect, other)
-    cards.append(rect)
-    draw.rectangle(rect, fill=colors[0], outline=colors[1], width=2)
-    label(draw, x0 + 16, y0 + 12, title, CARD, INK, limit=x1 - 16)
-    return x0 + 16, x1 - 16
+def center(draw, cx, y, text, f, color, span, anchor="ma"):
+    """Draw `text` centered on `cx` and assert it fits in `span`."""
+    width = draw.textlength(text, font=f)
+    assert width <= span, (text, width, span)
+    draw.text((cx, y), text, font=f, fill=color, anchor=anchor)
 
 
-def chip(draw, x, y, text, fill, outline, color, limit):
-    width = draw.textlength(text, font=CHIP) + 18
-    assert x + width <= limit, (text, x + width, limit)
-    draw.rectangle((x, y, x + width, y + 26), fill=fill, outline=outline, width=2)
-    draw.text((x + 9, y + 5), text, font=CHIP, fill=color)
+def arrow(draw, start, end, color=NAVY, width=3):
+    """A shaft whose arrowhead points along the shaft, for fans and straights."""
+    draw.line([start, end], fill=color, width=width)
+    (x0, y0), (x1, y1) = start, end
+    dx, dy = x1 - x0, y1 - y0
+    norm = (dx * dx + dy * dy) ** 0.5
+    ux, uy = dx / norm, dy / norm
+    bx, by = x1 - ux * 13, y1 - uy * 13
+    draw.polygon(
+        [(x1, y1), (bx - uy * 7, by + ux * 7), (bx + uy * 7, by - ux * 7)],
+        fill=color,
+    )
 
 
-def arrow(draw, points, color=NAVY):
-    draw.line(points, fill=color, width=3)
-    x, y = points[-1]
-    draw.polygon([(x, y), (x - 10, y - 6), (x - 10, y + 6)], fill=color)
-
-
-def scaffold(stage, takeaway):
+def scaffold(stage, note, subnote=None):
     image = Image.new("RGB", SIZE, PAPER)
     draw = ImageDraw.Draw(image)
     label(draw, 34, 22, "HOW A WRITE RUNS", KICKER, RED)
-    label(draw, 34, 46, "One batch, one publish point", TITLE, INK, limit=732)
+    label(draw, 34, 46, "Batch size chooses the layout", TITLE, INK, limit=732)
     draw.rectangle((34, 100, 766, 148), fill=NAVY_FILL)
-    label(draw, 49, 113, "delete old B → add B′ → add C", BATCH, NAVY, limit=508)
-    label(draw, 751, 113, "opstamps k, k+1, k+2", BATCH, NAVY, anchor="ra", limit=498)
+    label(draw, 49, 113, "input: 1,000,000 documents", BAND, NAVY, limit=520)
+    label(draw, 751, 113, "W1M on S3", BAND, NAVY, anchor="ra", limit=640)
     for index, step in enumerate(STEPS):
         x = 34 + 191 * index
         color = RED if index == stage else INK if index < stage else MUTED
         label(draw, x, 166, f"{index + 1}. {step}", STEP, color, limit=x + 173)
-        draw.line((x, 193, x + 173, 193), fill=RED if index == stage else RULE, width=2)
+        draw.line(
+            (x, 193, min(x + 173, 766), 193),
+            fill=RED if index == stage else RULE,
+            width=2,
+        )
+    label(draw, 34, 442, note, NOTE, INK, limit=766)
+    if subnote is not None:
+        label(draw, 34, 463, subnote, SUBNOTE, MUTED, limit=766)
     draw.line((34, 486, 766, 486), fill=RULE, width=2)
-    label(draw, 34, 500, "Spock · Tantivy", font(16), MUTED)
-    label(draw, 34, 442, takeaway, TAKEAWAY, INK, limit=766)
+    label(draw, 34, 500, "Spock · Tantivy", FOOT, MUTED)
     return image, draw
 
 
-def buffer():
-    image, draw = scaffold(0, "Adds buffer in one arena; the delete only gets a stamp.")
-    cards = []
-    for index, (op, stamp) in enumerate(OPS):
-        x = 34 + 233 * index
-        colors = DELETED if index == 0 else PLAIN
-        draw.rectangle((x, 214, x + 232, 256), fill=colors[0], outline=colors[1], width=2)
-        label(draw, x + 14, 223, op, MONO18, INK, limit=x + 218)
-        label(draw, x + 218, 223, stamp, MONO18, MUTED, anchor="ra", limit=x + 148)
-    arrow(draw, [(150, 256), (150, 292)])
-    arrow(draw, [(400, 256), (466, 292)])
-    arrow(draw, [(650, 256), (622, 292)])
-    left, right = card(draw, (34, 294, 376, 430), "Delete queue", PLAIN, cards)
-    label(draw, left, 342, "delete old B · k", ROW, RED, limit=right)
-    label(draw, left, 370, "stamped, not applied", SMALL, MUTED, limit=right)
-    label(draw, left, 396, "each segment keeps a cursor", SMALL, MUTED, limit=right)
-    left, right = card(draw, (414, 294, 766, 430), "Worker arena", PLAIN, cards)
-    label(draw, left, 342, "B′ · k+1", ROW, INK, limit=right)
-    label(draw, left, 370, "C · k+2", ROW, INK, limit=right)
-    label(draw, left, 396, "not searchable yet", SMALL, MUTED, limit=right)
-    return image
+def input_arrows(draw):
+    """The one input reaches both schedules; the client picks one."""
+    arrow(draw, (210, 148), (210, 226), MUTED, 2)
+    arrow(draw, (596, 148), (596, 226), MUTED, 2)
 
 
-def flushed():
-    image, draw = scaffold(
-        1, "S2’s files exist, referenced by nothing; the delete is only queued."
-    )
-    cards = []
-    left, right = card(draw, (34, 214, 376, 344), "Current meta.json", READ, cards)
-    label(draw, left, 264, "segments: S1", ROW, NAVY, limit=right)
-    label(draw, left, 296, "readers still open this list", SMALL, MUTED, limit=right)
-    left, right = card(draw, (414, 214, 766, 344), "Segment S2 · on disk", PLAIN, cards)
-    label(draw, left, 264, "files: .idx · .pos · .store", MONO18, MUTED, limit=right)
-    label(draw, left, 292, "holds B′ (k+1) and C (k+2)", MONO18, INK, limit=right)
-    chip(draw, left, 312, "referenced by nothing", RED_FILL, RED, RED, right)
-    left, right = card(draw, (34, 358, 376, 434), "Segment S1", PLAIN, cards)
-    label(draw, left, 398, "A · old B · unchanged", MONO18, INK, limit=right)
-    left, right = card(draw, (414, 358, 766, 434), "Delete queue", PLAIN, cards)
-    label(draw, left, 398, "delete old B · k · queued", MONO18, RED, limit=right)
-    return image
+def schedule(draw):
+    for x0, title, sub in (
+        (34, "One publish", "1 batch × 1,000,000 docs"),
+        (414, "Ten publishes", "10 batches × 100,000 docs"),
+    ):
+        draw.rectangle((x0, 226, x0 + 352, 272), fill=PLAIN[0], outline=PLAIN[1], width=2)
+        label(draw, x0 + 16, 234, title, CARD, INK, limit=x0 + 336)
+        label(draw, x0 + 16, 256, sub, SUB, MUTED, limit=x0 + 336)
 
 
-def committed():
-    image, draw = scaffold(
-        2, "Old B is hidden in S1, and one atomic swap publishes both segments."
-    )
-    cards = []
-    left, right = card(draw, (34, 214, 376, 344), "New meta.json", READ, cards)
-    label(draw, left, 264, "S1 with its .del", ROW, NAVY, limit=right)
-    label(draw, left, 292, "S2 (B′, C)", ROW, NAVY, limit=right)
-    chip(draw, left, 314, "atomic replace", GREEN_FILL, GREEN, GREEN, right)
-    left, right = card(draw, (414, 214, 766, 344), "Segment S1", PLAIN, cards)
-    label(draw, left, 264, "A", ROW, INK, limit=right - 80)
-    label(draw, right, 264, "alive", BOLD16, GREEN, anchor="ra", limit=left + 60)
-    label(draw, left, 292, "old B", ROW, INK, limit=right - 80)
-    label(draw, right, 292, "hidden", BOLD16, RED, anchor="ra", limit=left + 60)
-    chip(draw, left, 314, ".del [1, 0]", RED_FILL, RED, RED, right)
-    left, right = card(draw, (34, 358, 376, 434), "The commit", PLAIN, cards)
-    label(draw, left, 394, "applies the queued delete", SMALL, INK, limit=right)
-    label(draw, left, 412, "updates the segment list", SMALL, INK, limit=right)
-    left, right = card(draw, (414, 358, 766, 434), "Segment S2", LIVE, cards)
-    label(draw, left, 394, "B′ · C", ROW, GREEN, limit=right)
-    label(draw, left, 412, "listed and searchable", BOLD16, GREEN, limit=right)
-    return image
+def publishes(draw):
+    """Each batch publishes one segment: one arrow on the left, ten on the right."""
+    arrow(draw, (210, 272), (210, 306), GREEN)
+    for cx in TEN_CX:
+        arrow(draw, (590, 272), (cx, 306), GREEN)
 
 
-def reader():
-    image, draw = scaffold(
-        3, "A reader that reloads finds A, B′ and C; old B cannot match."
-    )
-    cards = []
-    left, right = card(draw, (34, 214, 420, 434), "Segment S1", PLAIN, cards)
-    label(draw, left, 266, "A", ROW, INK, limit=right - 80)
-    label(draw, right, 266, "alive", BOLD16, GREEN, anchor="ra", limit=left + 60)
-    label(draw, left, 296, "old B", ROW, INK, limit=right - 80)
-    label(draw, right, 296, "hidden", BOLD16, RED, anchor="ra", limit=left + 60)
-    chip(draw, left, 326, ".del [1, 0]", RED_FILL, RED, RED, right)
-    label(draw, left, 374, "postings remain; the bitset filters", SMALL, MUTED, limit=right)
-    left, right = card(draw, (456, 214, 766, 434), "Segment S2", LIVE, cards)
-    label(draw, left, 266, "B′", ROW, GREEN, limit=right - 80)
-    label(draw, right, 266, "visible", BOLD16, GREEN, anchor="ra", limit=left + 60)
-    label(draw, left, 296, "C", ROW, GREEN, limit=right - 80)
-    label(draw, right, 296, "visible", BOLD16, GREEN, anchor="ra", limit=left + 60)
-    chip(draw, left, 326, "no .del", GREEN_FILL, GREEN, GREEN, right)
-    label(draw, left, 374, "inserted after the delete", SMALL, GREEN, limit=right)
+def segments(draw):
+    draw.rectangle((34, 306, 386, 354), fill=LIVE[0], outline=LIVE[1], width=2)
+    center(draw, 210, 320, "1 segment", BOX, GREEN, 336)
+    for index, x in enumerate(TEN_X):
+        draw.rectangle((x, 306, x + 28, 354), fill=LIVE[0], outline=LIVE[1], width=2)
+        center(draw, x + 14, 330, str(index + 1), DIGIT, GREEN, 24, anchor="mm")
+
+
+def queries(draw):
+    """One cold query opens every live segment: the read fan-out mirrors the publish fan."""
+    for x0, count in ((34, "16.9 GETs · open included"), (414, "68.9 GETs · open included")):
+        draw.rectangle((x0, 388, x0 + 352, 436), fill=READ[0], outline=READ[1], width=2)
+        center(draw, x0 + 176, 397, "one cold query", QUERY, NAVY, 336)
+        center(draw, x0 + 176, 418, count, COUNT, NAVY, 336)
+    arrow(draw, (210, 388), (210, 354), NAVY)
+    for cx in TEN_CX:
+        arrow(draw, (590, 388), (cx, 354), NAVY)
+
+
+def layout(stage, note, subnote=None):
+    image, draw = scaffold(stage, note, subnote)
+    input_arrows(draw)
+    schedule(draw)
+    if stage >= 1:
+        publishes(draw)
+        segments(draw)
+    if stage >= 2:
+        queries(draw)
     return image
 
 
 if __name__ == "__main__":
-    frames = [buffer(), flushed(), committed(), reader()]
+    frames = [
+        layout(0, "The corpus is fixed; the client picks the schedule."),
+        layout(1, "Every batch of documents ends as one published segment — ten batches leave ten."),
+        layout(2, FLAT),
+        layout(3, FLAT, "$0.0067 vs $0.0276 per 1,000 cold queries · warm p50 1.99 → 4.49 ms"),
+    ]
     save_animation(
         "write-execution",
         frames,
-        [2400, 2600, 2800, 3200],
+        [2400, 2600, 2800, 3600],
         still=frames[-1],
         disposal=2,
     )
