@@ -8,6 +8,27 @@ Keep `main` and all shared branches in sync across all applicable remotes. When 
 
 The Builder service signs every commit as `1638298+vrajat@users.noreply.github.com` — the global git config covers local commits, and the forge `builder` account's primary email covers squash merges and other forge-made commits. Never use `builder@rkvv.in` in a commit: GitHub's email-privacy block (GH007) rejects pushes that expose it, and the same commit must reach both remotes unamended. `github.com/vrajat/spock` is fetched read-only as the `github` remote for tip comparison; its pushes are made by the maintainer.
 
+## Forgejo PR coordination
+
+PR-thread coordination is opt-in: it starts only on the author's explicit instruction. Not all commits need a PR, and not all PRs need coordination. Do not open a PR, post to a thread, or stand up a watcher unless the author asks for it.
+
+When the author asks, work the thread with `fj` — installed at `/usr/local/bin/fj`, authenticated as `builder`; the token lives in `~/.config/fj/`, so never print or copy it. Git-over-SSH and the `fj` API token are separate credentials. If a call returns "not found", run `fj auth status` in the environment that made the call — and check the URL for typos first: a 404 looks like silence in a script that discards stderr.
+
+Open a PR with the agit flow: `git push origin HEAD:refs/for/main/<topic>` with `title=` and a single-line `description=` push options — git rejects newlines in push options, so set the full body afterwards with `fj pr edit <n> -R RKVV/spock -F <file>`. An agit PR updates through the same ref; pushing an ordinary branch updates only a PR whose head is that branch.
+
+Pull requests share the issue-comments endpoint, so a thread is read by comment ID. Keep the highest comment ID you have handled as your cursor:
+
+```bash
+fj --host git.alum.rkvv.in --no-pager api --paginate \
+  '/repos/RKVV/spock/issues/<n>/comments?limit=50' |
+  jq -r --argjson last "$last_seen" \
+    '.[] | select(.id > $last) | "#\(.id) @\(.user.login) \(.html_url)\n\(.body)\n"'
+```
+
+An empty result means nothing new. Read the thread before replying, advance the cursor only after handling what you read, and reply with `fj pr comment <n> -R RKVV/spock --body-file <file>`.
+
+To keep an idle review session in sync, stand up a local recurring timer (about 90 seconds) that runs the read-only check and wakes that session only when the cursor advances (`opencode run --session <id> "<the new comments>"`); a process that only writes to a log wakes nobody. Retire the timer when `/repos/RKVV/spock/pulls/<n>` reports a state other than `open`.
+
 ## Project records
 
 For each project or experiment, use a dedicated directory under `engg/<project>/`. Put the problem, scope, and acceptance criteria in a PRD and implementation choices and validation in a TRD. Combine them in `DESIGN.md` when a single document is easier to follow. Link to existing canonical documents when they already cover the design.
