@@ -1,45 +1,32 @@
 # Ingestion in search engines
 
-One batch adds C and updates B. The update deletes old B and adds B′. B′ and C can arrive in that one batch or in separate writes. The difference decides when they become searchable and how many segments their readers search.
+An update to B arrives before a new document C. The writer can publish B′ now or wait and publish B′ and C together. Publishing now makes B′ searchable sooner. Waiting lets the writer put both documents in one segment.
 
 ## Ingestion in Tantivy
 
-Submitted together, B′ and C fit in one worker’s flush. One commit publishes the new segment and old B’s delete at the same time. A reader that reloads after that commit sees A, B′ and C, and never old B. [Metadata for large search indexes](metadata.md) has what a commit publishes.
+A Tantivy worker can write B′ and C into one segment if they arrive in the same small batch. A commit publishes that segment and the delete for old B.
 
-Committed separately, B′ becomes searchable first. The first commit publishes B′ and old B’s delete. The second publishes C in another segment. In between, a reader that reloads finds B′ and not C. After both commits, readers search two new segments.
+If the writer commits each change separately, the first commit publishes B′ and the second publishes C in another segment. A reader that reloads between commits can find B′. C is still absent. [Metadata for large search indexes](metadata.md)
 
-Turbopuffer reverses the order: its durable, queryable WAL lets optimized indexing follow acknowledgment, and new data is searchable before the optimized index exists.
+A commit can publish several segments. Each worker writes its own segment and can start another when it reaches its memory budget. Frequent commits can leave more small segments for readers to search. Tantivy's background merge policy combines segments over time. [Merging segments](merging.md)
 
-One commit can publish several segments. With several workers, each flushes its own segment. A worker that reaches its memory budget flushes early and adds another. Ten commits do not necessarily leave ten segments, because the background merge policy consolidates small segments over time. [Merging segments](merging.md) explains how the policy picks and schedules its merges.
+## Searching the log in turbopuffer
+
+Turbopuffer appends incoming rows to a write-ahead log (WAL) and acknowledges the write when the log commit is durable. A query searches the index and scans recent rows in the log that the indexer has yet to process. [Turbopuffer architecture](https://turbopuffer.com/docs/architecture)
+
+A query can find B′ in the log while the indexer waits for more work. The indexer can then build the optimized index from a larger batch that includes C. Searches do extra work while those rows are still in the log. [Turbopuffer ingestion](https://turbopuffer.com/docs/ingestion)
 
 ## Ingestion in Spock
 
-A load with upserts, new or replaced documents, builds several local segments while it indexes. The writer combines them into one before the upload. One commit publishes that single segment, so the layout is final when the data becomes searchable. A delete-only load publishes no segment, only the replacement `.del` companions that [Deletes in immutable segments](deletes.md) covers.
+Spock builds the searchable segment before it publishes a batch. A large load can produce several segments on local disk. The writer combines them into one before upload.
 
-Every batch of documents ends as one live segment. Nothing merges the live segments automatically during writes. The operator runs the separate merge across loads. An index’s segment count is the number of document-carrying batches minus what merges have retired. [Merging segments](merging.md) has the command.
+Each load with new or updated documents adds one segment to the index. The segments from separate loads stay live until an operator [merges them](merging.md).
 
-The W1M benchmark on S3 loaded one million Wikipedia documents as 1, 2, 5 and 10 batches. Each batch published its own segment. It then ran cold queries against each finished index (goal G15: 30 cold queries per layout).
-
-A cold query, open included, cost a mean of 16.9 GETs against one segment and 68.9 against ten. A reader opens every live segment, one suffix GET apiece ([What’s inside a segment?](segments.md)). The search visits each one, so requests per query grow with the segment count.
-
-The ten-segment index costs about four times the GETs per cold query. The dollars follow the requests: $0.0067 versus $0.0276 per 1,000 cold queries. [Spock’s measured request counts](https://spock.vrajat.com/cost/#more-segments-more-gets)
-
-Latency did not follow the requests. Cold p50 stayed close: 370.0 ms against one segment and 380.6 ms against ten. The GETs of one round run in parallel, so more segments bring more requests and not more waiting. Thirty cold queries per layout is one run, not a latency law. [Spock’s measured latencies](https://spock.vrajat.com/scale/#one-reader-more-segments)
+A cold reader makes a separate S3 request to open each segment. The query then searches each segment. The benchmark held the documents fixed and changed how many batches loaded them. [Segment layout](segments.md) · [Benchmark results](https://spock.vrajat.com/cost/#more-segments-more-gets)
 
 <figure>
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/ingestion.png">
-    <img src="assets/ingestion.gif" width="800" height="540" alt="An input band of 1,000,000 documents (W1M on S3) splits into two schedules: one batch of the whole corpus, or ten batches of 100,000 documents each. One publish leaves a single segment holding all the documents. Ten publishes leave ten numbered segments of 100,000 each. Below the segments, one cold query fans out to every segment above it, labeled with a mean of 16.9 GETs, open included, against the single segment and 68.9 against the ten. A closing note records that cold p50 stayed close in this run because the GETs of one round run in parallel.">
-  </picture>
-  <figcaption><strong>Figure 1.</strong> The batch schedule sets the segment count, and the segment count sets a cold query’s read fan-out (W1M on S3).</figcaption>
+  <img src="assets/ingestion.png" width="720" height="460" alt="Mean S3 GETs per cold query including open increase with segment count. At 1, 2, 5 and 10 segments, the means are 16.9, 22.8, 40.1 and 68.9 GETs.">
+  <figcaption><strong>Figure 1.</strong> Spock loaded the same million Wikipedia documents on S3 in 1, 2, 5 and 10 batches. Each layout served 30 cold queries before any merge.</figcaption>
 </figure>
 
-## Freshness is a workload decision
-
-Freshness comes from the batch schedule, not a server knob, because indexing sits on the path to publication. A smaller batch spends less time waiting to be submitted. A larger, rarer batch keeps the layout tight. Either way, the document still passes through the build, the commit, and a reader’s open or refresh.
-
-The benchmark measured the query cost of the finished layouts. It did not measure time to first visibility under a schedule: how long a document waits, at one batch a minute versus one an hour, until a reader can find it. That side is a design decision, not a measured result.
-
-Visibility has a reader half. A fresh reader sees a batch when it opens. A long-lived reader picks up the new snapshot at its next [refresh](https://spock.vrajat.com/how-it-works/reads/#following-the-root), and the server re-reads the root at most once per second by default.
-
-A batch a minute can leave dozens of live segments by the end of the hour if those loads succeed. The operator’s merge is what brings the count back down ([Merging segments](merging.md)). The trade is publishing sooner against keeping fewer segments live. The batch schedule is where the client makes it.
+If C arrives an hour after the update to B, loading them together adds that hour to B′’s wait before indexing even starts. Loading B′ first gives readers an earlier view of the update once the load commits and they [refresh](https://spock.vrajat.com/how-it-works/reads/#following-the-root). The benchmark measures requests after loading finishes. The time from arrival to search also depends on the build, commit, and reader refresh.
