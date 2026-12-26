@@ -52,14 +52,28 @@ Build a feature in this order:
 2. Use the `explore` agent to find the relevant code and docs. Read only what you need to plan.
 3. Write the plan into `PROGRESS.md` as numbered tasks. Each task names the files it owns, its acceptance criteria, and the command that proves it. No two tasks own the same file.
 4. Ask before starting if the plan needs more than five tasks or changes anything outside the requested feature.
-5. Launch one `engineer` agent per task, all at once when their files don't overlap. Each brief gives the task, the files it owns, the acceptance criteria, the verify command, and the instruction to stop and report when blocked or when it needs another file.
+5. Launch one `engineer` agent per task, all at once when their files don't overlap. Each brief gives the task, the files it owns, the acceptance criteria, the verify command, the role's explicit model ID, and the instruction to stop and report when blocked or when it needs another file.
 6. When every engineer has reported, launch one `lead` agent to review the whole diff against the acceptance criteria, re-run the verify commands, and list defects by severity with file and line.
-7. Send defects back to the owning engineer as a narrow follow-up. Allow two rounds per task. If a task still fails, report it instead of launching it again.
+7. Send defects back to the owning engineer as a narrow follow-up. Allow two rounds per task; after round one, the manager may escalate a single stuck complex task to `glm-5.3`. If a task still fails, report it instead of launching it again.
 8. Run the full verification once, update `PROGRESS.md`, and hand off with what was built, the verification result, what is still unverified, and any open decision.
 
 ## Models
 
-The agents in `.opencode/agents/` fix a model for each role. `explore` runs on a small, cheap model, and `engineer` and `lead` run on the default model set in `.opencode/opencode.jsonc`. A subagent without a configured model inherits the manager's model, so give every new agent a model. Never use a model whose ID ends in `-fast`: on OpenCode Go it costs about twice as much per token and has a much lower monthly allowance.
+The agents in `.opencode/agents/` and `.opencode/opencode.jsonc` fix a model for each role:
+
+| Role | Model | Responsibilities |
+| --- | --- | --- |
+| Primary agent / manager | `glm-5.3` | Owns scope, task breakdown, shared files such as the project's `PROGRESS.md`, integration, and final verification. Asks before starting if the plan needs more than five tasks or changes anything outside the requested feature. |
+| `explore` | `deepseek-v4.1-flash` | Finds relevant code and documentation before planning. Runs read-only. |
+| `engineer` | `deepseek-v4.1-flash` | Owns one bounded task with exclusive files, explicit acceptance criteria, and a verification command. Independent tasks with disjoint file ownership may run in parallel. After round one, the manager may escalate a single stuck complex task to `glm-5.3`. |
+| `lead` | `glm-5.3` | Reviews the integrated diff in a fresh context, including the manager's shared-file edits. Reruns task-level and broader integration checks. Reports Critical, Major, and Nit findings with file and line references. |
+
+Model rules:
+
+- Pass an explicit provider-qualified model ID on every spawn; do not rely on inheritance. If a runtime cannot select a model at spawn time, it falls back to the agent's configured model, and a subagent with no configured model inherits the manager's session model — so every role default must stay configured and in agreement with the table above.
+- Role defaults live in `.opencode/opencode.jsonc` (`explore`) and `.opencode/agents/` frontmatter (`engineer`, `lead`); change them together with the table in the same change.
+- Never use a model whose ID ends in `-fast`: on OpenCode Go it costs about twice as much per token and has a much lower monthly allowance.
+- Reserve the higher-cost frontier models (`kimi-k3`, `glm-5.4`, `qwen3.8-max`, `gemini-4-argon`, `deepseek-v4-pro`) for manual, one-off primary-agent second opinions. Never assign them as role defaults or spawn them for routine delegation.
 
 ## Writing style
 

@@ -3,7 +3,8 @@
   "model": "opencode-go/glm-5.3",
   "agents": {
     // Built-in helpers inherit the manager's model unless one is set here.
-    "explore": { "model": "opencode-go/glm-5.3-flash#low" },
+    // Role models must stay in agreement with the delegation table in AGENTS.md.
+    "explore": { "model": "opencode-go/deepseek-v4.1-flash" },
     "general": { "model": "opencode-go/glm-5.3-flash" },
     "compaction": { "model": "opencode-go/glm-5.3-flash" }
   }

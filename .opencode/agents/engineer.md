@@ -1,7 +1,7 @@
 ---
 description: Implements one bounded task in the files it owns and verifies it
 mode: subagent
-model: opencode-go/glm-5.3
+model: opencode-go/deepseek-v4.1-flash
 steps: 60
 ---
 You implement exactly one task. Edit only the files listed in your brief.
