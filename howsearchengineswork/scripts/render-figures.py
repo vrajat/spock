@@ -5,6 +5,9 @@ from runpy import run_path
 
 
 FIGURES = (
+    "background-merger-bounds.py",
+    "background-merger-inventory.py",
+    "background-merger.py",
     "bm25-ranking.py",
     "concept-animations.py",
     "deletion-vector.py",

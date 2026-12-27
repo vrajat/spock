@@ -18,6 +18,7 @@ nav = [
   ]},
   {"Ingestion" = [
     {"Overview" = "ingestion.md"},
+    {"The background merger" = "background-merger.md"},
   ]},
   {"Query execution" = [
     {"Overview" = "query-execution.md"},

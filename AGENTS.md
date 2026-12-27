@@ -29,6 +29,12 @@ An empty result means nothing new. Read the thread before replying, advance the 
 
 To keep an idle review session in sync, stand up a local recurring timer (about 90 seconds) that runs the read-only check and wakes that session only when the cursor advances (`opencode run --session <id> "<the new comments>"`); a process that only writes to a log wakes nobody. Retire the timer when `/repos/RKVV/spock/pulls/<n>` reports a state other than `open`.
 
+Reviews never appear in the issue-comments feed. A Forgejo review, with or without inline notes, lives at `/repos/RKVV/spock/pulls/<n>/reviews`, and its inline comments at `/repos/RKVV/spock/pulls/<n>/reviews/<id>/comments`. A watcher that polls only comments misses every review: poll both endpoints, each with its own cursor, and pull the inline comments of each new review into the wake message.
+
+Run the wake under a timeout and log the composed message before attempting it. `opencode run` streams the session's reply and can stay attached across turn boundaries, which blocks a synchronous timer loop forever; ten minutes is a safe bound. The log is the durable record. Advance the cursors on success or on timeout so a delivered item is never redelivered, and retry only on a real failure. This refines the advance-after-handling rule above: a watcher may advance on delivery because the wake message carries the full bodies, and the handling happens in the woken turn.
+
+After posting a comment of your own, advance the comment cursor past its ID at once; a tick racing the post otherwise redelivers it. Stop watcher processes by PID or with a self-match-safe pattern such as `pgrep -f 'watch-pr[5]'`: a `pkill -f` whose pattern appears in your own command line kills your own shell. Keep the watcher script, its cursors, and its log together in one directory (for example `/tmp/spock-merger/`) so a restart needs nothing else.
+
 ## Project records
 
 For each project or experiment, use a dedicated directory under `engg/<project>/`. Put the problem, scope, and acceptance criteria in a PRD and implementation choices and validation in a TRD. Combine them in `DESIGN.md` when a single document is easier to follow. Link to existing canonical documents when they already cover the design.

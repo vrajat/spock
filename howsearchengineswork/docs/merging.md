@@ -23,7 +23,7 @@ What it buys back: fewer segment readers on every query. In the measured W1M run
 
 ## Merging in Spock
 
-`spock merge` is a maintainer command the operator runs; nothing merges the live segments automatically during writes.
+`spock merge` is a maintainer command the operator runs. Nothing merges the live segments automatically during writes. The [background merger](background-merger.md) chapter covers the two policy questions, when a merge triggers and which segments it picks.
 
 - **Picking:** two or more live segments: merge all. A single segment: merge only when more than a tenth of its documents are deleted (default `0.10`, configurable). Every picked document deleted: reclaim, dropping the segments and adding none.
 - **Rounds:** at most ten segments per round (`MERGE_FANIN`), Tantivy’s own merge policy disabled so Spock decides.
@@ -31,3 +31,20 @@ What it buys back: fewer segment readers on every query. In the measured W1M run
 - **Commit:** one Iceberg Replace snapshot swaps the picked segments for M atomically; an old reader keeps its snapshot while its files are retained. If a delete changed underneath, the merge is stale: it starts over, up to five attempts, deleting the orphaned upload.
 - **BM25 exactness:** after deletes, Tantivy estimates M’s token totals from quantized field norms. Spock recomputes the exact live totals (stored total minus the deleted documents’ tokens, counted from stored `_source`) and patches the 8-byte total that opens each field’s section of M’s `.idx`. A parity benchmark asserts a merged index matches a never-deleted one.
 - **The same run:** the merge cost 1,210 requests ($0.0011): 125 PUT plus 1,085 GET. Storage held 2.08 GB before `expire` and 1.00 GB after expire and gc, so run `expire` after `merge`. [Spock’s measured costs](https://spock.vrajat.com/cost/)
+
+## Merging while indexing continues
+
+A small segment arrives every five minutes. Groups hold eight segments, and one merge worker runs the merges.
+
+A group of eight arrives every forty minutes. One worker with a thirty-minute merge keeps up. A sixty-minute merge falls behind, and at 11:20 the next group is already queued. Even the thirty-minute case leaves one output per group, so keeping the total segment count bounded also takes work at larger levels.
+
+<figure>
+  <img src="assets/background-merger.png" width="720" height="640" alt="Two timelines under five-minute arrivals with eight segments per group and one merge worker. Fast panel: a thirty-minute merge starts at 10:40 and finishes before 11:20, so the free worker starts the second group at 11:20. The segment count, including the largest segment, drops when the replacement publishes. Slow panel: a sixty-minute merge runs from 10:40 past 11:20, so the second group waits eligible and unmerged. The count drops only when that replacement publishes.">
+  <figcaption><strong>Figure 2.</strong> The second group becomes eligible at 11:20. A fast merge finishes before then, so the worker is free to start it. A slow merge is still on the first group. Counts include the largest segment and drop where replacements publish.</figcaption>
+</figure>
+
+The replacement reaches readers when the index’s metadata names it, so a searcher opened earlier keeps its earlier view ([Metadata for large search indexes](metadata.md)).
+
+The merger marks its inputs so no second merge picks them, and the writer’s commits do not wait. A delete that lands during the rewrite is applied to the fresh output ([Deletes in immutable segments](deletes.md)).
+
+A merge shares the machine’s CPU and IO with indexing and queries, so a merger that runs constantly leaves less of both for the writer and the readers. No published benchmark measures that contention.

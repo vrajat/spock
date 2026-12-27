@@ -15,7 +15,9 @@ A Tantivy worker can write B′ and C into one segment if they arrive in the sam
 
 If the writer commits each change separately, the first commit publishes B′ and the second publishes C in another segment. A reader that reloads between commits can find B′. C is still absent. [Metadata for large search indexes](metadata.md)
 
-A Tantivy reader can search new documents after the writer commits them and the reader reloads. If updates need to appear quickly, the writer commits smaller batches. A commit can publish several segments if more than one worker flushes or a worker reaches its memory budget. Tantivy’s background merge policy combines small segments so readers have fewer to search. [Merging segments](merging.md)
+A Tantivy reader can search new documents after the writer commits them and the reader reloads. If updates need to appear quickly, the writer commits smaller batches.
+
+A commit can publish several segments if more than one worker flushes or a worker reaches its memory budget. Tantivy’s background merge policy combines small segments so readers have fewer to search. [The background merger](background-merger.md) asks when a merge triggers and which segments it picks, and [Merging segments](merging.md) covers the internals and the worker timeline.
 
 ## Searching the log in turbopuffer
 
