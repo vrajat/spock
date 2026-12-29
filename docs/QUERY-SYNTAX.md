@@ -31,7 +31,7 @@ Boost scores must be finite and non-negative. Field names name a schema field (`
 | Boolean | `AND`, `OR`, `NOT`, `+`, `-`, parentheses; OR by default | Same (recursive `query_terms`) |
 | Query boost | `term^2`, `(a OR b)^0.5` | Same, no extra reads |
 | Field boost | `--boost title=2` / `ParserOptions::field_boosts` | Multiplies scores; no extra reads |
-| Exact phrase and slop | `"one two"`, `"one two"~2` | Exact terms with positions (`warm_postings(term, true)`) |
+| Exact phrase and slop | `"one two"`, `"one two"~2` | Exact terms with positions (`warm_postings(term, true)`); synonym-expanded paths keep the same slop |
 | Phrase prefix | `"one tw"*`, `title:"one tw"*` | Prefix term expanded per segment with `warm_postings_range` on `[prefix, prefix_end)`, positions included and limit 50 |
 | Term set | `title:IN [a b c]`, `attrs.group:IN [g1 g2]` | Exact terms from `Query::query_terms`; basic postings |
 | Text range | `title:[a TO c]`, `body:{a TO c}`, `title:[a TO *]`, `title:[* TO c]`, `_id:[x TO y]` | Range expanded per segment with `warm_postings_range` (dictionary range plus postings range, no positions) |
@@ -40,6 +40,50 @@ Boost scores must be finite and non-negative. Field names name a schema field (`
 
 `field:*` is an exists query in Tantivy and requires a fast field. None of the spock schema
 fields is fast, so it is rejected with `Error::Unsupported`.
+
+## Query-time synonyms
+
+When the snapshot's `spock.synonyms` dictionary is not empty, plain text literals and phrases
+in the native query syntax expand it:
+
+- A match is a single text literal (or a multi-token literal such as a quoted phrase or a
+  hyphenated word) on `title`/`body`, whether named or reached through the default fields.
+  The literal is analyzed by the field's analyzer and its rule phrases are normalized by that
+  same analyzer at query construction: lowercasing, stop-word removal and stemming are the same
+  as indexing, so `sneakers -> running shoes` works on an `en_stem` field and matches
+  `Running-shoes`. Directional `rules` expand one way; `groups` are symmetric equivalence
+  groups. Duplicate alternatives are deduplicated.
+- Rules match the analyzed token sequence left to right with the longest matching phrase and
+  are applied once (alternatives are not recursively expanded). A phrase becomes the union of
+  the original path and paths with one matched span replaced by an alternative. Each path is a
+  `PhraseQuery` with the analyzer's offsets (a stop-word gap stays a gap), so
+  `"red sneakers"` matches `red running shoes` but not `red running big shoes`, and replacing a
+  multi-token input to `sneakers` still matches the expanded phrase in order. A single-token
+  title/body literal is a `TermQuery`. Different paths combine in a `DisjunctionMaxQuery`
+  (tie-breaker 0): a document scores the best matching path, not the sum of paths. Each
+  expanded path keeps the query's requested slop (`~N`) applied independently: slop 0 requires
+  exact adjacency on every path, while `"red sneakers"~1` lets one intervening word sit in the
+  expanded path (`red running big shoes`) or in the original path (`red big sneakers`) and
+  still rejects two intervening words. Under boolean operators, a synonym-expanded literal
+  keeps its slot semantics (for example `sneakers AND light` requires the expanded `sneakers`
+  clause and `light`).
+- Expansion is bounded: at most 8 alternative paths per matched span and 16 paths per
+  literal/phrase, dropping excess alternatives/paths deterministically in rule declaration order
+  (directional rules in `BTreeMap` key order, then groups and alternatives in listed order).
+- If a rule's alternative analyzes to no tokens on that field (for example a stop word removed
+  by the field analyzer), that alternative is skipped; the original query path remains. A rule
+  whose match or every alternative analyzes to nothing under both index analyzers is rejected
+  when the dictionary is created or loaded.
+- Expansion happens at query construction. Every original and alternative term is reported by
+  `Query::query_terms` (with positions for phrase terms), so the normal warm-up loads every
+  expanded posting and position before the synchronous step; no additional range warm plan is
+  needed. Cold tests assert zero store requests in the sync step for expanded queries.
+
+Not synonym-expanded: phrase prefixes (`"a b"*`), `IN [...]` term sets, ranges, attribute
+literals/filters, and fields configured fuzzy (`--fuzzy`). These remain exact or prefix
+lookups. When no literal matches a rule, native queries use Tantivy's `QueryParser` output
+unchanged. Invalid or unknown-version dictionaries are rejected at open/refresh with
+`Error::Invalid` naming `spock.synonyms`.
 
 ## Rejected syntax and settings
 

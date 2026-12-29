@@ -3,3 +3,4 @@
 pub mod get;
 pub mod opensearch;
 pub mod search;
+pub mod synonyms;

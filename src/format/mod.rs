@@ -5,3 +5,4 @@ pub mod deletes;
 pub mod puffin;
 pub mod schema;
 pub mod segment;
+pub mod synonyms;

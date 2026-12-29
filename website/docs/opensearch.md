@@ -81,10 +81,10 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 
 | Clause | Behavior |
 |---|---|
-| `match` | One field, `title` or `body`. A string or `{query, operator, boost, zero_terms_query}`. Analyzed terms are ORed; `operator: and` requires all of them; repeated terms count once. Default `zero_terms_query: none` matches nothing when analysis yields no tokens; `all` matches every document |
-| `match_phrase` | One field, `title` or `body`. A string or `{query, slop, boost}`. Analyzed terms must appear in order within `slop` extra positions (default 0), preserving position gaps from stop-word filtering |
-| `match_phrase_prefix` | One field, `title` or `body`. A string or `{query, max_expansions, boost}`. The last analyzed token is a prefix expanded to at most `max_expansions` terms (default 50); a single token is a bounded prefix query |
-| `multi_match` | `{query, fields, operator, type, tie_breaker, boost, zero_terms_query}` with fields `title` and/or `body`, each optionally `name^boost`. `type: best_fields` (default) takes the best field score plus `tie_breaker` (a number in 0..=1; anything else is a 400 `illegal_argument_exception`); `most_fields` sums field scores |
+| `match` | One field, `title` or `body`. A string or `{query, operator, boost, zero_terms_query}`. Analyzed terms are ORed; `operator: and` requires all of them; repeated terms count once. With a synonym dictionary each analyzed slot expands to a disjunction of the original and its alternatives (multi-token paths are phrase queries); under `operator: and` each slot stays required while its alternatives stay optional inside the slot. Default `zero_terms_query: none` matches nothing when analysis yields no tokens; `all` matches every document |
+| `match_phrase` | One field, `title` or `body`. A string or `{query, slop, boost}`. Analyzed terms must appear in order within `slop` extra positions (default 0), preserving position gaps from stop-word filtering. With synonyms the query is the disjunction (max score) of the original phrase and expanded phrase paths, preserving offsets so an intervening word is rejected |
+| `match_phrase_prefix` | One field, `title` or `body`. A string or `{query, max_expansions, boost}`. The last analyzed token is a prefix expanded to at most `max_expansions` terms (default 50); a single token is a bounded prefix query. With synonyms each expanded phrase-prefix path is a disjunct and its last-token prefix is warmed separately |
+| `multi_match` | `{query, fields, operator, type, tie_breaker, boost, zero_terms_query}` with fields `title` and/or `body`, each optionally `name^boost`. `type: best_fields` (default) takes the best field score plus `tie_breaker` (a number in 0..=1; anything else is a 400 `illegal_argument_exception`); `most_fields` sums field scores. Each field uses the same synonym expansion as `match` |
 | `prefix` | On `title`, `body` or `_id`. A string or `{value, boost}`. On `title`/`body` the value is analyzed and must yield one token; on `_id` it is raw. Score is 1 times `boost` |
 | `terms` | `{field: [values], boost?}` on `title`/`body` (each value analyzed to one token), `_id` (raw strings) or `attrs.<key>` (strings, numbers or bools typed like the stored value). Any value matches, score 1 times `boost`; an empty list matches nothing |
 | `range` | `{field: {gt|gte|lt|lte, boost?}, boost?}` on `title`/`body` or `_id`. At least one bound; `"*"` is open; a bound on text is analyzed to one token. Score 1 times `boost`. An all-open range matches nothing |
@@ -107,6 +107,36 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 No per-request analyzer override is accepted: an `analyzer` key (like any other unknown option) is a 400 `parsing_exception`. The snapshot's resolved per-field analyzer is always used.
 
 Attributes are the document's `url` and the keys of its `fields` (or, in a `_bulk` batch, every key other than `title`, `body` and `url`).
+
+## Query-time synonyms
+
+An index may record a query-time synonym dictionary in its Iceberg `spock.synonyms` property
+(`synonyms-v1:<json>` with directional `rules` and symmetric `groups`). It is created with
+library `Writer::create_index_with_synonyms` or CLI `spock create --synonyms <file>`, validated
+against the index analyzers, and can be replaced with library `Writer::set_synonyms` without
+reindexing; the HTTP server never writes, and readers pick a new dictionary up on refresh.
+Creating an existing index with a different dictionary (including a plain `spock create`
+without `--synonyms` when the index has one) is an error directing to `set_synonyms`, not
+`AlreadyExists`.
+
+- `match`, `match_phrase`, `match_phrase_prefix` and `multi_match` use the same rules and
+  per-field analyzer normalization as native queries. Rules are matched against the analyzed
+  token sequence (longest match, single pass, no recursive expansion), and multi-token
+  alternatives preserve their analyzer offsets, including stop-word position gaps.
+- A phrase expands into a disjunction (`DisjunctionMaxQuery`, tie-breaker 0) of its original
+  path and paths where one matched span is replaced by an alternative: the highest-scoring
+  path scores, and an intervening word is still rejected by a phrase path. A `match` expands
+  slot by slot: the slot's alternatives are a `DisjunctionMaxQuery` and slots are `Should` for
+  `operator: or` or `Must` for `operator: and`, so alternatives stay optional within a
+  required slot.
+- Expansion is bounded to 8 alternative paths per matched span and 16 paths per phrase, with
+  deterministic truncation in rule order. Duplicate alternatives are deduplicated. An
+  alternative that analyzes to no tokens on a field (for example a stop word removed there) is
+  skipped on that field.
+- `prefix`, `terms`, `range`, `term` and `attrs.<key>` stay exact single-token/raw lookups and
+  are not synonym-expanded. Expanded terms are reported through `Query::query_terms` (with
+  positions for phrase paths), so warming covers every expanded posting and position and the
+  synchronous collect step makes no store request.
 
 ## Response
 

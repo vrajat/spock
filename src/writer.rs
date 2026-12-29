@@ -19,6 +19,7 @@ use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::schema::{ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION};
 use crate::format::segment::{self, BuildConfig};
+use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
 use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
 use crate::ingest::plan::{OpKind, Plan};
 use crate::reader::{Reader, ReaderConfig, View};
@@ -218,22 +219,50 @@ impl Writer {
     /// An existing index with the same configuration is `AlreadyExists`; a different one is
     /// `Invalid` (analysis is immutable per index).
     pub async fn create_index_with(index: &IndexRef, analyzers: &AnalyzerConfig) -> Result<()> {
+        Self::create_index_with_synonyms(index, analyzers, &SynonymConfig::default()).await
+    }
+
+    /// [`Writer::create_index_with`] with a query-time synonym dictionary persisted in the
+    /// `spock.synonyms` property. The dictionary is validated against `analyzers` before
+    /// anything is written.
+    pub async fn create_index_with_synonyms(
+        index: &IndexRef,
+        analyzers: &AnalyzerConfig,
+        synonyms: &SynonymConfig,
+    ) -> Result<()> {
+        analyzers.validate()?;
+        synonyms.validate_against(analyzers)?;
         let property = analyzers.property_value()?;
+        let synonyms_property = synonyms.property_value()?;
         let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
         if index.root_file().read().await?.is_some() {
             let (_, table) = catalog.head(index).await?;
+            let properties = table.metadata().properties();
             let existing = AnalyzerConfig::from_property(
-                table
-                    .metadata()
-                    .properties()
-                    .get(ANALYZER_PROPERTY)
-                    .map(String::as_str),
+                properties.get(ANALYZER_PROPERTY).map(String::as_str),
             );
-            return match existing {
-                Ok(existing) if &existing == analyzers => Err(Error::AlreadyExists(index.url())),
+            match existing {
+                Ok(existing) if &existing != analyzers => {
+                    return Err(Error::Invalid(format!(
+                        "{}: {ANALYZER_PROPERTY} is already set to a different analyzer configuration; \
+                         index-time analysis is immutable, create a new index to change it",
+                        index.url()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            let existing_synonyms =
+                SynonymConfig::from_property(properties.get(SYNONYMS_PROPERTY).map(String::as_str))
+                    .and_then(|s| {
+                        s.validate_against(analyzers)?;
+                        Ok(s)
+                    });
+            return match existing_synonyms {
+                Ok(existing) if &existing == synonyms => Err(Error::AlreadyExists(index.url())),
                 Ok(_) => Err(Error::Invalid(format!(
-                    "{}: {ANALYZER_PROPERTY} is already set to a different analyzer configuration; \
-                     index-time analysis is immutable, create a new index to change it",
+                    "{}: {SYNONYMS_PROPERTY} is already set to a different synonym dictionary; \
+                     synonyms are query-time rules, change them with Writer::set_synonyms",
                     index.url()
                 ))),
                 Err(e) => Err(e),
@@ -249,13 +278,17 @@ impl Writer {
                 field(4, "url").into(),
             ])
             .build()?;
+        let mut properties = HashMap::from([
+            (FORMAT_PROPERTY.to_string(), FORMAT_VERSION.to_string()),
+            (ANALYZER_PROPERTY.to_string(), property),
+        ]);
+        if let Some(value) = synonyms_property {
+            properties.insert(SYNONYMS_PROPERTY.to_string(), value);
+        }
         let creation = TableCreation::builder()
             .name(index.name().to_string())
             .schema(schema)
-            .properties(HashMap::from([
-                (FORMAT_PROPERTY.to_string(), FORMAT_VERSION.to_string()),
-                (ANALYZER_PROPERTY.to_string(), property),
-            ]))
+            .properties(properties)
             .build();
         catalog
             .create_table(
@@ -264,6 +297,40 @@ impl Writer {
             )
             .await?;
         Ok(())
+    }
+
+    /// Replaces the query-time synonym dictionary in the index metadata. This creates a new
+    /// metadata version without touching segments or index-time analysis: existing readers
+    /// pick it up on `refresh`, and a reopened reader resolves it fresh. An empty dictionary
+    /// removes the property. The dictionary is validated against the index's analyzer
+    /// configuration before the commit.
+    pub async fn set_synonyms(&self, synonyms: &SynonymConfig) -> Result<()> {
+        for _ in 0..self.config.max_attempts {
+            let (head, table) = self.catalog.head(&self.index).await?;
+            let analyzers = AnalyzerConfig::from_property(
+                table
+                    .metadata()
+                    .properties()
+                    .get(ANALYZER_PROPERTY)
+                    .map(String::as_str),
+            )?;
+            synonyms.validate_against(&analyzers)?;
+            let value = synonyms.property_value()?;
+            let base_location = head.pointer.metadata_location.clone();
+            let mut builder = table.metadata().clone().into_builder(Some(base_location));
+            builder = match value {
+                Some(value) => builder
+                    .set_properties(HashMap::from([(SYNONYMS_PROPERTY.to_string(), value)]))?,
+                None => builder.remove_properties(&[SYNONYMS_PROPERTY.to_string()])?,
+            };
+            let metadata = builder.build()?.metadata;
+            match self.catalog.commit(&self.index, &head, metadata).await {
+                Ok(_) => return Ok(()),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
     }
 
     /// Loads the batch read from `input` (stdin): it is copied to a temp file first, because

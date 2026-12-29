@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Root};
 use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig};
 use spock::format::schema::Attr;
+use spock::format::synonyms::SynonymConfig;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
 };
@@ -68,6 +69,10 @@ enum Command {
         /// {"title","body","analyzers":{"name":{"tokenizer":{...},"filters":[...]}}}.
         #[arg(long)]
         analyzer_config: Option<PathBuf>,
+        /// JSON query-time synonym dictionary file (`-` for stdin):
+        /// {"rules":{"from":["to",...]},"groups":[["a","b",...]]}.
+        #[arg(long)]
+        synonyms: Option<PathBuf>,
     },
     /// Load a batch file (`.jsonl`, `_bulk` NDJSON, `.gz`, or `-` for stdin).
     Load {
@@ -238,17 +243,12 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             title_analyzer,
             body_analyzer,
             analyzer_config,
+            synonyms,
         } => {
             let index = a.index()?;
             let mut analyzers = match analyzer_config {
                 Some(path) => {
-                    let text = if path.as_os_str() == "-" {
-                        let mut text = String::new();
-                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-                        text
-                    } else {
-                        std::fs::read_to_string(&path)?
-                    };
+                    let text = read_text(&path)?;
                     AnalyzerConfig::from_json(&text)?
                 }
                 None => AnalyzerConfig::legacy(),
@@ -259,7 +259,14 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             if let Some(name) = body_analyzer {
                 analyzers.body = name;
             }
-            Writer::create_index_with(&index, &analyzers).await?;
+            let synonyms = match synonyms {
+                Some(path) => {
+                    let text = read_text(&path)?;
+                    SynonymConfig::from_json(&text)?
+                }
+                None => SynonymConfig::default(),
+            };
+            Writer::create_index_with_synonyms(&index, &analyzers, &synonyms).await?;
             print_value(json, &json!({"created": index.url()}), |_| {
                 format!("created {}", index.url())
             });
@@ -611,6 +618,17 @@ async fn ls(a: &Address) -> Result<Vec<String>> {
     match ns {
         Some(ns) => root.namespace(&ns)?.indexes().await,
         None => root.namespaces().await,
+    }
+}
+
+/// Reads a file, or stdin when the path is `-`.
+fn read_text(path: &PathBuf) -> Result<String> {
+    if path.as_os_str() == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        Ok(text)
+    } else {
+        Ok(std::fs::read_to_string(path)?)
     }
 }
 

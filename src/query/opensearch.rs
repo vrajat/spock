@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur,
-    PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery,
+    PhrasePrefixQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Term};
 
@@ -1203,12 +1203,9 @@ impl Clause {
                 boost,
             } => {
                 let field = text_field(s, *field);
-                let terms = analyze(s, field, text)?;
-                let q: Box<dyn Query> = match terms.len() {
-                    0 => Box::new(EmptyQuery),
-                    1 => term_query(terms[0].1.clone(), IndexRecordOption::WithFreqs),
-                    _ => Box::new(PhraseQuery::new_with_offset_and_slop(terms, *slop)),
-                };
+                let tokens = analyze_text(s, field, text)?;
+                let paths = s.resolved_synonyms().expand_paths(field, &tokens);
+                let q = crate::query::synonyms::build_phrase_union(field, &paths, *slop);
                 Ok(apply_boost(q, *boost))
             }
             Clause::MatchPhrasePrefix {
@@ -1218,22 +1215,39 @@ impl Clause {
                 boost,
             } => {
                 let field = text_field(s, *field);
-                let terms = analyze(s, field, text)?;
-                if terms.is_empty() {
+                let tokens = analyze_text(s, field, text)?;
+                if tokens.is_empty() {
                     return Ok(Box::new(EmptyQuery));
                 }
-                let last = terms.last().expect("non-empty").1.clone();
-                let mut pq = PhrasePrefixQuery::new_with_offset(terms.clone());
-                pq.set_max_expansions(*max_expansions);
-                let (lower, upper) = prefix_bounds(field, &last);
-                ranges.push(RangeWarm::new(
-                    field,
-                    lower,
-                    upper,
-                    Some(u64::from(*max_expansions)),
-                    terms.len() >= 2,
-                ));
-                Ok(apply_boost(Box::new(pq), *boost))
+                let paths = s.resolved_synonyms().expand_paths(field, &tokens);
+                let mut path_queries: Vec<Box<dyn Query>> = vec![];
+                for path in &paths {
+                    if path.is_empty() {
+                        continue;
+                    }
+                    let terms: Vec<(usize, Term)> = path
+                        .iter()
+                        .map(|(pos, text)| (*pos, Term::from_field_text(field, text)))
+                        .collect();
+                    let last = terms.last().expect("non-empty").1.clone();
+                    let mut pq = PhrasePrefixQuery::new_with_offset(terms.clone());
+                    pq.set_max_expansions(*max_expansions);
+                    let (lower, upper) = prefix_bounds(field, &last);
+                    ranges.push(RangeWarm::new(
+                        field,
+                        lower,
+                        upper,
+                        Some(u64::from(*max_expansions)),
+                        terms.len() >= 2,
+                    ));
+                    path_queries.push(Box::new(pq));
+                }
+                let q: Box<dyn Query> = match path_queries.len() {
+                    0 => Box::new(EmptyQuery),
+                    1 => path_queries.pop().expect("one query"),
+                    _ => Box::new(DisjunctionMaxQuery::new(path_queries)),
+                };
+                Ok(apply_boost(q, *boost))
             }
             Clause::Prefix {
                 field,
@@ -1507,13 +1521,19 @@ fn match_terms_query(
     text: &str,
     and: bool,
 ) -> Parsed<Option<Box<dyn Query>>> {
-    let tokens = analyze(s, field, text)?;
+    let tokens = analyze_text(s, field, text)?;
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    if s.resolved_synonyms().matches(field, &tokens) {
+        return Ok(s.resolved_synonyms().build_match_query(field, &tokens, and));
+    }
     // As `QueryParser` does, a repeated word counts once.
     let mut seen = HashSet::new();
     let mut terms = vec![];
     for (_, t) in tokens {
         if seen.insert(t.clone()) {
-            terms.push(t);
+            terms.push(Term::from_field_text(field, &t));
         }
     }
     let occur = if and { Occur::Must } else { Occur::Should };
@@ -1625,17 +1645,25 @@ fn text_field(s: &SnapshotSearcher, f: TextField) -> Field {
     }
 }
 
-/// The tokens of `text` under the field's analyzer: (position, term).
-fn analyze(s: &SnapshotSearcher, field: Field, text: &str) -> Parsed<Vec<(usize, Term)>> {
+/// The analyzed tokens of `text` under the field's analyzer: (position, text).
+fn analyze_text(s: &SnapshotSearcher, field: Field, text: &str) -> Parsed<Vec<(usize, String)>> {
     let mut analyzer = s
         .index()
         .tokenizer_for_field(field)
         .map_err(crate::Error::from)?;
     let mut out = vec![];
     analyzer.token_stream(text).process(&mut |tok| {
-        out.push((tok.position, Term::from_field_text(field, &tok.text)));
+        out.push((tok.position, tok.text.clone()));
     });
     Ok(out)
+}
+
+/// The tokens of `text` under the field's analyzer: (position, term).
+fn analyze(s: &SnapshotSearcher, field: Field, text: &str) -> Parsed<Vec<(usize, Term)>> {
+    Ok(analyze_text(s, field, text)?
+        .into_iter()
+        .map(|(pos, text)| (pos, Term::from_field_text(field, &text)))
+        .collect())
 }
 // ---------------------------------------------------------------------------------------
 // Response

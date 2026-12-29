@@ -23,6 +23,7 @@ use crate::format::schema::{
     self, ANALYZER_PROPERTY, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
+use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
 use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::index::{CacheConfig, SegmentCache};
@@ -83,6 +84,7 @@ pub struct View {
     metadata_location: String,
     segments: Vec<SegmentInput>,
     searcher: Option<SnapshotSearcher>,
+    synonyms: SynonymConfig,
 }
 
 impl View {
@@ -108,6 +110,12 @@ impl View {
     /// The searcher for staged queries; `None` while the view has no segments.
     pub fn searcher(&self) -> Option<&SnapshotSearcher> {
         self.searcher.as_ref()
+    }
+
+    /// The query-time synonym dictionary resolved (validated against the analyzer
+    /// configuration) when this view opened.
+    pub fn synonyms(&self) -> &SynonymConfig {
+        &self.synonyms
     }
 
     /// Searches the view: warm-up rounds, then the sync step, then the docs.
@@ -379,6 +387,17 @@ impl Shared {
             Error::Invalid(message) => Error::Invalid(format!("{}: {message}", self.index.url())),
             other => other,
         })?;
+        let synonyms = SynonymConfig::from_property(
+            md.properties().get(SYNONYMS_PROPERTY).map(String::as_str),
+        )
+        .and_then(|synonyms| {
+            synonyms.validate_against(&analyzers)?;
+            Ok(synonyms)
+        })
+        .map_err(|e| match e {
+            Error::Invalid(message) => Error::Invalid(format!("{}: {message}", self.index.url())),
+            other => other,
+        })?;
         match md.properties().get(FORMAT_PROPERTY) {
             None => {}
             Some(v) if v == FORMAT_VERSION => {}
@@ -403,6 +422,7 @@ impl Shared {
                 metadata_location: location,
                 segments: vec![],
                 searcher: None,
+                synonyms: synonyms.clone(),
             });
         };
         let snapshot_id = snapshot.snapshot_id();
@@ -485,13 +505,14 @@ impl Shared {
             inputs.push(SegmentInput { segment, delete });
         }
         inputs.sort_by(|a, b| a.segment.url.cmp(&b.segment.url));
-        let searcher = self.build_searcher(&inputs, &analyzers).await?;
+        let searcher = self.build_searcher(&inputs, &analyzers, &synonyms).await?;
         Ok(View {
             index_name: self.index.name().to_string(),
             snapshot_id: Some(snapshot_id),
             metadata_location: location,
             segments: inputs,
             searcher,
+            synonyms,
         })
     }
 
@@ -552,6 +573,7 @@ impl Shared {
         &self,
         inputs: &[SegmentInput],
         analyzers: &AnalyzerConfig,
+        synonyms: &SynonymConfig,
     ) -> Result<Option<SnapshotSearcher>> {
         if inputs.is_empty() {
             return Ok(None);
@@ -568,6 +590,7 @@ impl Shared {
         );
         let inputs = inputs.to_vec();
         let analyzers = analyzers.clone();
+        let synonyms = synonyms.clone();
         let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
             let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
             let index = Index::open(dir)?;
@@ -578,12 +601,7 @@ impl Shared {
                 .reader_builder()
                 .reload_policy(ReloadPolicy::Manual)
                 .try_into()?;
-            Ok(SnapshotSearcher::new(
-                index,
-                reader.searcher(),
-                fields,
-                store,
-            ))
+            SnapshotSearcher::new(index, reader.searcher(), fields, store).with_synonyms(&synonyms)
         })
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))??;

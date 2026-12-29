@@ -425,3 +425,92 @@ fn analyze_reports_field_and_override_tokens() {
     let neither = cli.output("docs", &["analyze", "x"]);
     assert_eq!(exit_code(&neither), 2, "{}", stderr(&neither));
 }
+
+/// Query-time synonyms through the CLI: `create --synonyms <file>` persists the dictionary,
+/// native `query` and `--dsl` both expand it on the stemmed fields, and an invalid dictionary
+/// is rejected before the index is created.
+#[test]
+fn synonyms_create_flag_and_query_expansion() {
+    let cli = Cli::new();
+    let dir = TempDir::new().unwrap();
+    let syn = dir.path().join("synonyms.json");
+    std::fs::write(
+        &syn,
+        r#"{"rules":{"sneakers":["running shoes"]},"groups":[]}"#,
+    )
+    .unwrap();
+    cli.ok(
+        "docs",
+        &[
+            "create",
+            "--title-analyzer",
+            "en_stem",
+            "--body-analyzer",
+            "en_stem",
+            "--synonyms",
+            syn.to_str().unwrap(),
+        ],
+    );
+    let batch = dir.path().join("docs.jsonl");
+    std::fs::write(
+        &batch,
+        concat!(
+            "{\"op\":\"upsert\",\"id\":\"rs\",\"title\":\"Running-shoes are light\",\"body\":\"Running-shoes are light\"}\n",
+            "{\"op\":\"upsert\",\"id\":\"red\",\"title\":\"red running shoes\",\"body\":\"red running shoes\"}\n",
+            "{\"op\":\"upsert\",\"id\":\"redbig\",\"title\":\"red running big shoes\",\"body\":\"red running big shoes\"}\n",
+        ),
+    )
+    .unwrap();
+    cli.load("docs", &batch, 1);
+
+    let mut hits = cli.hits("docs", &["sneakers"]);
+    hits.sort();
+    assert_eq!(hits, ["red", "rs"]);
+    let mut phrase = cli.hits("docs", &["\"red sneakers\""]);
+    phrase.sort();
+    assert_eq!(phrase, ["red"]);
+    let dsl_path = dir.path().join("phrase.json");
+    std::fs::write(
+        &dsl_path,
+        r#"{"query":{"match_phrase":{"body":"red sneakers"}}}"#,
+    )
+    .unwrap();
+    let out = cli.output("docs", &["query", "--dsl", dsl_path.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let dsl: Vec<&str> = resp["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(dsl, ["red"]);
+
+    // An invalid dictionary is rejected at create with the property named.
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, r#"{"rules":{"sneakers":["sneaker"]}}"#).unwrap();
+    let out = cli.output(
+        "badidx",
+        &[
+            "create",
+            "--title-analyzer",
+            "en_stem",
+            "--body-analyzer",
+            "en_stem",
+            "--synonyms",
+            bad.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(exit_code(&out), 1);
+    let err = stderr(&out);
+    assert!(err.contains("spock.synonyms"), "{err}");
+    let unknown = dir.path().join("unknown.json");
+    std::fs::write(&unknown, r#"{"rules":{},"extra":1}"#).unwrap();
+    let out = cli.output(
+        "badidx2",
+        &["create", "--synonyms", unknown.to_str().unwrap()],
+    );
+    assert_eq!(exit_code(&out), 1);
+    let err = stderr(&out);
+    assert!(err.contains("spock.synonyms"), "{err}");
+}

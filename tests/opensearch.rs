@@ -1915,3 +1915,113 @@ async fn new_mapping_validation_errors() {
         assert_eq!(e.kind, "illegal_argument_exception", "{dsl}: {e}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Query-time synonyms: the DSL clauses use the same rules as native queries
+
+/// `match`, `match_phrase` and `multi_match` expand query-time synonyms on a cold reader,
+/// match the native queries and the explicitly constructed Tantivy queries, and keep the sync
+/// collect step free of store reads; exact `prefix`/`terms` remain unexpanded.
+#[tokio::test(flavor = "multi_thread")]
+async fn synonym_rules_match_native_and_reference_on_cold_storage() {
+    use spock::format::analysis::AnalyzerConfig;
+    use spock::format::synonyms::SynonymConfig;
+    use spock::writer::{Writer, WriterConfig};
+
+    let cfg = AnalyzerConfig::new("en_stem", "en_stem");
+    fn syn_doc(id: &str, body: &str) -> Doc {
+        Doc {
+            id: id.to_string(),
+            title: String::new(),
+            body: body.to_string(),
+            url: None,
+            fields: BTreeMap::new(),
+        }
+    }
+    let f = Fixture::build_with(&[2, 2], None, &cfg, |prefix, _| {
+        if prefix == "s0" {
+            vec![
+                syn_doc("s0-rs", "Running-shoes are light"),
+                syn_doc("s0-red", "red running shoes"),
+            ]
+        } else {
+            vec![
+                syn_doc("s1-redbig", "red running big shoes"),
+                syn_doc("s1-sn", "sneakers"),
+            ]
+        }
+    })
+    .await;
+    let synonyms = SynonymConfig::new().with_rule("sneakers", ["running shoes"]);
+    Writer::new(&f.index, WriterConfig::default())
+        .set_synonyms(&synonyms)
+        .await
+        .unwrap();
+    let reference = Reference::with_analyzers(&f.all_docs(), &f.deleted, &cfg);
+    let s = reference.schema();
+
+    let body_sneakers: Box<dyn Query> = Box::new(DisjunctionMaxQuery::new(vec![
+        Box::new(TermQuery::new(
+            Term::from_field_text(s.body, "sneaker"),
+            IndexRecordOption::WithFreqs,
+        )),
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(s.body, "run")),
+            (1, Term::from_field_text(s.body, "shoe")),
+        ])),
+    ]));
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &json!({"match": {"body": "sneakers"}}),
+        Some("body:sneakers"),
+        Some(body_sneakers.as_ref()),
+        10,
+        "synonym match",
+    )
+    .await;
+    assert_eq!(sorted(ids(&resp)), ["s0-red", "s0-rs", "s1-sn"]);
+
+    let body_phrase: Box<dyn Query> = Box::new(DisjunctionMaxQuery::new(vec![
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(s.body, "red")),
+            (1, Term::from_field_text(s.body, "sneaker")),
+        ])),
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(s.body, "red")),
+            (1, Term::from_field_text(s.body, "run")),
+            (2, Term::from_field_text(s.body, "shoe")),
+        ])),
+    ]));
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &json!({"match_phrase": {"body": "red sneakers"}}),
+        Some("body:\"red sneakers\""),
+        Some(body_phrase.as_ref()),
+        10,
+        "synonym match_phrase",
+    )
+    .await;
+    assert_eq!(sorted(ids(&resp)), ["s0-red"]);
+
+    // multi_match uses the same per-field match expansion (body only here).
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &json!({"multi_match": {"query": "sneakers", "fields": ["body"]}}),
+        Some("body:sneakers"),
+        Some(body_sneakers.as_ref()),
+        10,
+        "synonym multi_match",
+    )
+    .await;
+    assert_eq!(sorted(ids(&resp)), ["s0-red", "s0-rs", "s1-sn"]);
+
+    // Exact clauses are not synonym-expanded.
+    let r = open(&f).await;
+    let prefix = all_ids(&r, json!({"prefix": {"body": "sneak"}})).await;
+    assert_eq!(sorted(prefix), ["s1-sn"]);
+    let terms = all_ids(&r, json!({"terms": {"body": ["sneakers"]}})).await;
+    assert_eq!(sorted(terms), ["s1-sn"]);
+}

@@ -14,7 +14,8 @@ use roaring::RoaringTreemap;
 use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryClone, QueryParser, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryClone,
+    QueryParser, TermQuery,
 };
 use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputBound, UserInputLeaf};
 use tantivy::schema::{Field, FieldType};
@@ -24,6 +25,8 @@ use tantivy::{
 };
 
 use crate::format::schema::{Attr, SpockSchema};
+use crate::format::synonyms::SynonymConfig;
+use crate::query::synonyms::{self, ResolvedSynonyms};
 use crate::storage::Store;
 use crate::{Error, Result};
 
@@ -221,6 +224,55 @@ pub struct SnapshotSearcher {
     searcher: Searcher,
     fields: SpockSchema,
     store: Store,
+    resolved_synonyms: ResolvedSynonyms,
+}
+
+/// A native query tree built from the grammar AST with synonym-expanded text leaves. The
+/// structure mirrors Tantivy's accepted `LogicalAst` simplification so clauses flatten and
+/// score like `QueryParser` queries.
+enum SynonymAst {
+    Clause(Vec<(Occur, SynonymAst)>),
+    Leaf(Box<dyn Query>),
+    Boost(Box<SynonymAst>, Score),
+}
+
+fn ast_all_negative(node: &SynonymAst) -> bool {
+    match node {
+        SynonymAst::Leaf(_) => false,
+        SynonymAst::Boost(child, _) => ast_all_negative(child),
+        SynonymAst::Clause(children) => children
+            .iter()
+            .all(|(occur, child)| *occur == Occur::MustNot || ast_all_negative(child)),
+    }
+}
+
+fn ast_make_non_negative(node: &mut SynonymAst) {
+    match node {
+        SynonymAst::Leaf(_) => {}
+        SynonymAst::Boost(child, _) => ast_make_non_negative(child),
+        SynonymAst::Clause(children) => {
+            children.push((Occur::Should, SynonymAst::Leaf(Box::new(AllQuery))))
+        }
+    }
+}
+
+fn ast_into_query(node: SynonymAst) -> Box<dyn Query> {
+    match node {
+        SynonymAst::Leaf(query) => query,
+        SynonymAst::Clause(children) => Box::new(BooleanQuery::new(
+            children
+                .into_iter()
+                .map(|(occur, child)| (occur, ast_into_query(child)))
+                .collect(),
+        )),
+        SynonymAst::Boost(child, boost) => Box::new(BoostQuery::new(ast_into_query(*child), boost)),
+    }
+}
+
+fn delegate_leaf(q: &str, parser: &QueryParser, leaf: UserInputLeaf) -> Result<Box<dyn Query>> {
+    parser
+        .build_query_from_user_input_ast(UserInputAst::Leaf(Box::new(leaf)))
+        .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))
 }
 
 /// The result of the sync step: the match count and the top hits, not yet loaded.
@@ -251,7 +303,26 @@ impl SnapshotSearcher {
             searcher,
             fields,
             store,
+            resolved_synonyms: ResolvedSynonyms::empty(),
         }
+    }
+
+    /// Registers the snapshot's query-time synonym dictionary. Rules are normalized by each
+    /// text field's analyzer here, once per view; expansion happens at query construction.
+    pub fn with_synonyms(mut self, config: &SynonymConfig) -> Result<Self> {
+        let resolved = ResolvedSynonyms::compile(
+            config,
+            self.fields.title,
+            self.fields.body,
+            |field, text| synonyms::analyzed_tokens(&self.index, field, text),
+        )?;
+        self.resolved_synonyms = resolved;
+        Ok(self)
+    }
+
+    /// The compiled query-time synonym dictionary of this snapshot.
+    pub(crate) fn resolved_synonyms(&self) -> &ResolvedSynonyms {
+        &self.resolved_synonyms
     }
 
     /// Live docs in the snapshot.
@@ -294,11 +365,18 @@ impl SnapshotSearcher {
             // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
             // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
             // succeeds there, but both should surface as the clearer errors below.
-            if let Ok(ast) = query_grammar::parse_query(q) {
-                self.collect_warm_ranges(&ast, options, &mut ranges)?;
+            let ast = query_grammar::parse_query(q).ok();
+            if let Some(ast) = &ast {
+                self.collect_warm_ranges(ast, options, &mut ranges)?;
             }
             let parsed = parsed.map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
-            clauses.push((Occur::Must, parsed));
+            let query = match ast {
+                Some(ast) if self.ast_expands(&ast, options)? => {
+                    self.build_synonym_query(q, ast, &parser, options)?
+                }
+                _ => parsed,
+            };
+            clauses.push((Occur::Must, query));
         }
         for f in &req.filters {
             let term = filter_term(&self.fields, f)?;
@@ -321,6 +399,225 @@ impl SnapshotSearcher {
                 ranges,
             })
         })
+    }
+
+    /// Whether any text literal in `ast` would be expanded by the snapshot's dictionary.
+    fn ast_expands(&self, ast: &UserInputAst, options: &ParserOptions) -> Result<bool> {
+        match ast {
+            UserInputAst::Clause(children) => {
+                for (_, child) in children {
+                    if self.ast_expands(child, options)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            UserInputAst::Boost(child, _) => self.ast_expands(child, options),
+            UserInputAst::Leaf(leaf) => match leaf.as_ref() {
+                UserInputLeaf::Literal(literal) => {
+                    if let Some(name) = &literal.field_name {
+                        let schema = self.index.schema();
+                        if let Some((field, "")) = schema.find_field(name)
+                            && (field == self.fields.title || field == self.fields.body)
+                        {
+                            return self.literal_expands_text(literal, field, options);
+                        }
+                        Ok(false)
+                    } else {
+                        for field in [self.fields.title, self.fields.body] {
+                            if self.literal_expands_text(literal, field, options)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                }
+                _ => Ok(false),
+            },
+        }
+    }
+
+    fn literal_expands_text(
+        &self,
+        literal: &tantivy::query_grammar::UserInputLiteral,
+        field: Field,
+        options: &ParserOptions,
+    ) -> Result<bool> {
+        if literal.prefix || self.field_is_fuzzy(field, options) {
+            return Ok(false);
+        }
+        let tokens = self.field_analyzed_tokens(field, &literal.phrase)?;
+        Ok(self.resolved_synonyms.matches(field, &tokens))
+    }
+
+    fn field_is_fuzzy(&self, field: Field, options: &ParserOptions) -> bool {
+        let name = if field == self.fields.title {
+            "title"
+        } else if field == self.fields.body {
+            "body"
+        } else {
+            return false;
+        };
+        options.fuzzy.contains_key(name)
+    }
+
+    /// Builds the native query from the parsed grammar AST with synonym expansion applied to
+    /// text literals. Non-literal leaves and non-text fields are delegated to Tantivy's
+    /// `QueryParser`; boolean/boost structure mirrors `QueryParser::parse_query`.
+    fn build_synonym_query(
+        &self,
+        q: &str,
+        ast: UserInputAst,
+        parser: &QueryParser,
+        options: &ParserOptions,
+    ) -> Result<Box<dyn Query>> {
+        let Some(mut node) = self.build_user_ast(q, ast, parser, options)? else {
+            return Ok(Box::new(EmptyQuery));
+        };
+        if ast_all_negative(&node) {
+            ast_make_non_negative(&mut node);
+        }
+        Ok(ast_into_query(node))
+    }
+
+    fn build_user_ast(
+        &self,
+        q: &str,
+        ast: UserInputAst,
+        parser: &QueryParser,
+        options: &ParserOptions,
+    ) -> Result<Option<SynonymAst>> {
+        match ast {
+            UserInputAst::Clause(children) => {
+                let default_occur = if options.conjunction_by_default {
+                    Occur::Must
+                } else {
+                    Occur::Should
+                };
+                let mut out: Vec<(Occur, SynonymAst)> = Vec::new();
+                for (occur, child) in children {
+                    let occur = occur.unwrap_or(default_occur);
+                    let Some(node) = self.build_user_ast(q, child, parser, options)? else {
+                        continue;
+                    };
+                    match node {
+                        SynonymAst::Clause(sub)
+                            if matches!(occur, Occur::Should | Occur::Must)
+                                && sub.iter().all(|(o, _)| *o == occur) =>
+                        {
+                            out.extend(sub);
+                        }
+                        node => out.push((occur, node)),
+                    }
+                }
+                if out.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(SynonymAst::Clause(out)))
+                }
+            }
+            UserInputAst::Boost(child, boost) => {
+                let boost = boost.into_inner() as Score;
+                let Some(node) = self.build_user_ast(q, *child, parser, options)? else {
+                    return Ok(None);
+                };
+                if (boost - 1.0).abs() >= Score::EPSILON {
+                    Ok(Some(SynonymAst::Boost(Box::new(node), boost)))
+                } else {
+                    Ok(Some(node))
+                }
+            }
+            UserInputAst::Leaf(leaf) => match *leaf {
+                UserInputLeaf::Literal(literal) => {
+                    self.build_literal_leaf(q, &literal, parser, options)
+                }
+                other => Ok(Some(SynonymAst::Leaf(Box::new(delegate_leaf(
+                    q, parser, other,
+                )?)))),
+            },
+        }
+    }
+
+    fn build_literal_leaf(
+        &self,
+        q: &str,
+        literal: &tantivy::query_grammar::UserInputLiteral,
+        parser: &QueryParser,
+        options: &ParserOptions,
+    ) -> Result<Option<SynonymAst>> {
+        if let Some(name) = &literal.field_name {
+            let schema = self.index.schema();
+            if let Some((field, "")) = schema.find_field(name)
+                && (field == self.fields.title || field == self.fields.body)
+                && !literal.prefix
+                && !self.field_is_fuzzy(field, options)
+            {
+                return Ok(self
+                    .build_text_literal(field, literal, options)?
+                    .map(|query| SynonymAst::Leaf(Box::new(query))));
+            }
+            let leaf = UserInputLeaf::Literal(literal.clone());
+            let query = delegate_leaf(q, parser, leaf)?;
+            return Ok(Some(SynonymAst::Leaf(Box::new(query))));
+        }
+        if literal.prefix {
+            let leaf = UserInputLeaf::Literal(literal.clone());
+            let query = delegate_leaf(q, parser, leaf)?;
+            return Ok(Some(SynonymAst::Leaf(Box::new(query))));
+        }
+        let mut parts: Vec<SynonymAst> = Vec::new();
+        for field in [self.fields.title, self.fields.body] {
+            if self.field_is_fuzzy(field, options) {
+                let mut scoped = literal.clone();
+                scoped.field_name = Some(if field == self.fields.title {
+                    "title".to_string()
+                } else {
+                    "body".to_string()
+                });
+                let leaf = UserInputLeaf::Literal(scoped);
+                let query = delegate_leaf(q, parser, leaf)?;
+                parts.push(SynonymAst::Leaf(Box::new(query)));
+            } else if let Some(query) = self.build_text_literal(field, literal, options)? {
+                parts.push(SynonymAst::Leaf(Box::new(query)));
+            }
+        }
+        match parts.len() {
+            0 => Ok(None),
+            1 => Ok(Some(parts.pop().expect("one part"))),
+            _ => Ok(Some(SynonymAst::Clause(
+                parts
+                    .into_iter()
+                    .map(|part| (Occur::Should, part))
+                    .collect(),
+            ))),
+        }
+    }
+
+    /// Builds one text field's literal, expanded into a union of phrase paths and boosted by
+    /// the field boost when one is configured.
+    fn build_text_literal(
+        &self,
+        field: Field,
+        literal: &tantivy::query_grammar::UserInputLiteral,
+        options: &ParserOptions,
+    ) -> Result<Option<Box<dyn Query>>> {
+        let tokens = self.field_analyzed_tokens(field, &literal.phrase)?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let paths = self.resolved_synonyms.expand_paths(field, &tokens);
+        let query = synonyms::build_phrase_union(field, &paths, literal.slop);
+        let name = if field == self.fields.title {
+            "title"
+        } else {
+            "body"
+        };
+        let boost = options.field_boosts.get(name).copied().unwrap_or(1.0);
+        if (boost - 1.0).abs() >= Score::EPSILON {
+            Ok(Some(Box::new(BoostQuery::new(query, boost))))
+        } else {
+            Ok(Some(query))
+        }
     }
 
     fn query_parser(&self, options: &ParserOptions) -> Result<QueryParser> {
@@ -553,6 +850,15 @@ impl SnapshotSearcher {
 
     /// Tokenizes `phrase` like the field's analyzer, as `QueryParser` does for its terms.
     fn field_tokens(&self, field: Field, phrase: &str) -> Result<Vec<String>> {
+        Ok(self
+            .field_analyzed_tokens(field, phrase)?
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect())
+    }
+
+    /// Tokenizes `phrase` under the field's registered analyzer, preserving positions.
+    fn field_analyzed_tokens(&self, field: Field, phrase: &str) -> Result<Vec<(usize, String)>> {
         let schema = self.index.schema();
         let entry = schema.get_field_entry(field);
         let indexing = match entry.field_type() {
@@ -574,7 +880,7 @@ impl SnapshotSearcher {
             })?;
         let mut stream = analyzer.token_stream(phrase);
         let mut tokens = Vec::new();
-        stream.process(&mut |token| tokens.push(token.text.clone()));
+        stream.process(&mut |token| tokens.push((token.position, token.text.clone())));
         Ok(tokens)
     }
 
