@@ -158,6 +158,33 @@ docs/
 - `_id` and `attrs` keep tokenizer `raw` and `Basic` indexing with no fieldnorms, so exact ids and attribute filters never use a text analyzer. The schema check also verifies those tokenizers.
 - **Immutability and reindexing:** index-time analysis is fixed per index. Changing it requires creating a new index with the desired `--title-analyzer`/`--body-analyzer`/`--analyzer-config` (or library `AnalyzerConfig`) and loading/replaying the corpus into it, then switching readers; a snapshot never mixes postings from two configurations. `Writer::create_index_with` returns `AlreadyExists` for the same configuration and rejects a different one on an existing index. Reading and merging validate every segment meta's schema tokenizers against the persisted configuration, and merge validates all picked heads before downloading, so an altered property or a segment built with another analyzer is refused instead of silently combined. Snapshots of one index all share its immutable analysis.
 
+#### Analysis inspection
+
+`spock::format::analysis::inspect_index(&IndexRef, field, analyzer, input)` and `AnalyzerConfig::inspect` / `AnalyzerConfig::analyze` run the same pipeline that indexing and query construction use (`AnalyzerConfig::analyzer`). The configuration is read from the `spock.analyzer` table property through the catalog head, so an empty index (no snapshots or segments) resolves it as well and no segment is opened. `index_config(&IndexRef)` exposes that metadata read, `AnalyzerConfig::field_analyzer` resolves `title` or `body`, and `AnalyzerConfig::analyze(name, input)` tokenizes with a named preset or custom definition.
+
+The report records what was resolved and the tokens:
+
+- `field`: the field named (`title` or `body`) when resolved from a field; `null` for an explicit analyzer override.
+- `analyzer`: the analyzer name used; `tokenizer`: its Tantivy registration name (`spock_default` for `default-v1`, `spock:<name>` for others).
+- `source`: `index` when the field's persisted analyzer was used, `override` when an analyzer was named explicitly.
+- `stage`: `index_and_query` while the persisted per-field pipeline drives both index-time and query-time analysis; the field is kept so a stage that diverges can be named separately.
+- `tokens`: in stream order, each with `text`, `offset_from` and `offset_to` as UTF-8 byte offsets into the input, `position`, and `position_length` (from Tantivy's `Token`). Removed stop words leave gaps in `position`; input with no tokens (or all stop words removed) returns an empty list.
+
+An explicit analyzer override is validated against the index configuration: any built-in preset (`default-v1`, `default`, `raw`, `whitespace`, `en_stem`) or any custom definition declared in the configured `analyzers` map is accepted, even if not assigned to a field; unknown names fail with `Invalid` listing the known names. A field other than `title` or `body` fails with `Invalid` naming the valid fields. Exactly one of field or analyzer must be given.
+
+CLI: `spock analyze <text> --field <title|body>` or `spock analyze <text> --analyzer <name>`; `--json` prints the report above, and the text form prints each token's byte range, position and length. Reproducible example on an empty index (the configuration comes from its metadata, so no load is needed):
+
+```sh
+spock --root file:///tmp/spock-analyze --namespace ns --index docs create \
+  --title-analyzer default-v1 --body-analyzer en_stem
+spock --root file:///tmp/spock-analyze --namespace ns --index docs --json \
+  analyze --field title "Running-shoes"
+spock --root file:///tmp/spock-analyze --namespace ns --index docs --json \
+  analyze --field body "Running-shoes"
+```
+
+`title` uses `default-v1` and yields `running` (bytes 0..7) and `shoes` (8..13); `body` uses `en_stem` and yields `run` (0..7) and `shoe` (8..13). Both report positions 0 and 1 with `position_length` 1. `--json analyze --analyzer en_stem "Running-shoes"` reports the same body tokens with `"source":"override"` and `"field":null`.
+
 ### Segment file (`*.seg.puffin`)
 
 | Order | Blob type | Content |

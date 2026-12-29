@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Root};
-use spock::format::analysis::AnalyzerConfig;
+use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig};
 use spock::format::schema::Attr;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
@@ -146,6 +146,17 @@ enum Command {
     },
     /// Report snapshots, segments, the deleted ratio and bytes by kind.
     Info,
+    /// Analyze text with a field's configured analyzer or a named analyzer override.
+    Analyze {
+        /// Text to analyze.
+        input: String,
+        /// Field whose configured analyzer to use: title or body.
+        #[arg(long, conflicts_with = "analyzer")]
+        field: Option<String>,
+        /// Analyzer name override from the index configuration: a preset or custom definition.
+        #[arg(long, conflicts_with = "field", required_unless_present = "field")]
+        analyzer: Option<String>,
+    },
     /// Serve the namespace over HTTP: `_search`, `_count` and `_doc` of the OpenSearch subset.
     #[cfg(feature = "server")]
     Serve {
@@ -537,6 +548,21 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let info = index_info(&a.index()?).await?;
             print_value(json, &serde_json::to_value(&info)?, |_| info_text(&info));
         }
+        Command::Analyze {
+            input,
+            field,
+            analyzer,
+        } => {
+            let report = spock::format::analysis::inspect_index(
+                &a.index()?,
+                field.as_deref(),
+                analyzer.as_deref(),
+                &input,
+            )
+            .await?;
+            let value = serde_json::to_value(&report)?;
+            print_value(json, &value, |_| analyze_text(&report));
+        }
     }
     Ok(())
 }
@@ -619,6 +645,35 @@ fn print_value(json: bool, value: &Value, text: impl FnOnce(&Value) -> String) {
             println!("{out}");
         }
     }
+}
+
+fn analyze_text(r: &AnalysisReport) -> String {
+    let mut lines = vec![];
+    if let Some(field) = &r.field {
+        lines.push(format!("field      {field}"));
+    }
+    lines.push(format!("analyzer   {} ({})", r.analyzer, r.tokenizer));
+    lines.push(format!(
+        "source     {}",
+        match r.source {
+            AnalysisSource::Index => "index",
+            AnalysisSource::Override => "override",
+        }
+    ));
+    lines.push(format!(
+        "stage      {}",
+        match r.stage {
+            AnalysisStage::IndexAndQuery => "index_and_query",
+        }
+    ));
+    lines.push(format!("tokens     {}", r.tokens.len()));
+    for (i, t) in r.tokens.iter().enumerate() {
+        lines.push(format!(
+            "  {i}: {:?} bytes {}..{} position {} length {}",
+            t.text, t.offset_from, t.offset_to, t.position, t.position_length
+        ));
+    }
+    lines.join("\n")
 }
 
 fn info_text(i: &IndexInfo) -> String {

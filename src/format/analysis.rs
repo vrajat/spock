@@ -34,6 +34,7 @@ use tantivy::tokenizer::{
     WhitespaceTokenizer,
 };
 
+use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::schema::{ANALYZER, ANALYZER_PROPERTY, ANALYZER_VERSION, MAX_TOKEN_BYTES};
 use crate::{Error, Result};
 
@@ -384,6 +385,159 @@ impl AnalyzerConfig {
         }
         Ok(())
     }
+
+    /// Every analyzer name this configuration can resolve: the presets and all custom
+    /// definitions.
+    pub fn analyzer_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = PRESET_NAMES.iter().map(|n| (*n).to_string()).collect();
+        names.extend(self.analyzers.keys().cloned());
+        names
+    }
+
+    /// The analyzer name assigned to `field`, which must be `title` or `body`.
+    pub fn field_analyzer(&self, field: &str) -> Result<&str> {
+        match field {
+            "title" => Ok(&self.title),
+            "body" => Ok(&self.body),
+            other => Err(Error::Invalid(format!(
+                "unknown field {other:?}; valid fields: title, body"
+            ))),
+        }
+    }
+
+    /// Runs `input` through the named analyzer and returns its tokens with UTF-8 byte offsets
+    /// and positions. The analyzer is built by [`AnalyzerConfig::analyzer`], the same pipeline
+    /// that indexing and query construction use.
+    pub fn analyze(&self, analyzer: &str, input: &str) -> Result<Vec<TokenInfo>> {
+        self.validate()?;
+        if preset(analyzer).is_none() && !self.analyzers.contains_key(analyzer) {
+            return Err(Error::Invalid(format!(
+                "unknown analyzer {analyzer:?}; known: {}",
+                self.known_names()
+            )));
+        }
+        let mut analyzer = self.analyzer(analyzer)?;
+        let mut tokens = Vec::new();
+        analyzer.token_stream(input).process(&mut |token| {
+            tokens.push(TokenInfo {
+                text: token.text.clone(),
+                offset_from: token.offset_from,
+                offset_to: token.offset_to,
+                position: token.position,
+                position_length: token.position_length,
+            });
+        });
+        Ok(tokens)
+    }
+
+    /// Resolves either `field`'s configured analyzer or an explicit `analyzer` override (exactly
+    /// one must be given) and analyzes `input`. The report records what was resolved: field,
+    /// analyzer and tokenizer names, where the pipeline came from, and which stages use it.
+    pub fn inspect(
+        &self,
+        field: Option<&str>,
+        analyzer: Option<&str>,
+        input: &str,
+    ) -> Result<AnalysisReport> {
+        self.validate()?;
+        let (field, name, source) = match (field, analyzer) {
+            (Some(field), None) => (
+                Some(field.to_string()),
+                self.field_analyzer(field)?.to_string(),
+                AnalysisSource::Index,
+            ),
+            (None, Some(analyzer)) => (None, analyzer.to_string(), AnalysisSource::Override),
+            _ => {
+                return Err(Error::Invalid(
+                    "specify exactly one of field or analyzer".to_string(),
+                ));
+            }
+        };
+        let tokens = self.analyze(&name, input)?;
+        Ok(AnalysisReport {
+            field,
+            tokenizer: self.tokenizer_name(&name),
+            analyzer: name,
+            source,
+            stage: AnalysisStage::IndexAndQuery,
+            tokens,
+        })
+    }
+}
+
+/// One token produced by an analyzer: its text, UTF-8 byte offsets into the input, and
+/// position metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TokenInfo {
+    pub text: String,
+    /// Byte offset of the first byte of the token in the input.
+    pub offset_from: usize,
+    /// Byte offset one past the last byte of the token in the input.
+    pub offset_to: usize,
+    pub position: usize,
+    pub position_length: usize,
+}
+
+/// Where the analyzer pipeline used for an inspection came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisSource {
+    /// The field's analyzer from the index's `spock.analyzer` configuration.
+    Index,
+    /// An explicitly requested analyzer override.
+    Override,
+}
+
+/// The analysis stage or stages a resolved pipeline applies to. The persisted per-field
+/// analyzer drives both indexing and query construction today, so they are reported together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisStage {
+    /// The same pipeline serves index-time and query-time analysis.
+    IndexAndQuery,
+}
+
+/// The resolved analyzer, its provenance, and the tokens it produced for an input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnalysisReport {
+    /// The field whose configured analyzer was used; `None` for an explicit analyzer override.
+    pub field: Option<String>,
+    /// The analyzer name resolved.
+    pub analyzer: String,
+    /// The Tantivy tokenizer name the analyzer is registered under.
+    pub tokenizer: String,
+    /// Whether the analyzer came from the index configuration or an explicit override.
+    pub source: AnalysisSource,
+    /// Which analysis stages use this pipeline.
+    pub stage: AnalysisStage,
+    /// The tokens produced, in stream order.
+    pub tokens: Vec<TokenInfo>,
+}
+
+/// Reads an index's persisted [`AnalyzerConfig`] from its table metadata without opening any
+/// segments, so an empty index still resolves its analysis.
+pub async fn index_config(index: &IndexRef) -> Result<AnalyzerConfig> {
+    let store = index.store();
+    let catalog = SpockCatalog::new(Root::from_store(store.clone()));
+    let (_, table) = catalog.head(index).await?;
+    let md = table.metadata();
+    AnalyzerConfig::from_property(md.properties().get(ANALYZER_PROPERTY).map(String::as_str))
+        .map_err(|e| match e {
+            Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
+            other => other,
+        })
+}
+
+/// Resolves the analyzer for `field` or an explicit `analyzer` override from an index's
+/// persisted configuration and analyzes `input` with it. Only the index metadata is read, so
+/// an empty index works.
+pub async fn inspect_index(
+    index: &IndexRef,
+    field: Option<&str>,
+    analyzer: Option<&str>,
+    input: &str,
+) -> Result<AnalysisReport> {
+    index_config(index).await?.inspect(field, analyzer, input)
 }
 
 fn valid_name(name: &str) -> bool {

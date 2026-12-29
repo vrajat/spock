@@ -143,7 +143,7 @@ Targets are what we expect to reach. The bench report records the real values. A
 
 ### Interfaces
 
-- FR20. CLI: `ls`, `create`, `load`, `query`, `get`, `serve`, `merge`, `expire`, `gc`, `info`, `bench`. Each takes a root URL, namespace and index name, or one index URL.
+- FR20. CLI: `ls`, `create`, `load`, `analyze`, `query`, `get`, `serve`, `merge`, `expire`, `gc`, `info`, `bench`. Each takes a root URL, namespace and index name, or one index URL.
 - FR21. Library API with the same operations, usable from another process.
 - FR22. `serve` answers a basic subset of the OpenSearch REST API, so that familiar examples work. A server is bound to one namespace, and one spock index in it is one OpenSearch index. It is not full compatibility.
   - `GET /`: cluster-info response with a version block.

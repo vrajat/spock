@@ -314,3 +314,114 @@ fn a_lost_race_exits_with_code_3() {
     // Only the winner's batch is in the index.
     assert_eq!(cli.hits("idx", &["*"]), ["s1"]);
 }
+
+/// `analyze` resolves a field's analyzer from index metadata even on an empty index, labels
+/// the source and stage, prints token offsets and positions, accepts a named override, and
+/// rejects unknown fields and analyzers.
+#[test]
+fn analyze_reports_field_and_override_tokens() {
+    let cli = Cli::new();
+    cli.ok(
+        "docs",
+        &[
+            "create",
+            "--title-analyzer",
+            "default-v1",
+            "--body-analyzer",
+            "en_stem",
+        ],
+    );
+
+    let title = cli.json("docs", &["analyze", "--field", "title", "Running-shoes"]);
+    assert_eq!(title["field"], "title");
+    assert_eq!(title["analyzer"], "default-v1");
+    assert_eq!(title["tokenizer"], "spock_default");
+    assert_eq!(title["source"], "index");
+    assert_eq!(title["stage"], "index_and_query");
+    assert_eq!(
+        title["tokens"],
+        serde_json::json!([
+            {"text": "running", "offset_from": 0, "offset_to": 7, "position": 0, "position_length": 1},
+            {"text": "shoes", "offset_from": 8, "offset_to": 13, "position": 1, "position_length": 1}
+        ])
+    );
+
+    let body = cli.json("docs", &["analyze", "--field", "body", "Running-shoes"]);
+    assert_eq!(body["field"], "body");
+    assert_eq!(body["analyzer"], "en_stem");
+    assert_eq!(body["tokenizer"], "spock:en_stem");
+    assert_eq!(
+        body["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["text"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["run", "shoe"]
+    );
+
+    // An explicit override ignores field assignment and reports its source.
+    let over = cli.json(
+        "docs",
+        &["analyze", "--analyzer", "en_stem", "Running-shoes"],
+    );
+    assert!(over["field"].is_null());
+    assert_eq!(over["analyzer"], "en_stem");
+    assert_eq!(over["source"], "override");
+    assert_eq!(over["tokens"], body["tokens"]);
+
+    // Text output includes the resolved pipeline and token fields.
+    let text = cli.ok("docs", &["analyze", "--field", "title", "Running-shoes"]);
+    assert!(text.contains("field      title"), "{text}");
+    assert!(
+        text.contains("analyzer   default-v1 (spock_default)"),
+        "{text}"
+    );
+    assert!(text.contains("source     index"), "{text}");
+    assert!(
+        text.contains("\"running\" bytes 0..7 position 0 length 1"),
+        "{text}"
+    );
+
+    // --index-url addresses the same index without --root/--namespace/--index.
+    let url = format!("{}/ns/docs", cli.root_url());
+    let by_url = Command::new(BIN)
+        .args([
+            "--index-url",
+            &url,
+            "--json",
+            "analyze",
+            "--field",
+            "body",
+            "Running-shoes",
+        ])
+        .output()
+        .unwrap();
+    assert!(by_url.status.success(), "{}", stderr(&by_url));
+    let by_url: Value = serde_json::from_slice(&by_url.stdout).unwrap();
+    assert_eq!(by_url["tokens"], body["tokens"]);
+
+    let unknown_field = cli.output("docs", &["analyze", "--field", "url", "x"]);
+    assert_eq!(exit_code(&unknown_field), 1);
+    let err = stderr(&unknown_field);
+    assert!(
+        err.contains("unknown field") && err.contains("title") && err.contains("body"),
+        "{err}"
+    );
+
+    let unknown_analyzer = cli.output("docs", &["analyze", "--analyzer", "bogus", "x"]);
+    assert_eq!(exit_code(&unknown_analyzer), 1);
+    let err = stderr(&unknown_analyzer);
+    assert!(
+        err.contains("unknown analyzer") && err.contains("en_stem"),
+        "{err}"
+    );
+
+    let both = cli.output(
+        "docs",
+        &["analyze", "--field", "title", "--analyzer", "raw", "x"],
+    );
+    assert_eq!(exit_code(&both), 2, "{}", stderr(&both));
+    let neither = cli.output("docs", &["analyze", "x"]);
+    assert_eq!(exit_code(&neither), 2, "{}", stderr(&neither));
+}
