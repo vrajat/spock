@@ -494,3 +494,31 @@ pub fn assert_same_ranking(got: &[(String, f32)], full: &[(String, f32)], k: usi
         );
     }
 }
+
+impl Reference {
+    /// The schema the reference index was built with.
+    pub fn schema(&self) -> &SpockSchema {
+        &self.fields
+    }
+
+    /// Top `k` (id, score) and match count for an arbitrary Tantivy query.
+    pub fn search_query(
+        &self,
+        query: &dyn tantivy::query::Query,
+        k: usize,
+    ) -> (Vec<(String, f32)>, usize) {
+        let searcher = self.index.reader().unwrap().searcher();
+        let (total, top) = searcher
+            .search(query, &(Count, TopDocs::with_limit(k).order_by_score()))
+            .unwrap();
+        let hits = top
+            .into_iter()
+            .map(|(score, addr)| {
+                let doc: TantivyDocument = searcher.doc(addr).unwrap();
+                let id = doc.get_first(self.fields.id).unwrap().as_str().unwrap();
+                (id.to_string(), score)
+            })
+            .collect();
+        (hits, total)
+    }
+}

@@ -5,15 +5,25 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::ops::Bound;
 
 use common::cli::{Cli, exit_code, fixture, stderr};
-use common::{Fixture, QUERIES, Reference, assert_same_ranking, batch, write_segment};
+use common::{
+    Fixture, QUERIES, Reference, assert_same_ranking, batch, prose_docs, scored as native_scored,
+    stem_config, write_segment,
+};
 use serde_json::{Value, json};
-use spock::format::schema::Doc;
+use spock::format::schema::{Doc, SpockSchema};
 use spock::query::opensearch::{CountResponse, OsError, Request, Response};
+use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind};
 use spock::table::snapshot::SnapshotBuilder;
+use tantivy::query::{
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery,
+    TermQuery, TermSetQuery,
+};
+use tantivy::schema::{IndexRecordOption, Term};
 use tempfile::TempDir;
 
 fn req(v: Value) -> Request {
@@ -548,7 +558,7 @@ fn every_parsing_exception_path() {
         ),
         (
             "unknown clause 2",
-            json!({"query": {"fuzzy": {"title": "x"}}}),
+            json!({"query": {"nonsense": {"title": "x"}}}),
         ),
         (
             "unknown top-level key",
@@ -597,20 +607,12 @@ fn every_parsing_exception_path() {
             json!({"query": {"match": {"title": {"query": "a", "operator": "xor"}}}}),
         ),
         (
-            "match boost",
-            json!({"query": {"match": {"title": {"query": "a", "boost": 2}}}}),
-        ),
-        (
-            "match fuzziness",
-            json!({"query": {"match": {"title": {"query": "a", "fuzziness": "AUTO"}}}}),
-        ),
-        (
             "match_phrase operator",
             json!({"query": {"match_phrase": {"title": {"query": "a b", "operator": "and"}}}}),
         ),
         (
-            "match_phrase slop",
-            json!({"query": {"match_phrase": {"title": {"query": "a b", "slop": 1}}}}),
+            "match bad zero_terms_query",
+            json!({"query": {"match": {"title": {"query": "a", "zero_terms_query": "some"}}}}),
         ),
         ("term on title", json!({"query": {"term": {"title": "x"}}})),
         (
@@ -633,7 +635,7 @@ fn every_parsing_exception_path() {
         ),
         (
             "term extra key",
-            json!({"query": {"term": {"attrs.a": {"value": 1, "boost": 2}}}}),
+            json!({"query": {"term": {"attrs.a": {"value": 1, "size": 2}}}}),
         ),
         ("term _id number", json!({"query": {"term": {"_id": 5}}})),
         (
@@ -642,7 +644,7 @@ fn every_parsing_exception_path() {
         ),
         (
             "bool unknown key",
-            json!({"query": {"bool": {"must": [], "boost": 1}}}),
+            json!({"query": {"bool": {"must": [], "simple": 1}}}),
         ),
         ("bool not an object", json!({"query": {"bool": []}})),
         ("bool must scalar", json!({"query": {"bool": {"must": 5}}})),
@@ -651,20 +653,16 @@ fn every_parsing_exception_path() {
             json!({"query": {"bool": {"filter": [{"exists": {"field": "a"}}]}}}),
         ),
         (
-            "msm 2",
-            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": 2}}}),
+            "msm conditional",
+            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": "2<75%"}}}),
         ),
         (
-            "msm percent",
-            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": "50%"}}}),
+            "msm float",
+            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": 1.5}}}),
         ),
         (
-            "msm 0 with only should",
-            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": 0}}}),
-        ),
-        (
-            "msm 1 next to must",
-            json!({"query": {"bool": {"must": {"match_all": {}}, "should": [{"match_all": {}}], "minimum_should_match": 1}}}),
+            "msm bad percent",
+            json!({"query": {"bool": {"should": [{"match_all": {}}], "minimum_should_match": "%"}}}),
         ),
         ("from string", json!({"from": "1"})),
         ("size float", json!({"size": 1.5})),
@@ -730,7 +728,7 @@ fn count_bodies() {
     assert_eq!(Request::parse_count(&json!({})).unwrap(), Clause::MatchAll);
     assert!(matches!(
         Request::parse_count(&json!({"query": {"term": {"_id": "a"}}})).unwrap(),
-        Clause::TermId(_)
+        Clause::TermId { .. }
     ));
     assert_eq!(
         Request::parse_count(&json!({"query": {"match_all": {}}, "size": 1}))
@@ -950,4 +948,931 @@ fn query_dsl_exit_codes() {
     // An empty index answers.
     let resp: Value = serde_json::from_str(&cli.ok("docs", &["query", "--dsl", &ok])).unwrap();
     assert_eq!(resp["hits"]["total"]["value"], 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Extended mappings: analysis parity, cold warming, scores, bool minimums and errors
+
+fn describe_counts(c: &Counts) -> String {
+    let bytes: u64 = Kind::ALL.iter().map(|k| c.bytes(*k)).sum();
+    format!(
+        "{} rounds, {} requests ({} range GET), {bytes} bytes",
+        c.rounds(),
+        c.total_requests(),
+        c.requests(Kind::RangeGet)
+    )
+}
+
+fn assert_same_scores(got: &[(String, f32)], want: &[(String, f32)], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: hit count");
+    let map: BTreeMap<_, _> = want.iter().cloned().collect();
+    for (id, score) in got {
+        let w = map
+            .get(id)
+            .unwrap_or_else(|| panic!("{what}: {id} is not in the reference"));
+        assert!(
+            (score - w).abs() <= 1e-5 * w.abs().max(1.0),
+            "{what}: {id} scores {score}, reference {w}"
+        );
+    }
+}
+
+/// Runs a DSL query on a fresh cold reader: warms its query, asserts the sync collect step
+/// makes no store request, checks `_search` and `_count` agree, and compares count, hits and
+/// scores with the in-memory reference (a native query string when given, or a query built
+/// against the reference schema) and, when a native query string is given, with the same
+/// request run through the native parser on the same reader.
+#[allow(clippy::too_many_arguments)]
+async fn check_cold_dsl(
+    f: &Fixture,
+    reference: &Reference,
+    dsl: &Value,
+    native: Option<&str>,
+    reference_query: Option<&dyn Query>,
+    k: usize,
+    what: &str,
+) -> Response {
+    let request = Request::parse(&json!({"query": dsl.clone(), "size": k}))
+        .unwrap_or_else(|e| panic!("{what}: parse: {e}"));
+    let reader = open(f).await;
+    let view = reader.view();
+    let s = view.searcher().unwrap();
+    let query = request
+        .query
+        .translate(s)
+        .unwrap_or_else(|e| panic!("{what}: translate: {e}"));
+    let before_warm = counts(f);
+    let warmed = s
+        .warm(query, k.max(1))
+        .await
+        .unwrap_or_else(|e| panic!("{what}: warm: {e}"));
+    let _warm = counts(f).since(&before_warm);
+    let before_sync = counts(f);
+    let collected = warmed
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("{what}: collect: {e}"));
+    let sync = counts(f).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "{what}: the sync step read: {}",
+        describe_counts(&sync)
+    );
+    assert_eq!(sync.rounds(), 0, "{what}: sync rounds");
+    let result = warmed
+        .hits_page(collected, 0, k)
+        .await
+        .unwrap_or_else(|e| panic!("{what}: hits: {e}"));
+
+    let expected = match (reference_query, native) {
+        (Some(q), _) => Some(reference.search_query(q, 1_000)),
+        (None, Some(nq)) => Some(reference.search(nq, 1_000)),
+        (None, None) => None,
+    };
+    if let Some((_full, total)) = &expected {
+        assert_eq!(result.total as usize, *total, "{what}: total vs reference");
+    }
+
+    let resp = view
+        .search_dsl(&request)
+        .await
+        .unwrap_or_else(|e| panic!("{what}: search_dsl: {e}"));
+    if let Some((full, total)) = &expected {
+        assert_eq!(
+            resp.hits.total.value as usize, *total,
+            "{what}: _search total vs reference"
+        );
+        assert_same_ranking(&scored(&resp), full, k, &format!("{what}: reference"));
+    }
+    if let Some(nq) = native {
+        let native_result = reader
+            .search(&SearchRequest::new(nq, k))
+            .await
+            .unwrap_or_else(|e| panic!("{what}: native {nq}: {e}"));
+        assert_eq!(
+            native_result.total, resp.hits.total.value,
+            "{what}: native total vs DSL"
+        );
+        assert_same_scores(
+            &scored(&resp),
+            &native_scored(&native_result),
+            &format!("{what}: native {nq}"),
+        );
+    }
+    // `_count` runs the same translation over the same view.
+    let count_clause = Request::parse_count(&json!({"query": dsl.clone()}))
+        .unwrap_or_else(|e| panic!("{what}: parse count: {e}"));
+    let count_resp = view
+        .search_dsl(&Request::count(count_clause))
+        .await
+        .unwrap_or_else(|e| panic!("{what}: _count: {e}"));
+    assert_eq!(
+        count_resp.hits.total.value, resp.hits.total.value,
+        "{what}: _count vs _search"
+    );
+    assert_eq!(
+        count_resp.to_count().count,
+        resp.hits.total.value,
+        "{what}: to_count"
+    );
+    resp
+}
+
+/// A compact query for the reference schema: a BooleanQuery of term queries on `body`.
+fn bool_terms(
+    schema: &SpockSchema,
+    terms: &[&str],
+    min: usize,
+    must: Option<&str>,
+) -> Box<dyn Query> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
+    if let Some(m) = must {
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(
+                Term::from_field_text(schema.body, m),
+                IndexRecordOption::WithFreqs,
+            )),
+        ));
+    }
+    for t in terms {
+        clauses.push((
+            Occur::Should,
+            Box::new(TermQuery::new(
+                Term::from_field_text(schema.body, t),
+                IndexRecordOption::WithFreqs,
+            )),
+        ));
+    }
+    Box::new(BooleanQuery::with_minimum_required_clauses(clauses, min))
+}
+
+/// A fixture with many distinct terms across two segments, so term-dictionary ranges and
+/// phrase-prefix expansions span blocks and warm in both segments.
+async fn expansion_fixture() -> Fixture {
+    fn exp_doc(id: &str, title: &str, body: &str, group: &str) -> Doc {
+        Doc {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            url: None,
+            fields: BTreeMap::from([(
+                "group".to_string(),
+                spock::format::schema::Attr::Str(group.to_string()),
+            )]),
+        }
+    }
+    let mut f = Fixture::build(&[], None).await;
+    let mix = |mut x: u64| {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    };
+    let filler = |i: usize| -> String {
+        (0..5)
+            .map(|k| {
+                let seed = (i * 5 + k) as u64;
+                let tag = if k < 2 { 'k' } else { 'z' };
+                format!("{tag}{:012x}{seed:04x}", mix(seed) & 0xffff_ffff_ffff)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut seg_a = vec![
+        exp_doc("a-0", "alpha beta", "running shoes are light", "g1"),
+        exp_doc("a-1", "alpha gamma", "running shuttle bus", "g1"),
+        exp_doc("a-2", "alpha delta", "running slowly home", "g2"),
+        exp_doc("a-3", "beta gamma", "walking shoes fast", "g2"),
+        exp_doc("a-4", "beta delta", "running", "g1"),
+    ];
+    let mut seg_b = vec![
+        exp_doc("b-0", "alpha beta", "running shadow puppet", "g1"),
+        exp_doc("b-1", "alpha gamma", "running shell beach", "g1"),
+        exp_doc("b-2", "alpha delta", "running short race", "g2"),
+        exp_doc("b-3", "beta gamma", "walking shoes fast", "g2"),
+        exp_doc("b-4", "beta delta", "running", "g1"),
+    ];
+    for i in 0..500 {
+        seg_a.push(exp_doc(
+            &format!("a-z{i}"),
+            &format!("title {i}"),
+            &filler(i),
+            "g3",
+        ));
+        seg_b.push(exp_doc(
+            &format!("b-z{i}"),
+            &format!("title {i}"),
+            &filler(i),
+            "g3",
+        ));
+    }
+    let mut segs = vec![];
+    for (n, docs) in [seg_a, seg_b].into_iter().enumerate() {
+        let seg = write_segment(&f.index, docs).await;
+        SnapshotBuilder::new(&f.catalog, &f.index)
+            .await
+            .unwrap()
+            .append(vec![seg.file.clone()], &batch(n as u64 + 1))
+            .await
+            .unwrap();
+        segs.push(seg);
+    }
+    f.segs = segs;
+    f
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_analysis_matches_native_and_reference() {
+    let make = |prefix: &str, n: usize| {
+        let mut docs = prose_docs(prefix, n);
+        if docs.len() > 5 {
+            docs[1].body = "Running-shoes are light".to_string();
+            docs[2].body = "running the shoes have a gap".to_string();
+            docs[3].body = "quick brown fox jumps".to_string();
+            docs[4].body = "café naïve QUICK, fox!".to_string();
+        }
+        docs
+    };
+    let analyzers = stem_config();
+    let f = Fixture::build_with(&[80, 60], Some(11), &analyzers, make).await;
+    let reference = Reference::with_analyzers(&f.all_docs(), &f.deleted, &analyzers);
+    let r = open(&f).await;
+
+    // Matching `run` on the English-stemmed body finds the stored `Running-shoes` doc.
+    let find = f
+        .live_docs()
+        .into_iter()
+        .find(|d| d.body == "Running-shoes are light")
+        .expect("fixture doc");
+    let stemmed = run(
+        &r,
+        json!({"query": {"match": {"body": "run"}}, "size": 1000}),
+    )
+    .await;
+    assert!(
+        scored(&stemmed).iter().any(|(id, _)| id == &find.id),
+        "match body run did not find {}: {:?}",
+        find.id,
+        ids(&stemmed)
+    );
+
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("stemming", json!({"match": {"body": "run"}}), "body:run"),
+        (
+            "stemmed multi-term",
+            json!({"match": {"body": "RUNNING shoes"}}),
+            "body:(running shoes)",
+        ),
+        (
+            "punctuation and case",
+            json!({"match": {"body": "QUICK, fox!"}}),
+            "body:(quick fox)",
+        ),
+        (
+            "hyphenated literal",
+            json!({"match": {"body": "Running-shoes"}}),
+            "body:(running shoes)",
+        ),
+        (
+            "repeated terms",
+            json!({"match": {"body": "run run run"}}),
+            "body:(run run run)",
+        ),
+        (
+            "phrase adjacent",
+            json!({"match_phrase": {"body": "running shoes"}}),
+            "body:\"running shoes\"",
+        ),
+        (
+            "phrase gap is not adjacent",
+            json!({"match_phrase": {"body": "running the shoes"}}),
+            "body:\"running the shoes\"",
+        ),
+        (
+            "phrase slop one",
+            json!({"match_phrase": {"body": {"query": "quick fox", "slop": 1}}}),
+            "body:\"quick fox\"~1",
+        ),
+        (
+            "phrase slop zero",
+            json!({"match_phrase": {"body": {"query": "quick fox", "slop": 0}}}),
+            "body:\"quick fox\"",
+        ),
+        (
+            "phrase prefix",
+            json!({"match_phrase_prefix": {"body": "run sh"}}),
+            "body:\"run sh\"*",
+        ),
+        (
+            "term set",
+            json!({"terms": {"body": ["run", "shoes"]}}),
+            "body:IN [run shoes]",
+        ),
+        (
+            "range",
+            json!({"range": {"body": {"gte": "run", "lt": "shoe"}}}),
+            "body:[run TO shoe}",
+        ),
+        (
+            "multi_match most_fields",
+            json!({"multi_match": {"query": "run", "fields": ["title", "body"], "type": "most_fields"}}),
+            "title:run OR body:run",
+        ),
+    ];
+    for (what, dsl, native) in cases {
+        check_cold_dsl(&f, &reference, &dsl, Some(native), None, 1000, what).await;
+    }
+
+    // A phrase with an internal stop word keeps its position gaps: the gap doc does not
+    // match the adjacent phrase, but matches the phrase with the stop word and slop 1.
+    let adjacent = run(
+        &r,
+        json!({"query": {"match_phrase": {"body": "running shoes"}}, "size": 1000}),
+    )
+    .await;
+    let gap_id = &f
+        .live_docs()
+        .into_iter()
+        .find(|d| d.body == "running the shoes have a gap")
+        .expect("gap doc")
+        .id;
+    assert!(
+        !scored(&adjacent).iter().any(|(id, _)| id == gap_id),
+        "phrase matched across a stop-word position gap"
+    );
+    let gap_phrase = run(
+        &r,
+        json!({"query": {"match_phrase": {"body": "running the shoes"}}, "size": 1000}),
+    )
+    .await;
+    assert!(
+        scored(&gap_phrase).iter().any(|(id, _)| id == gap_id),
+        "phrase with the stop word did not match the gap doc"
+    );
+    let slop_one = run(
+        &r,
+        json!({"query": {"match_phrase": {"body": {"query": "running shoes", "slop": 1}}}, "size": 1000}),
+    )
+    .await;
+    assert!(
+        scored(&slop_one).iter().any(|(id, _)| id == gap_id),
+        "slop 1 did not match the gap doc"
+    );
+
+    // Stop-word-only input: zero analyzed tokens matches nothing by default (native
+    // QueryParser rejects an all-empty clause with AllButQueryForbidden; the DSL's
+    // documented zero-token behavior is match nothing).
+    let none = run(
+        &r,
+        json!({"query": {"match": {"body": {"query": "the and of"}}}, "size": 1000}),
+    )
+    .await;
+    assert_eq!(none.hits.total.value, 0);
+    // zero_terms_query: all matches every document with score 1.
+    let all = run(
+        &r,
+        json!({"query": {"match": {"body": {"query": "the and of", "zero_terms_query": "all"}}}, "size": 1000}),
+    )
+    .await;
+    assert_eq!(all.hits.total.value as usize, f.live_docs().len());
+    let (full, total) = reference.search("*", 1000);
+    assert_eq!(total, all.hits.total.value as usize);
+    assert_same_ranking(&scored(&all), &full, 1000, "zero_terms_query all");
+    for dsl in [
+        json!({"prefix": {"body": "the"}}),
+        json!({"match_phrase_prefix": {"body": "the"}}),
+    ] {
+        let empty = run(&r, json!({"query": dsl, "size": 10})).await;
+        assert_eq!(empty.hits.total.value, 0, "{dsl}");
+    }
+
+    // multi_match best_fields takes the best field score plus tie_breaker, like
+    // DisjunctionMaxQuery on the two field term queries.
+    let schema = reference.schema();
+    let best_ref = DisjunctionMaxQuery::with_tie_breaker(
+        vec![
+            Box::new(TermQuery::new(
+                Term::from_field_text(schema.title, "run"),
+                IndexRecordOption::WithFreqs,
+            )) as Box<dyn Query>,
+            Box::new(TermQuery::new(
+                Term::from_field_text(schema.body, "run"),
+                IndexRecordOption::WithFreqs,
+            )) as Box<dyn Query>,
+        ],
+        0.5,
+    );
+    let best = json!({"multi_match": {
+        "query": "run", "fields": ["title", "body"],
+        "type": "best_fields", "tie_breaker": 0.5}});
+    check_cold_dsl(
+        &f,
+        &reference,
+        &best,
+        None,
+        Some(&best_ref),
+        1000,
+        "multi_match best_fields",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_mappings_warm_before_sync_and_match_native_scores() {
+    let f = Fixture::build(&[250, 200, 150], Some(17)).await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+
+    let cases: Vec<(&str, Value, Option<&str>)> = vec![
+        (
+            "match boost",
+            json!({"match": {"body": {"query": "w3", "boost": 2.0}}}),
+            Some("body:w3^2"),
+        ),
+        (
+            "match phrase slop",
+            json!({"match_phrase": {"body": {"query": "w1 w2", "slop": 1}}}),
+            Some("body:\"w1 w2\"~1"),
+        ),
+        (
+            "match phrase prefix",
+            json!({"match_phrase_prefix": {"body": "w1 w"}}),
+            Some("body:\"w1 w\"*"),
+        ),
+        (
+            "match phrase prefix one term",
+            json!({"match_phrase_prefix": {"body": "w12"}}),
+            Some("body:[w12 TO w13}"),
+        ),
+        (
+            "prefix body",
+            json!({"prefix": {"body": "w1"}}),
+            Some("body:[w1 TO w2}"),
+        ),
+        (
+            "prefix analyzed case",
+            json!({"prefix": {"body": "W1"}}),
+            Some("body:[w1 TO w2}"),
+        ),
+        (
+            "prefix title",
+            json!({"prefix": {"title": "w"}}),
+            Some("title:[w TO x}"),
+        ),
+        (
+            "prefix id",
+            json!({"prefix": {"_id": "s0-1"}}),
+            Some("_id:[s0-1 TO s0-2}"),
+        ),
+        (
+            "terms body",
+            json!({"terms": {"body": ["w1", "w2"]}}),
+            Some("body:IN [w1 w2]"),
+        ),
+        (
+            "terms attrs",
+            json!({"terms": {"attrs.group": ["g1", "g2"]}}),
+            Some("attrs.group:IN [g1 g2]"),
+        ),
+        (
+            "terms id",
+            json!({"terms": {"_id": ["s0-1", "s1-2"]}}),
+            Some("_id:IN [s0-1 s1-2]"),
+        ),
+        (
+            "range title closed open",
+            json!({"range": {"title": {"gte": "w1", "lt": "w5"}}}),
+            Some("title:[w1 TO w5}"),
+        ),
+        (
+            "range body open closed",
+            json!({"range": {"body": {"gt": "w2", "lte": "w8"}}}),
+            Some("body:{w2 TO w8]"),
+        ),
+        (
+            "range lower only",
+            json!({"range": {"title": {"gte": "w3"}}}),
+            Some("title:[w3 TO *]"),
+        ),
+        (
+            "range upper only",
+            json!({"range": {"title": {"lt": "w4"}}}),
+            Some("title:[* TO w4}"),
+        ),
+        (
+            "range id",
+            json!({"range": {"_id": {"gte": "s0-10", "lte": "s0-19"}}}),
+            Some("_id:[s0-10 TO s0-19]"),
+        ),
+    ];
+    for (what, dsl, native) in cases {
+        check_cold_dsl(&f, &reference, &dsl, native, None, 10, what).await;
+    }
+
+    // Boosted mappings compare against the same boosted Tantivy primitives in the reference.
+    let schema = reference.schema();
+    let term = |field, name| Term::from_field_text(field, name);
+    let body = schema.body;
+    let title = schema.title;
+    let boosted_phrase = BoostQuery::new(
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, term(body, "w1")),
+            (1, term(body, "w2")),
+        ])),
+        2.0,
+    );
+    let boosted_prefix = BoostQuery::new(
+        Box::new(RangeQuery::new(
+            Bound::Included(term(body, "w1")),
+            Bound::Excluded(term(body, "w2")),
+        )),
+        2.0,
+    );
+    let boosted_range = BoostQuery::new(
+        Box::new(RangeQuery::new(
+            Bound::Included(term(title, "w1")),
+            Bound::Excluded(term(title, "w5")),
+        )),
+        2.0,
+    );
+    let boosted_terms = BoostQuery::new(
+        Box::new(TermSetQuery::new(vec![term(body, "w1"), term(body, "w2")])),
+        2.0,
+    );
+    let boosted_bool = BoostQuery::new(
+        Box::new(BooleanQuery::new(vec![
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    term(body, "w3"),
+                    IndexRecordOption::WithFreqs,
+                )) as Box<dyn Query>,
+            ),
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    term(body, "w7"),
+                    IndexRecordOption::WithFreqs,
+                )) as Box<dyn Query>,
+            ),
+        ])),
+        2.0,
+    );
+    let custom_cases: Vec<(&str, Value, Box<dyn Query>)> = vec![
+        (
+            "match phrase boost",
+            json!({"match_phrase": {"body": {"query": "w1 w2", "boost": 2.0}}}),
+            Box::new(boosted_phrase),
+        ),
+        (
+            "prefix boost",
+            json!({"prefix": {"body": {"value": "w1", "boost": 2.0}}}),
+            Box::new(boosted_prefix),
+        ),
+        (
+            "terms boost",
+            json!({"terms": {"body": ["w1", "w2"], "boost": 2.0}}),
+            Box::new(boosted_terms),
+        ),
+        (
+            "range boost",
+            json!({"range": {"title": {"gte": "w1", "lt": "w5"}, "boost": 2.0}}),
+            Box::new(boosted_range),
+        ),
+        (
+            "bool boost",
+            json!({"bool": {"should": [
+                {"match": {"body": "w3"}}, {"match": {"body": "w7"}}], "boost": 2.0}}),
+            Box::new(boosted_bool),
+        ),
+    ];
+    for (what, dsl, reference_query) in custom_cases {
+        check_cold_dsl(
+            &f,
+            &reference,
+            &dsl,
+            None,
+            Some(reference_query.as_ref()),
+            10,
+            what,
+        )
+        .await;
+    }
+
+    // bool minimum_should_match: integer, percentage, negative, zero and above the clause
+    // count, with and without must clauses.
+    let w3 = json!({"match": {"body": "w3"}});
+    let w7 = json!({"match": {"body": "w7"}});
+    let w11 = json!({"match": {"body": "w11"}});
+    let msm = |value: Value, must: Option<Value>, should: Vec<Value>| -> Value {
+        let mut b = serde_json::Map::new();
+        if let Some(m) = must {
+            b.insert("must".to_string(), m);
+        }
+        b.insert("should".to_string(), Value::Array(should));
+        b.insert("minimum_should_match".to_string(), value);
+        json!({"bool": b})
+    };
+    let msm_cases: Vec<(&str, Value, Box<dyn Query>)> = vec![
+        (
+            "msm 1 union",
+            msm(json!(1), None, vec![w3.clone(), w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w3", "w7", "w11"], 1, None),
+        ),
+        (
+            "msm 2 of 3",
+            msm(json!(2), None, vec![w3.clone(), w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w3", "w7", "w11"], 2, None),
+        ),
+        (
+            "msm 0 same as default",
+            msm(json!(0), None, vec![w3.clone(), w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w3", "w7", "w11"], 1, None),
+        ),
+        (
+            "msm 4 of 3 matches none",
+            msm(json!(4), None, vec![w3.clone(), w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w3", "w7", "w11"], 4, None),
+        ),
+        (
+            "msm 67 percent",
+            msm(
+                json!("67%"),
+                None,
+                vec![w3.clone(), w7.clone(), w11.clone()],
+            ),
+            bool_terms(schema, &["w3", "w7", "w11"], 2, None),
+        ),
+        (
+            "msm -33 percent",
+            msm(
+                json!("-33%"),
+                None,
+                vec![w3.clone(), w7.clone(), w11.clone()],
+            ),
+            bool_terms(schema, &["w3", "w7", "w11"], 3, None),
+        ),
+        (
+            "msm -34 percent",
+            msm(
+                json!("-34%"),
+                None,
+                vec![w3.clone(), w7.clone(), w11.clone()],
+            ),
+            bool_terms(schema, &["w3", "w7", "w11"], 2, None),
+        ),
+        (
+            "msm 2 with must",
+            msm(json!(2), Some(w3.clone()), vec![w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w7", "w11"], 2, Some("w3")),
+        ),
+        (
+            "msm percentage with must",
+            msm(
+                json!("50%"),
+                Some(w3.clone()),
+                vec![w7.clone(), w11.clone()],
+            ),
+            bool_terms(schema, &["w7", "w11"], 1, Some("w3")),
+        ),
+        (
+            "msm above should with must matches nothing",
+            msm(json!(3), Some(w3.clone()), vec![w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w7", "w11"], 3, Some("w3")),
+        ),
+    ];
+    for (what, dsl, ref_query) in msm_cases {
+        let resp = check_cold_dsl(
+            &f,
+            &reference,
+            &dsl,
+            None,
+            Some(ref_query.as_ref()),
+            1000,
+            what,
+        )
+        .await;
+        if what == "msm 4 of 3 matches none" {
+            assert_eq!(resp.hits.total.value, 0);
+            assert_eq!(resp.hits.max_score, None);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn range_prefix_and_phrase_prefix_expand_across_segments() {
+    let f = expansion_fixture().await;
+    assert_eq!(f.segs.len(), 2);
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let cases: Vec<(&str, Value, Option<&str>)> = vec![
+        (
+            "prefix body",
+            json!({"prefix": {"body": "run"}}),
+            Some("body:[run TO ruo}"),
+        ),
+        (
+            "prefix body sh",
+            json!({"prefix": {"body": "sh"}}),
+            Some("body:[sh TO si}"),
+        ),
+        (
+            "phrase prefix",
+            json!({"match_phrase_prefix": {"body": "running sh"}}),
+            Some("body:\"running sh\"*"),
+        ),
+        (
+            "phrase prefix title",
+            json!({"match_phrase_prefix": {"title": "alpha be"}}),
+            Some("title:\"alpha be\"*"),
+        ),
+        (
+            "range body",
+            json!({"range": {"body": {"gt": "running", "lt": "walking"}}}),
+            Some("body:{running TO walking}"),
+        ),
+        (
+            "range body open",
+            json!({"range": {"body": {"gte": "shadow"}}}),
+            Some("body:[shadow TO *]"),
+        ),
+        (
+            "terms body",
+            json!({"terms": {"body": ["running", "walking", "shoes"]}}),
+            Some("body:IN [running walking shoes]"),
+        ),
+        (
+            "prefix id",
+            json!({"prefix": {"_id": "a-0"}}),
+            Some("_id:[a-0 TO a-1}"),
+        ),
+        (
+            "range id",
+            json!({"range": {"_id": {"gte": "b-1", "lte": "b-3"}}}),
+            Some("_id:[b-1 TO b-3]"),
+        ),
+    ];
+    for (what, dsl, native) in cases {
+        let resp = check_cold_dsl(&f, &reference, &dsl, native, None, 10, what).await;
+        assert!(!resp.hits.hits.is_empty(), "{what} matched nothing");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phrase_prefix_max_expansions_bounds_the_expansion() {
+    let make = |_prefix: &str, n: usize| -> Vec<Doc> {
+        (0..n)
+            .map(|i| Doc {
+                id: format!("p-{i}"),
+                title: "start".to_string(),
+                body: format!("start br{i}"),
+                url: None,
+                fields: Default::default(),
+            })
+            .collect()
+    };
+    let f = Fixture::build_with(
+        &[10],
+        None,
+        &spock::format::analysis::AnalyzerConfig::legacy(),
+        make,
+    )
+    .await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let dsl = json!({"match_phrase_prefix": {
+        "body": {"query": "start br", "max_expansions": 2}}});
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &dsl,
+        None,
+        None,
+        100,
+        "phrase prefix max_expansions",
+    )
+    .await;
+    assert_eq!(sorted(ids(&resp)), ["p-0", "p-1"]);
+    // The default 50-term cap finds all ten terms and matches the native phrase prefix.
+    check_cold_dsl(
+        &f,
+        &reference,
+        &json!({"match_phrase_prefix": {"body": "start br"}}),
+        Some("body:\"start br\"*"),
+        None,
+        100,
+        "phrase prefix default cap",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_forms_fail_before_any_store_read() {
+    let f = Fixture::build(&[40, 30], None).await;
+    let r = open(&f).await;
+    let bad = [
+        (json!({"query": {"exists": {"field": "title"}}}), "exists"),
+        (
+            json!({"query": {"exists": {"field": "attrs.group"}}}),
+            "exists",
+        ),
+        (
+            json!({"query": {"match": {"body": {"query": "w1", "fuzziness": "AUTO"}}}}),
+            "fuzzy",
+        ),
+        (
+            json!({"query": {"multi_match": {"query": "w1", "fields": ["title"], "fuzziness": "AUTO"}}}),
+            "fuzzy",
+        ),
+        (json!({"query": {"regexp": {"title": "w.*"}}}), "regexp"),
+        (json!({"query": {"wildcard": {"body": "w*"}}}), "wildcard"),
+        (
+            json!({"query": {"range": {"attrs.n": {"gte": 1}}}}),
+            "range",
+        ),
+        (json!({"query": {"prefix": {"attrs.group": "g"}}}), "prefix"),
+    ];
+    let before = counts(&f);
+    for (body, needle) in bad {
+        let parsed = req(body.clone());
+        // `_search` and `_count` both fail in translation, before warm.
+        let err = r.search_dsl(&parsed).await.unwrap_err();
+        assert_eq!(err.status, 501, "{body}: {err}");
+        assert_eq!(err.kind, "unsupported_operation_exception", "{body}");
+        assert!(err.reason.contains(needle), "{body}: {err}");
+        let count = Request::count(Request::parse_count(&body).unwrap());
+        let err = r.search_dsl(&count).await.unwrap_err();
+        assert_eq!(err.status, 501, "{body} count: {err}");
+    }
+    let after = counts(&f).since(&before);
+    assert_eq!(
+        after.total_requests(),
+        0,
+        "unsupported forms read from storage: {}",
+        describe_counts(&after)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_mapping_validation_errors() {
+    // Parse-time validation of the new options.
+    let parse_bad = [
+        json!({"match": {"body": {"query": "x", "zero_terms_query": "maybe"}}}),
+        json!({"match_phrase": {"body": {"query": "x y", "slop": 1.5}}}),
+        json!({"prefix": {"body": {"value": "x", "extra": 1}}}),
+        json!({"prefix": {"url": "x"}}),
+        json!({"prefix": {"attrs.": "x"}}),
+        json!({"terms": {"body": "x"}}),
+        json!({"terms": {"body": ["x"], "extra": 1}}),
+        json!({"terms": {"attrs.a": [{"x": 1}]}}),
+        json!({"terms": {"body": [1]}}),
+        json!({"range": {"body": {"gte": 1}}}),
+        json!({"range": {"body": {"gt": "a", "gte": "b"}}}),
+        json!({"range": {"body": {"gt": "a", "lt": "b", "lte": "c"}}}),
+        json!({"range": {"body": {"boost": 2}}}),
+        json!({"range": {"body": {"gt": "a", "boost": 1}, "boost": 2}}),
+        json!({"range": {"url": {"gte": "a"}}}),
+        json!({"multi_match": {"query": "x"}}),
+        json!({"multi_match": {"query": "x", "fields": []}}),
+        json!({"multi_match": {"query": "x", "fields": ["body^bad"]}}),
+        json!({"multi_match": {"query": "x", "fields": ["body", "body"]}}),
+        json!({"multi_match": {"query": "x", "fields": ["attrs.group"]}}),
+        json!({"multi_match": {"query": "x", "fields": ["body"], "type": "phrase"}}),
+        json!({"bool": {"should": [{"match_all": {}}], "minimum_should_match": true}}),
+        json!({"exists": {"field": "nope"}}),
+        json!({"exists": {}}),
+        json!({"fuzzy": {"title": {"fuzziness": "AUTO"}}}),
+        json!({"fuzzy": {"body": "w1"}}),
+        json!({"regexp": {"title": {"value": 5}}}),
+        json!({"wildcard": {"title": {"nope": "x"}}}),
+    ];
+    for body in parse_bad {
+        let e = parse_err(json!({"query": body}));
+        assert_eq!(e.kind, "parsing_exception", "{body}: {e}");
+        assert_eq!(e.status, 400, "{body}");
+    }
+    // Values that parse as JSON but are outside the accepted range are illegal arguments.
+    let illegal = [
+        json!({"match": {"body": {"query": "x", "boost": -1}}}),
+        json!({"match_phrase": {"body": {"query": "x y", "slop": -1}}}),
+        json!({"match_phrase_prefix": {"body": {"query": "x", "max_expansions": 0}}}),
+        json!({"prefix": {"body": ""}}),
+        json!({"multi_match": {"query": "x", "fields": ["body"], "tie_breaker": 2}}),
+        json!({"bool": {"should": [{"match_all": {}}], "boost": -1}}),
+    ];
+    for body in illegal {
+        let e = parse_err(json!({"query": body}));
+        assert_eq!(e.kind, "illegal_argument_exception", "{body}: {e}");
+        assert_eq!(e.status, 400, "{body}");
+    }
+    // Values whose analysis yields the wrong token count fail in translation as 400.
+    let f = Fixture::build(&[10], None).await;
+    let r = open(&f).await;
+    for dsl in [
+        json!({"prefix": {"body": "Running-shoes"}}),
+        json!({"terms": {"body": ["x y"]}}),
+        json!({"range": {"title": {"gte": "x y"}}}),
+    ] {
+        let e = r.search_dsl(&req(json!({"query": dsl}))).await.unwrap_err();
+        assert_eq!(e.kind, "illegal_argument_exception", "{dsl}: {e}");
+    }
 }

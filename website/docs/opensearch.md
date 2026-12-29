@@ -77,20 +77,34 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 
 ### Query clauses
 
+`title` and `body` are analyzed with the snapshot's configured analyzer for each field (the same analyzer native queries use). `_id` and `attrs.<key>` are exact, raw values and are never analyzed.
+
 | Clause | Behavior |
 |---|---|
-| `match` | One field, `title` or `body`. A string or `{query, operator}`. Terms are analyzed and ORed; `operator: and` requires all of them |
-| `match_phrase` | `{query}` only, on `title` or `body`. Terms must appear in order and adjacent |
+| `match` | One field, `title` or `body`. A string or `{query, operator, boost, zero_terms_query}`. Analyzed terms are ORed; `operator: and` requires all of them; repeated terms count once. Default `zero_terms_query: none` matches nothing when analysis yields no tokens; `all` matches every document |
+| `match_phrase` | One field, `title` or `body`. A string or `{query, slop, boost}`. Analyzed terms must appear in order within `slop` extra positions (default 0), preserving position gaps from stop-word filtering |
+| `match_phrase_prefix` | One field, `title` or `body`. A string or `{query, max_expansions, boost}`. The last analyzed token is a prefix expanded to at most `max_expansions` terms (default 50); a single token is a bounded prefix query |
+| `multi_match` | `{query, fields, operator, type, tie_breaker, boost, zero_terms_query}` with fields `title` and/or `body`, each optionally `name^boost`. `type: best_fields` (default) takes the best field score plus `tie_breaker`; `most_fields` sums field scores |
+| `prefix` | On `title`, `body` or `_id`. A string or `{value, boost}`. On `title`/`body` the value is analyzed and must yield one token; on `_id` it is raw. Score is 1 times `boost` |
+| `terms` | `{field: [values], boost?}` on `title`/`body` (each value analyzed to one token), `_id` (raw strings) or `attrs.<key>` (strings, numbers or bools typed like the stored value). Any value matches, score 1 times `boost`; an empty list matches nothing |
+| `range` | `{field: {gt|gte|lt|lte, boost?}, boost?}` on `title`/`body` or `_id`. At least one bound; `"*"` is open; a bound on text is analyzed to one token. Score 1 times `boost`. An all-open range matches nothing |
+| `term` | On `attrs.<key>` (a string, number or bool, typed like the stored value) or on `_id` (a string). Bare or as `{value, boost}` |
 | `match_all` | Every document, score 1 |
-| `term` | On `attrs.<key>` (a string, number or bool, typed like the stored value) or on `_id` (a string). Bare or as `{value}` |
-| `bool` | `must`, `should`, `must_not` and `filter`, each an object or an array |
+| `bool` | `must`, `should`, `must_not` and `filter`, each an object or an array; optional `boost` and `minimum_should_match` |
+| `exists`, `regexp`, `wildcard` | Parse, but always return 501 `unsupported_operation_exception` (see below) |
+| `fuzzy` | Not part of the subset: returns 400 `parsing_exception` as an unknown query; use `fuzziness` on `match`/`multi_match` for the explicit fuzzy unsupported error |
+
+`match` and `multi_match` accept `fuzziness` and its related fuzzy options only to reject them with 501; see the errors below.
 
 `bool` details:
 
 - `filter` children never change a score: each is wrapped as a constant score of 0.
 - A `bool` with only `must_not` clauses matches every other document with score 0.
 - An empty `bool` matches every document with score 1.
-- `minimum_should_match` is accepted only at its default (1 with only `should` clauses, else 0).
+- `minimum_should_match` accepts an integer or a percentage string. Default: 1 when only `should` clauses decide (no `must` or `filter`), else 0. Positive integers require that many `should` clauses; negative integers are offsets from the clause count; positive percentages are `floor(optional * percent / 100)`; negative percentages allow `floor(optional * abs(percent) / 100)` to be omitted. A resolved minimum above the number of `should` clauses matches nothing; a minimum of 0 with only `should` clauses still requires one, like the default. Conditional forms such as `"2<75%"` are rejected with 400 `parsing_exception`.
+- `boost` multiplies the query score.
+
+No per-request analyzer override is accepted: an `analyzer` key (like any other unknown option) is a 400 `parsing_exception`. The snapshot's resolved per-field analyzer is always used.
 
 Attributes are the document's `url` and the keys of its `fields` (or, in a `_bulk` batch, every key other than `title`, `body` and `url`).
 
@@ -124,9 +138,9 @@ Errors have the OpenSearch shape:
 ```json
 {
   "error": {
-    "root_cause": [{"type": "parsing_exception", "reason": "unknown query [wildcard]; supported: match, match_phrase, match_all, term, bool"}],
+    "root_cause": [{"type": "parsing_exception", "reason": "unknown query [nonsense]; supported: match, match_phrase, match_phrase_prefix, multi_match, match_all, term, terms, range, prefix, bool, exists, regexp, wildcard"}],
     "type": "parsing_exception",
-    "reason": "unknown query [wildcard]; supported: match, match_phrase, match_all, term, bool"
+    "reason": "unknown query [nonsense]; supported: match, match_phrase, match_phrase_prefix, multi_match, match_all, term, terms, range, prefix, bool, exists, regexp, wildcard"
   },
   "status": 400
 }
@@ -134,8 +148,9 @@ Errors have the OpenSearch shape:
 
 | Status | Type | When |
 |---|---|---|
-| 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, or a wrong type |
-| 400 | `illegal_argument_exception` | `from + size` over 1,000, or a negative `from` or `size` |
+| 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, a wrong type, an empty or multi-bound range, or a malformed `minimum_should_match` |
+| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, or a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound) |
+| 501 | `unsupported_operation_exception` | A clause that parses but cannot be executed on cold object storage: `exists`, `fuzziness` on `match`/`multi_match`, `regexp`, `wildcard`, `range` on `attrs.<key>`, and `prefix` on `attrs.<key>` |
 | 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`); put it in the body |
 | 404 | `index_not_found_exception` | No such index in the server's namespace, or a name that is not a valid index name |
 | 404 | `no_handler_found_exception` | Any route outside the table above |
@@ -145,4 +160,4 @@ On the CLI, `spock query --dsl <file>` (`-` reads stdin) prints the `_search` re
 
 ## What is not supported
 
-No writes over HTTP (use `spock load`), no `update`, no aggregations, highlighting or snippets, no `wildcard`, `range` or `multi_match`, and no `minimum_should_match` other than its default.
+No writes over HTTP (use `spock load`), no `update`, no aggregations, highlighting or snippets. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated.

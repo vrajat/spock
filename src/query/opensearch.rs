@@ -2,22 +2,32 @@
 //! Tantivy queries, the response types and the error shape.
 //!
 //! A request is parsed into a [`Request`] without a schema, translated against one snapshot
-//! (analysis uses the field's analyzer, as `QueryParser` does) and run through the same rounds
-//! as any search: term blocks, postings (with positions for phrases), one sync step that reads
-//! nothing, then the stored docs of the requested page only.
+//! (analysis uses each field's resolved analyzer, as `QueryParser` does) and run through the
+//! same rounds as any search: term blocks, postings (with positions for phrases), one sync step
+//! that reads nothing, then the stored docs of the requested page only.
+//!
+//! Forms that parse but whose execution cannot be warmed on cold storage (exists, fuzzy,
+//! regexp, wildcard, JSON ranges, JSON prefix) fail in translation with
+//! `Error::Unsupported` (HTTP 501), before any store read.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::ops::Bound;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur,
+    PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Term};
 
 use crate::format::schema::Attr;
-use crate::query::search::{Filter, MAX_K, SnapshotSearcher, filter_term};
+use crate::query::search::{
+    Filter, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS, RangeWarm, SnapshotSearcher, filter_term,
+    planned_query, prefix_bounds,
+};
 
 /// Default `size` of a `_search`.
 pub const DEFAULT_SIZE: usize = 10;
@@ -26,6 +36,8 @@ pub const DEFAULT_SIZE: usize = 10;
 pub const PARSING_EXCEPTION: &str = "parsing_exception";
 /// Error `type` of a request that parses but has a bad value.
 pub const ILLEGAL_ARGUMENT: &str = "illegal_argument_exception";
+/// Error `type` of a request that parses but whose execution cannot be warmed.
+pub const UNSUPPORTED_OPERATION: &str = "unsupported_operation_exception";
 
 // ---------------------------------------------------------------------------------------
 // Errors
@@ -57,6 +69,11 @@ impl OsError {
     /// 400 `illegal_argument_exception`.
     pub fn illegal(reason: impl Into<String>) -> OsError {
         OsError::new(400, ILLEGAL_ARGUMENT, reason)
+    }
+
+    /// 501 `unsupported_operation_exception`.
+    pub fn unsupported(reason: impl Into<String>) -> OsError {
+        OsError::new(501, UNSUPPORTED_OPERATION, reason)
     }
 
     /// The error as the JSON body of the response.
@@ -99,9 +116,7 @@ impl From<crate::Error> for OsError {
             E::Conflict | E::Stale(_) | E::LostRace { .. } => {
                 OsError::new(409, "version_conflict_engine_exception", e.to_string())
             }
-            E::Unsupported(_) => {
-                OsError::new(501, "unsupported_operation_exception", e.to_string())
-            }
+            E::Unsupported(_) => OsError::new(501, UNSUPPORTED_OPERATION, e.to_string()),
             _ => OsError::new(500, "exception", e.to_string()),
         }
     }
@@ -113,10 +128,149 @@ type Parsed<T> = Result<T, OsError>;
 // Request
 
 /// A text field a `match` or `match_phrase` may name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextField {
     Title,
     Body,
+}
+
+impl TextField {
+    fn from_name(what: &str, name: &str) -> Parsed<TextField> {
+        match name {
+            "title" => Ok(TextField::Title),
+            "body" => Ok(TextField::Body),
+            other => Err(OsError::parsing(format!(
+                "[{what}] on field [{other}] is not supported; use title or body"
+            ))),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            TextField::Title => "title",
+            TextField::Body => "body",
+        }
+    }
+}
+
+/// A field a `prefix` clause may name. `attrs.<key>` parses but is rejected at translation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefixField {
+    Title,
+    Body,
+    Id,
+    Attr(String),
+}
+
+/// A field a `terms` clause may name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermsField {
+    Title,
+    Body,
+    Id,
+    Attr(String),
+}
+
+/// A field a `range` clause may name. `attrs.<key>` parses but is rejected at translation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RangeField {
+    Title,
+    Body,
+    Id,
+    Attr(String),
+}
+
+/// One value of a `terms` clause: text/id values or a typed attribute value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TermsValue {
+    Text(String),
+    Attr(Attr),
+}
+
+/// One bound of a `range` clause.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeBound {
+    pub value: Value,
+    pub inclusive: bool,
+}
+
+/// A Boolean `minimum_should_match` specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MinShouldMatch {
+    /// An integer count; a negative value is offset from the number of `should` clauses.
+    Count(i64),
+    /// A percentage; a negative value is the share of `should` clauses that may be omitted.
+    Percent(i64),
+}
+
+impl MinShouldMatch {
+    pub fn parse(v: &Value) -> Parsed<MinShouldMatch> {
+        match v {
+            Value::Number(n) => {
+                let count = n.as_i64().ok_or_else(|| {
+                    OsError::parsing("[minimum_should_match] must be an integer or percentage")
+                })?;
+                Ok(MinShouldMatch::Count(count))
+            }
+            Value::String(s) => {
+                let (percent, body) = match s.strip_suffix('%') {
+                    Some(body) => (true, body),
+                    None => (false, s.as_str()),
+                };
+                let (negative, digits) = match body.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, body),
+                };
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(OsError::parsing(format!(
+                        "[minimum_should_match] {s:?} is not an integer or percentage; \
+                         conditional forms such as \"2<75%\" are not supported"
+                    )));
+                }
+                let magnitude: i64 = digits.parse().map_err(|_| {
+                    OsError::parsing(format!("[minimum_should_match] {s:?} is too large"))
+                })?;
+                let value = if negative { -magnitude } else { magnitude };
+                Ok(if percent {
+                    MinShouldMatch::Percent(value)
+                } else {
+                    MinShouldMatch::Count(value)
+                })
+            }
+            _ => Err(OsError::parsing(
+                "[minimum_should_match] must be an integer or a percentage string",
+            )),
+        }
+    }
+
+    /// The number of `should` clauses that must match among `optional` optional clauses.
+    /// A positive count above `optional` is kept as such (so the query matches nothing).
+    pub fn resolve(self, optional: usize) -> usize {
+        let n = optional as i128;
+        let min = match self {
+            MinShouldMatch::Count(c) => {
+                if c >= 0 {
+                    c as i128
+                } else {
+                    n + c as i128
+                }
+            }
+            MinShouldMatch::Percent(p) => {
+                if p >= 0 {
+                    n.saturating_mul(p as i128) / 100
+                } else {
+                    n - n.saturating_mul(-(p as i128)) / 100
+                }
+            }
+        };
+        if min <= 0 {
+            0
+        } else if min >= usize::MAX as i128 {
+            usize::MAX
+        } else {
+            min as usize
+        }
+    }
 }
 
 /// One query clause of the subset.
@@ -128,18 +282,72 @@ pub enum Clause {
         field: TextField,
         text: String,
         and: bool,
+        boost: Option<f32>,
+        /// `zero_terms_query: all` matches every document when analysis yields no terms.
+        zero_terms_all: bool,
+        /// A fuzzy option was given; translation rejects it as unsupported.
+        fuzzy: bool,
     },
     MatchPhrase {
         field: TextField,
         text: String,
+        slop: u32,
+        boost: Option<f32>,
+    },
+    MatchPhrasePrefix {
+        field: TextField,
+        text: String,
+        max_expansions: u32,
+        boost: Option<f32>,
+    },
+    Prefix {
+        field: PrefixField,
+        value: String,
+        boost: Option<f32>,
+    },
+    MultiMatch {
+        query: String,
+        fields: Vec<(TextField, f32)>,
+        and: bool,
+        /// `true` for `best_fields` (dis_max), `false` for `most_fields` (sum).
+        best_fields: bool,
+        tie_breaker: f32,
+        zero_terms_all: bool,
+        boost: Option<f32>,
+        fuzzy: bool,
+    },
+    Terms {
+        field: TermsField,
+        values: Vec<TermsValue>,
+        boost: Option<f32>,
+    },
+    Range {
+        field: RangeField,
+        lower: Option<RangeBound>,
+        upper: Option<RangeBound>,
+        boost: Option<f32>,
     },
     /// An exact match on `attrs.<key>`, typed like the stored value.
     TermAttr {
         key: String,
         value: Attr,
+        boost: Option<f32>,
     },
-    TermId(String),
+    TermId {
+        id: String,
+        boost: Option<f32>,
+    },
     Bool(BoolClause),
+    /// Parses, but translation rejects it as unsupported before any read.
+    Exists {
+        field: String,
+    },
+    Regexp {
+        field: String,
+    },
+    Wildcard {
+        field: String,
+    },
 }
 
 /// A `bool` query. `filter` clauses match without scoring.
@@ -149,6 +357,8 @@ pub struct BoolClause {
     pub should: Vec<Clause>,
     pub must_not: Vec<Clause>,
     pub filter: Vec<Clause>,
+    pub boost: Option<f32>,
+    pub minimum_should_match: Option<MinShouldMatch>,
 }
 
 /// A `_search` request: `{"query", "from", "size", "_source"}`.
@@ -266,6 +476,80 @@ fn single<'a>(v: &'a Value, what: &str) -> Parsed<(&'a str, &'a Value)> {
     }
 }
 
+fn check_keys(what: &str, opts: &Map<String, Value>, allowed: &[&str]) -> Parsed<()> {
+    if let Some(bad) = opts.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(OsError::parsing(format!(
+            "[{what}] does not support [{bad}]"
+        )));
+    }
+    Ok(())
+}
+
+fn boost_value(what: &str, v: &Value) -> Parsed<f32> {
+    let n = v
+        .as_f64()
+        .ok_or_else(|| OsError::parsing(format!("[{what}] boost must be a number")))?;
+    if !n.is_finite() || n < 0.0 || n > f32::MAX as f64 {
+        return Err(OsError::illegal(format!(
+            "[{what}] boost must be a finite non-negative number"
+        )));
+    }
+    Ok(n as f32)
+}
+
+fn boost_option(what: &str, opts: &Map<String, Value>) -> Parsed<Option<f32>> {
+    match opts.get("boost") {
+        None => Ok(None),
+        Some(v) => Ok(Some(boost_value(what, v)?)),
+    }
+}
+
+fn u32_option(what: &str, opts: &Map<String, Value>, key: &str, default: u32) -> Parsed<u32> {
+    match opts.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                return u32::try_from(n)
+                    .map_err(|_| OsError::parsing(format!("[{what}] {key} is too large")));
+            }
+            if v.as_i64().is_some() {
+                return Err(OsError::illegal(format!(
+                    "[{what}] {key} parameter cannot be negative"
+                )));
+            }
+            Err(OsError::parsing(format!(
+                "[{what}] {key} must be a non-negative integer"
+            )))
+        }
+    }
+}
+
+fn attr_key(what: &str, name: &str) -> Parsed<Option<String>> {
+    match name.strip_prefix("attrs.") {
+        None => Ok(None),
+        Some(key) => {
+            if key.is_empty() || key.contains('.') {
+                return Err(OsError::parsing(format!(
+                    "[{what}] attribute [{key}] must be non-empty and have no '.'"
+                )));
+            }
+            Ok(Some(key.to_string()))
+        }
+    }
+}
+
+/// Validates a field name accepted by term-level clauses: `title`, `body`, `_id` or
+/// `attrs.<key>`. The clause itself decides whether execution supports it.
+fn term_field_name(what: &str, name: &str) -> Parsed<()> {
+    if matches!(name, "title" | "body" | "_id") || attr_key(what, name)?.is_some() {
+        Ok(())
+    } else {
+        Err(OsError::parsing(format!(
+            "[{what}] on field [{name}] is not supported; use title, body, _id or attrs.<key>"
+        )))
+    }
+}
+
 fn parse_clause(v: &Value) -> Parsed<Clause> {
     let (name, body) = single(v, "query")?;
     match name {
@@ -277,88 +561,466 @@ fn parse_clause(v: &Value) -> Parsed<Clause> {
             }
             Ok(Clause::MatchAll)
         }
-        "match" => {
-            let (field, text, opts) = text_clause("match", body, &["query", "operator"])?;
-            let and = match opts.get("operator").map(Value::as_str) {
-                None => false,
-                Some(Some(op)) if op.eq_ignore_ascii_case("or") => false,
-                Some(Some(op)) if op.eq_ignore_ascii_case("and") => true,
-                Some(_) => {
-                    return Err(OsError::parsing(
-                        "[match] operator must be \"or\" or \"and\"",
-                    ));
-                }
-            };
-            Ok(Clause::Match { field, text, and })
-        }
-        "match_phrase" => {
-            let (field, text, _) = text_clause("match_phrase", body, &["query"])?;
-            Ok(Clause::MatchPhrase { field, text })
-        }
+        "match" => parse_match(body),
+        "match_phrase" => parse_match_phrase(body),
+        "match_phrase_prefix" => parse_match_phrase_prefix(body),
+        "multi_match" => parse_multi_match(body),
+        "prefix" => parse_prefix(body),
+        "terms" => parse_terms(body),
+        "range" => parse_range(body),
         "term" => parse_term(body),
         "bool" => parse_bool(body).map(Clause::Bool),
+        "exists" => parse_exists(body),
+        "regexp" => parse_regexp(body),
+        "wildcard" => parse_wildcard(body),
         other => Err(OsError::parsing(format!(
-            "unknown query [{other}]; supported: match, match_phrase, match_all, term, bool"
+            "unknown query [{other}]; supported: match, match_phrase, match_phrase_prefix, \
+             multi_match, match_all, term, terms, range, prefix, bool, exists, regexp, wildcard"
         ))),
     }
 }
 
-/// `{"<field>": "text"}` or `{"<field>": {"query": "text", ...allowed}}`.
-fn text_clause(
+/// A text clause value: a bare string or an object with a required string `query`.
+fn query_options(
     what: &str,
-    body: &Value,
+    val: &Value,
     allowed: &[&str],
-) -> Parsed<(TextField, String, Map<String, Value>)> {
-    let (name, val) = single(body, what)?;
-    let field = match name {
-        "title" => TextField::Title,
-        "body" => TextField::Body,
-        other => {
-            return Err(OsError::parsing(format!(
-                "[{what}] on field [{other}] is not supported; use title or body"
-            )));
-        }
-    };
-    let (text, opts) = match val {
-        Value::String(s) => (s.clone(), Map::new()),
+) -> Parsed<(String, Map<String, Value>)> {
+    match val {
+        Value::String(s) => Ok((s.clone(), Map::new())),
         Value::Object(o) => {
-            if let Some(bad) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
-                return Err(OsError::parsing(format!(
-                    "[{what}] does not support [{bad}]"
-                )));
-            }
+            check_keys(what, o, allowed)?;
             let q = o
                 .get("query")
                 .and_then(Value::as_str)
                 .ok_or_else(|| OsError::parsing(format!("[{what}] needs a string [query]")))?;
-            (q.to_string(), o.clone())
+            Ok((q.to_string(), o.clone()))
         }
-        _ => {
+        _ => Err(OsError::parsing(format!(
+            "[{what}] must be a string or an object"
+        ))),
+    }
+}
+
+fn parse_operator(what: &str, opts: &Map<String, Value>) -> Parsed<bool> {
+    match opts.get("operator").map(Value::as_str) {
+        None => Ok(false),
+        Some(Some(op)) if op.eq_ignore_ascii_case("or") => Ok(false),
+        Some(Some(op)) if op.eq_ignore_ascii_case("and") => Ok(true),
+        Some(_) => Err(OsError::parsing(format!(
+            "[{what}] operator must be \"or\" or \"and\""
+        ))),
+    }
+}
+
+fn parse_zero_terms(what: &str, opts: &Map<String, Value>) -> Parsed<bool> {
+    match opts.get("zero_terms_query").map(Value::as_str) {
+        None => Ok(false),
+        Some(Some(v)) if v.eq_ignore_ascii_case("none") => Ok(false),
+        Some(Some(v)) if v.eq_ignore_ascii_case("all") => Ok(true),
+        Some(_) => Err(OsError::parsing(format!(
+            "[{what}] zero_terms_query must be \"none\" or \"all\""
+        ))),
+    }
+}
+
+const MATCH_OPTIONS: &[&str] = &[
+    "query",
+    "operator",
+    "boost",
+    "zero_terms_query",
+    "fuzziness",
+    "prefix_length",
+    "max_expansions",
+    "transpositions",
+];
+
+fn parse_match(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "match")?;
+    let field = TextField::from_name("match", name)?;
+    let (text, opts) = query_options("match", val, MATCH_OPTIONS)?;
+    let and = parse_operator("match", &opts)?;
+    let boost = boost_option("match", &opts)?;
+    let zero_terms_all = parse_zero_terms("match", &opts)?;
+    let fuzzy = [
+        "fuzziness",
+        "prefix_length",
+        "max_expansions",
+        "transpositions",
+    ]
+    .iter()
+    .any(|k| opts.contains_key(*k));
+    Ok(Clause::Match {
+        field,
+        text,
+        and,
+        boost,
+        zero_terms_all,
+        fuzzy,
+    })
+}
+
+fn parse_match_phrase(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "match_phrase")?;
+    let field = TextField::from_name("match_phrase", name)?;
+    let (text, opts) = query_options("match_phrase", val, &["query", "slop", "boost"])?;
+    let slop = u32_option("match_phrase", &opts, "slop", 0)?;
+    let boost = boost_option("match_phrase", &opts)?;
+    Ok(Clause::MatchPhrase {
+        field,
+        text,
+        slop,
+        boost,
+    })
+}
+
+fn parse_match_phrase_prefix(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "match_phrase_prefix")?;
+    let field = TextField::from_name("match_phrase_prefix", name)?;
+    let (text, opts) = query_options(
+        "match_phrase_prefix",
+        val,
+        &["query", "boost", "max_expansions"],
+    )?;
+    let max_expansions = u32_option(
+        "match_phrase_prefix",
+        &opts,
+        "max_expansions",
+        PHRASE_PREFIX_MAX_EXPANSIONS,
+    )?;
+    if max_expansions == 0 {
+        return Err(OsError::illegal(
+            "[match_phrase_prefix] max_expansions must be at least 1",
+        ));
+    }
+    let boost = boost_option("match_phrase_prefix", &opts)?;
+    Ok(Clause::MatchPhrasePrefix {
+        field,
+        text,
+        max_expansions,
+        boost,
+    })
+}
+
+fn parse_multi_match(body: &Value) -> Parsed<Clause> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| OsError::parsing("[multi_match] must be an object"))?;
+    check_keys("multi_match", obj, &{
+        let mut keys = MATCH_OPTIONS.to_vec();
+        keys.extend_from_slice(&["fields", "type", "tie_breaker"]);
+        keys
+    })?;
+    let query = obj
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| OsError::parsing("[multi_match] needs a string [query]"))?
+        .to_string();
+    let raw_fields = obj
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or_else(|| OsError::parsing("[multi_match] needs an array [fields]"))?;
+    if raw_fields.is_empty() {
+        return Err(OsError::parsing("[multi_match] needs at least one field"));
+    }
+    let mut fields: Vec<(TextField, f32)> = vec![];
+    for raw in raw_fields {
+        let spec = raw
+            .as_str()
+            .ok_or_else(|| OsError::parsing("[multi_match] fields must be strings"))?;
+        let (name, boost) = match spec.split_once('^') {
+            Some((name, raw_boost)) => {
+                let score: f32 = raw_boost.parse().map_err(|_| {
+                    OsError::parsing(format!(
+                        "[multi_match] field boost in {spec:?} must be a number"
+                    ))
+                })?;
+                if !score.is_finite() || score < 0.0 {
+                    return Err(OsError::illegal(format!(
+                        "[multi_match] field boost in {spec:?} must be finite and non-negative"
+                    )));
+                }
+                (name, score)
+            }
+            None => (spec, 1.0),
+        };
+        let field = TextField::from_name("multi_match", name)?;
+        if fields.iter().any(|(f, _)| *f == field) {
             return Err(OsError::parsing(format!(
-                "[{what}] on [{name}] must be a string or an object"
+                "[multi_match] lists field [{}] twice",
+                field.name()
             )));
         }
+        fields.push((field, boost));
+    }
+    let and = parse_operator("multi_match", obj)?;
+    let best_fields = match obj.get("type").map(Value::as_str) {
+        None => true,
+        Some(Some("best_fields")) => true,
+        Some(Some("most_fields")) => false,
+        Some(_) => {
+            return Err(OsError::parsing(
+                "[multi_match] type must be \"best_fields\" or \"most_fields\"",
+            ));
+        }
     };
-    Ok((field, text, opts))
+    let tie_breaker = match obj.get("tie_breaker") {
+        None => 0.0,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| OsError::parsing("[multi_match] tie_breaker must be a number"))?;
+            if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                return Err(OsError::illegal(
+                    "[multi_match] tie_breaker must be between 0 and 1",
+                ));
+            }
+            n as f32
+        }
+    };
+    let boost = boost_option("multi_match", obj)?;
+    let zero_terms_all = parse_zero_terms("multi_match", obj)?;
+    let fuzzy = [
+        "fuzziness",
+        "prefix_length",
+        "max_expansions",
+        "transpositions",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k));
+    Ok(Clause::MultiMatch {
+        query,
+        fields,
+        and,
+        best_fields,
+        tie_breaker,
+        zero_terms_all,
+        boost,
+        fuzzy,
+    })
+}
+
+fn parse_prefix(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "prefix")?;
+    let field = match name {
+        "title" => PrefixField::Title,
+        "body" => PrefixField::Body,
+        "_id" => PrefixField::Id,
+        other => match attr_key("prefix", other)? {
+            Some(key) => PrefixField::Attr(key),
+            None => {
+                return Err(OsError::parsing(format!(
+                    "[prefix] on field [{other}] is not supported; use title, body, _id or \
+                     attrs.<key>"
+                )));
+            }
+        },
+    };
+    let (value, boost) = match val {
+        Value::String(s) => (s.clone(), None),
+        Value::Object(o) => {
+            check_keys("prefix", o, &["value", "boost"])?;
+            let s = o
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| OsError::parsing("[prefix] needs a string [value]"))?
+                .to_string();
+            (s, boost_option("prefix", o)?)
+        }
+        _ => {
+            return Err(OsError::parsing("[prefix] must be a string or an object"));
+        }
+    };
+    if value.is_empty() {
+        return Err(OsError::illegal("[prefix] value must not be empty"));
+    }
+    Ok(Clause::Prefix {
+        field,
+        value,
+        boost,
+    })
+}
+
+fn parse_terms(body: &Value) -> Parsed<Clause> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| OsError::parsing("[terms] must be an object"))?;
+    let mut field_entry = None;
+    let mut sibling_boost = None;
+    for (key, val) in obj {
+        if key == "boost" {
+            sibling_boost = Some(boost_value("terms", val)?);
+        } else if field_entry.is_some() {
+            return Err(OsError::parsing("[terms] must name exactly one field"));
+        } else {
+            field_entry = Some((key.as_str(), val));
+        }
+    }
+    let (name, val) = field_entry.ok_or_else(|| OsError::parsing("[terms] needs a field"))?;
+    let field = match name {
+        "title" => TermsField::Title,
+        "body" => TermsField::Body,
+        "_id" => TermsField::Id,
+        other => match attr_key("terms", other)? {
+            Some(key) => TermsField::Attr(key),
+            None => {
+                return Err(OsError::parsing(format!(
+                    "[terms] on field [{other}] is not supported; use title, body, _id or \
+                     attrs.<key>"
+                )));
+            }
+        },
+    };
+    let items = val
+        .as_array()
+        .ok_or_else(|| OsError::parsing(format!("[terms] on [{name}] needs an array")))?;
+    let mut values = vec![];
+    for item in items {
+        match field {
+            TermsField::Attr(_) => {
+                let value = match item {
+                    Value::String(s) => Attr::Str(s.clone()),
+                    Value::Bool(b) => Attr::Bool(*b),
+                    Value::Number(n) => Attr::Num(n.clone()),
+                    _ => {
+                        return Err(OsError::parsing(format!(
+                            "[terms] on [{name}] needs string, number or bool values"
+                        )));
+                    }
+                };
+                values.push(TermsValue::Attr(value));
+            }
+            _ => {
+                let s = item.as_str().ok_or_else(|| {
+                    OsError::parsing(format!("[terms] on [{name}] needs string values"))
+                })?;
+                values.push(TermsValue::Text(s.to_string()));
+            }
+        }
+    }
+    Ok(Clause::Terms {
+        field,
+        values,
+        boost: sibling_boost,
+    })
+}
+
+fn parse_range(body: &Value) -> Parsed<Clause> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| OsError::parsing("[range] must be an object"))?;
+    let mut field_entry = None;
+    let mut sibling_boost = None;
+    for (key, val) in obj {
+        if key == "boost" {
+            sibling_boost = Some(boost_value("range", val)?);
+        } else if field_entry.is_some() {
+            return Err(OsError::parsing("[range] must name exactly one field"));
+        } else {
+            field_entry = Some((key.as_str(), val));
+        }
+    }
+    let (name, val) = field_entry.ok_or_else(|| OsError::parsing("[range] needs a field"))?;
+    let is_attr = attr_key("range", name)?.is_some();
+    let field = match name {
+        "title" => RangeField::Title,
+        "body" => RangeField::Body,
+        "_id" => RangeField::Id,
+        other => match attr_key("range", other)? {
+            Some(key) => RangeField::Attr(key),
+            None => {
+                return Err(OsError::parsing(format!(
+                    "[range] on field [{other}] is not supported; use title, body, _id or \
+                     attrs.<key>"
+                )));
+            }
+        },
+    };
+    let opts = val
+        .as_object()
+        .ok_or_else(|| OsError::parsing(format!("[range] on [{name}] must be an object")))?;
+    check_keys("range", opts, &["gt", "gte", "lt", "lte", "boost"])?;
+    let inner_boost = boost_option("range", opts)?;
+    if sibling_boost.is_some() && inner_boost.is_some() {
+        return Err(OsError::parsing(
+            "[range] gives boost both beside and inside the field",
+        ));
+    }
+    let boost = sibling_boost.or(inner_boost);
+    let mut lower: Option<RangeBound> = None;
+    let mut upper: Option<RangeBound> = None;
+    for (key, value) in opts {
+        let parse_bound = || -> Parsed<RangeBound> {
+            let ok = if is_attr {
+                value.is_string() || value.is_number() || value.is_boolean()
+            } else {
+                value.is_string()
+            };
+            if !ok {
+                return Err(OsError::parsing(format!(
+                    "[range] {key} bound on field [{name}] must be {}",
+                    if is_attr {
+                        "a string, number or bool"
+                    } else {
+                        "a string"
+                    }
+                )));
+            }
+            Ok(RangeBound {
+                value: value.clone(),
+                inclusive: matches!(key.as_str(), "gte" | "lte"),
+            })
+        };
+        match key.as_str() {
+            "gt" | "gte" => {
+                if lower.is_some() {
+                    return Err(OsError::parsing("[range] has more than one lower bound"));
+                }
+                lower = Some(parse_bound()?);
+            }
+            "lt" | "lte" => {
+                if upper.is_some() {
+                    return Err(OsError::parsing("[range] has more than one upper bound"));
+                }
+                upper = Some(parse_bound()?);
+            }
+            "boost" => {}
+            _ => unreachable!("checked keys"),
+        }
+    }
+    if lower.is_none() && upper.is_none() {
+        return Err(OsError::parsing(
+            "[range] needs at least one of gt, gte, lt or lte",
+        ));
+    }
+    Ok(Clause::Range {
+        field,
+        lower,
+        upper,
+        boost,
+    })
 }
 
 fn parse_term(body: &Value) -> Parsed<Clause> {
     let (name, val) = single(body, "term")?;
-    let value = match val {
+    let (value, boost) = match val {
         Value::Object(o) => {
-            if let Some(bad) = o.keys().find(|k| k.as_str() != "value") {
-                return Err(OsError::parsing(format!("[term] does not support [{bad}]")));
-            }
-            o.get("value")
-                .ok_or_else(|| OsError::parsing("[term] needs a [value]"))?
+            check_keys("term", o, &["value", "boost"])?;
+            let value = o
+                .get("value")
+                .ok_or_else(|| OsError::parsing("[term] needs a [value]"))?;
+            (value, boost_option("term", o)?)
         }
-        other => other,
+        other => (other, None),
     };
     if name == "_id" {
         let id = value
             .as_str()
             .ok_or_else(|| OsError::parsing("[term] on [_id] needs a string value"))?;
-        return Ok(Clause::TermId(id.to_string()));
+        return Ok(Clause::TermId {
+            id: id.to_string(),
+            boost,
+        });
     }
     let key = name.strip_prefix("attrs.").ok_or_else(|| {
         OsError::parsing(format!(
@@ -383,6 +1045,7 @@ fn parse_term(body: &Value) -> Parsed<Clause> {
     Ok(Clause::TermAttr {
         key: key.to_string(),
         value,
+        boost,
     })
 }
 
@@ -391,7 +1054,6 @@ fn parse_bool(body: &Value) -> Parsed<BoolClause> {
         .as_object()
         .ok_or_else(|| OsError::parsing("[bool] must be an object"))?;
     let mut b = BoolClause::default();
-    let mut msm = None;
     for (key, val) in obj {
         let list = match key.as_str() {
             "must" => &mut b.must,
@@ -399,7 +1061,11 @@ fn parse_bool(body: &Value) -> Parsed<BoolClause> {
             "must_not" => &mut b.must_not,
             "filter" => &mut b.filter,
             "minimum_should_match" => {
-                msm = Some(val);
+                b.minimum_should_match = Some(MinShouldMatch::parse(val)?);
+                continue;
+            }
+            "boost" => {
+                b.boost = Some(boost_value("bool", val)?);
                 continue;
             }
             other => {
@@ -417,76 +1083,358 @@ fn parse_bool(body: &Value) -> Parsed<BoolClause> {
             one => list.push(parse_clause(one)?),
         }
     }
-    if let Some(m) = msm {
-        // Trivial means what the clauses give anyway: 1 when only `should` clauses decide,
-        // 0 when a `must` or `filter` clause does (or there is no `should`).
-        let default = u64::from(!b.should.is_empty() && b.must.is_empty() && b.filter.is_empty());
-        let given = match m {
-            Value::Number(n) => n.as_u64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        };
-        if given != Some(default) {
-            return Err(OsError::parsing(format!(
-                "[minimum_should_match] is supported only as its default here ({default})"
-            )));
+    Ok(b)
+}
+
+fn parse_exists(body: &Value) -> Parsed<Clause> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| OsError::parsing("[exists] must be an object"))?;
+    check_keys("exists", obj, &["field"])?;
+    let field = obj
+        .get("field")
+        .and_then(Value::as_str)
+        .ok_or_else(|| OsError::parsing("[exists] needs a string [field]"))?;
+    term_field_name("exists", field)?;
+    Ok(Clause::Exists {
+        field: field.to_string(),
+    })
+}
+
+fn parse_regexp(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "regexp")?;
+    term_field_name("regexp", name)?;
+    match val {
+        Value::String(_) => {}
+        Value::Object(o) => {
+            check_keys(
+                "regexp",
+                o,
+                &[
+                    "value",
+                    "boost",
+                    "flags",
+                    "case_insensitive",
+                    "max_determinized_states",
+                    "rewrite",
+                ],
+            )?;
+            if o.get("value").and_then(Value::as_str).is_none() {
+                return Err(OsError::parsing("[regexp] needs a string [value]"));
+            }
+        }
+        _ => return Err(OsError::parsing("[regexp] must be a string or an object")),
+    }
+    Ok(Clause::Regexp {
+        field: name.to_string(),
+    })
+}
+
+fn parse_wildcard(body: &Value) -> Parsed<Clause> {
+    let (name, val) = single(body, "wildcard")?;
+    term_field_name("wildcard", name)?;
+    match val {
+        Value::String(_) => {}
+        Value::Object(o) => {
+            check_keys(
+                "wildcard",
+                o,
+                &["value", "boost", "case_insensitive", "rewrite"],
+            )?;
+            if o.get("value").and_then(Value::as_str).is_none() {
+                return Err(OsError::parsing("[wildcard] needs a string [value]"));
+            }
+        }
+        _ => {
+            return Err(OsError::parsing("[wildcard] must be a string or an object"));
         }
     }
-    Ok(b)
+    Ok(Clause::Wildcard {
+        field: name.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------
 // Translation
 
 impl Clause {
-    /// The Tantivy query of this clause over one snapshot.
+    /// The Tantivy query of this clause over one snapshot. The result carries any
+    /// term-dictionary expansions (ranges, prefixes, phrase prefixes) in a warm plan.
     pub fn translate(&self, s: &SnapshotSearcher) -> Parsed<Box<dyn Query>> {
-        let fields = s.fields();
+        let mut ranges = vec![];
+        let query = self.translate_into(s, &mut ranges)?;
+        Ok(planned_query(query, ranges))
+    }
+
+    fn translate_into(
+        &self,
+        s: &SnapshotSearcher,
+        ranges: &mut Vec<RangeWarm>,
+    ) -> Parsed<Box<dyn Query>> {
         match self {
             Clause::MatchAll => Ok(Box::new(AllQuery)),
-            Clause::Match { field, text, and } => {
+            Clause::Match {
+                field,
+                text,
+                and,
+                boost,
+                zero_terms_all,
+                fuzzy,
+            } => {
+                let field_name = field.name();
                 let field = text_field(s, *field);
-                let mut terms = analyze(s, field, text)?;
-                // As `QueryParser` does, a repeated word counts once.
-                let mut seen = std::collections::HashSet::new();
-                terms.retain(|(_, t)| seen.insert(t.clone()));
-                let occur = if *and { Occur::Must } else { Occur::Should };
-                let mut queries: Vec<(Occur, Box<dyn Query>)> = terms
-                    .into_iter()
-                    .map(|(_, t)| (occur, term_query(t, IndexRecordOption::WithFreqs)))
-                    .collect();
-                Ok(match queries.len() {
-                    0 => Box::new(EmptyQuery),
-                    1 => queries.pop().expect("one clause").1,
-                    _ => Box::new(BooleanQuery::new(queries)),
-                })
+                if *fuzzy {
+                    return Err(OsError::unsupported(format!(
+                        "fuzzy match query on field {field_name:?} is unsupported on cold object \
+                         storage: its term-dictionary expansion cannot be pre-warmed"
+                    )));
+                }
+                let q = match match_terms_query(s, field, text, *and)? {
+                    Some(q) => q,
+                    None if *zero_terms_all => Box::new(AllQuery) as Box<dyn Query>,
+                    None => Box::new(EmptyQuery) as Box<dyn Query>,
+                };
+                Ok(apply_boost(q, *boost))
             }
-            Clause::MatchPhrase { field, text } => {
+            Clause::MatchPhrase {
+                field,
+                text,
+                slop,
+                boost,
+            } => {
                 let field = text_field(s, *field);
-                let mut terms = analyze(s, field, text)?;
-                Ok(match terms.len() {
+                let terms = analyze(s, field, text)?;
+                let q: Box<dyn Query> = match terms.len() {
                     0 => Box::new(EmptyQuery),
-                    1 => term_query(
-                        terms.pop().expect("one term").1,
-                        IndexRecordOption::WithFreqs,
+                    1 => term_query(terms[0].1.clone(), IndexRecordOption::WithFreqs),
+                    _ => Box::new(PhraseQuery::new_with_offset_and_slop(terms, *slop)),
+                };
+                Ok(apply_boost(q, *boost))
+            }
+            Clause::MatchPhrasePrefix {
+                field,
+                text,
+                max_expansions,
+                boost,
+            } => {
+                let field = text_field(s, *field);
+                let terms = analyze(s, field, text)?;
+                if terms.is_empty() {
+                    return Ok(Box::new(EmptyQuery));
+                }
+                let last = terms.last().expect("non-empty").1.clone();
+                let mut pq = PhrasePrefixQuery::new_with_offset(terms.clone());
+                pq.set_max_expansions(*max_expansions);
+                let (lower, upper) = prefix_bounds(field, &last);
+                ranges.push(RangeWarm::new(
+                    field,
+                    lower,
+                    upper,
+                    Some(u64::from(*max_expansions)),
+                    terms.len() >= 2,
+                ));
+                Ok(apply_boost(Box::new(pq), *boost))
+            }
+            Clause::Prefix {
+                field,
+                value,
+                boost,
+            } => {
+                if let PrefixField::Attr(_) = field {
+                    return Err(OsError::unsupported(
+                        "prefix query on JSON field \"attrs\" is unsupported on cold object \
+                         storage: its term-dictionary expansion on a JSON field cannot be \
+                         pre-warmed",
+                    ));
+                }
+                let (field, term) = match field {
+                    PrefixField::Title => {
+                        let f = s.fields().title;
+                        let term = single_analyzed_term(s, f, value, "prefix", "title")?;
+                        (f, term)
+                    }
+                    PrefixField::Body => {
+                        let f = s.fields().body;
+                        let term = single_analyzed_term(s, f, value, "prefix", "body")?;
+                        (f, term)
+                    }
+                    PrefixField::Id => (
+                        s.fields().id,
+                        Some(Term::from_field_text(s.fields().id, value)),
                     ),
-                    _ => Box::new(PhraseQuery::new_with_offset(terms)),
-                })
+                    PrefixField::Attr(_) => unreachable!("rejected above"),
+                };
+                let term = match term {
+                    Some(t) => t,
+                    None => return Ok(Box::new(EmptyQuery)),
+                };
+                let (lower, upper) = prefix_bounds(field, &term);
+                let q: Box<dyn Query> = Box::new(RangeQuery::new(lower.clone(), upper.clone()));
+                ranges.push(RangeWarm::new(field, lower, upper, None, false));
+                Ok(apply_boost(q, *boost))
             }
-            Clause::TermAttr { key, value } => {
+            Clause::MultiMatch {
+                query,
+                fields,
+                and,
+                best_fields,
+                tie_breaker,
+                zero_terms_all,
+                boost,
+                fuzzy,
+            } => {
+                if *fuzzy {
+                    return Err(OsError::unsupported(
+                        "fuzzy multi_match query is unsupported on cold object storage: its \
+                         term-dictionary expansion cannot be pre-warmed",
+                    ));
+                }
+                let mut field_queries: Vec<Box<dyn Query>> = vec![];
+                for (tf, field_boost) in fields {
+                    let f = text_field(s, *tf);
+                    if let Some(mut q) = match_terms_query(s, f, query, *and)? {
+                        if *field_boost != 1.0 {
+                            q = Box::new(BoostQuery::new(q, *field_boost));
+                        }
+                        field_queries.push(q);
+                    }
+                }
+                let q: Box<dyn Query> = if field_queries.is_empty() {
+                    if *zero_terms_all {
+                        Box::new(AllQuery)
+                    } else {
+                        Box::new(EmptyQuery)
+                    }
+                } else if field_queries.len() == 1 {
+                    field_queries.pop().expect("one")
+                } else if *best_fields {
+                    Box::new(DisjunctionMaxQuery::with_tie_breaker(
+                        field_queries,
+                        *tie_breaker,
+                    ))
+                } else {
+                    Box::new(BooleanQuery::new(
+                        field_queries
+                            .into_iter()
+                            .map(|q| (Occur::Should, q))
+                            .collect(),
+                    ))
+                };
+                Ok(apply_boost(q, *boost))
+            }
+            Clause::Terms {
+                field,
+                values,
+                boost,
+            } => {
+                let mut terms = vec![];
+                match field {
+                    TermsField::Title => {
+                        let f = s.fields().title;
+                        for v in values {
+                            let text = text_value(v, "title")?;
+                            terms.push(single_analyzed_term(s, f, text, "terms", "title")?.ok_or_else(
+                                || {
+                                    OsError::illegal(format!(
+                                        "[terms] value {text:?} on field [title] analyzes to no \
+                                         terms"
+                                    ))
+                                },
+                            )?);
+                        }
+                    }
+                    TermsField::Body => {
+                        let f = s.fields().body;
+                        for v in values {
+                            let text = text_value(v, "body")?;
+                            terms.push(
+                                single_analyzed_term(s, f, text, "terms", "body")?.ok_or_else(
+                                    || {
+                                        OsError::illegal(format!(
+                                            "[terms] value {text:?} on field [body] analyzes to no \
+                                         terms"
+                                        ))
+                                    },
+                                )?,
+                            );
+                        }
+                    }
+                    TermsField::Id => {
+                        for v in values {
+                            let text = text_value(v, "_id")?;
+                            terms.push(Term::from_field_text(s.fields().id, text));
+                        }
+                    }
+                    TermsField::Attr(key) => {
+                        for v in values {
+                            let attr = match v {
+                                TermsValue::Attr(a) => a.clone(),
+                                TermsValue::Text(_) => {
+                                    return Err(OsError::parsing(format!(
+                                        "[terms] on [attrs.{key}] needs attribute values"
+                                    )));
+                                }
+                            };
+                            let f = Filter {
+                                key: key.clone(),
+                                value: attr,
+                            };
+                            terms.push(filter_term(s.fields(), &f)?);
+                        }
+                    }
+                }
+                Ok(apply_boost(term_set_query(terms), *boost))
+            }
+            Clause::Range {
+                field,
+                lower,
+                upper,
+                boost,
+            } => {
+                let field = match field {
+                    RangeField::Attr(_) => {
+                        return Err(OsError::unsupported(
+                            "range query on JSON field \"attrs\" is unsupported: JSON ranges \
+                             need a fast field and `attrs` is not fast",
+                        ));
+                    }
+                    RangeField::Title => (s.fields().title, "title"),
+                    RangeField::Body => (s.fields().body, "body"),
+                    RangeField::Id => (s.fields().id, "_id"),
+                };
+                let (field_id, name) = field;
+                let lower = match lower {
+                    None => Bound::Unbounded,
+                    Some(b) => range_bound(s, field_id, name, b, "lower")?,
+                };
+                let upper = match upper {
+                    None => Bound::Unbounded,
+                    Some(b) => range_bound(s, field_id, name, b, "upper")?,
+                };
+                if matches!((&lower, &upper), (Bound::Unbounded, Bound::Unbounded)) {
+                    // As Tantivy's QueryParser does for `[* TO *]`, an all-unbounded range
+                    // trims to no query and matches nothing.
+                    return Ok(Box::new(EmptyQuery));
+                }
+                let q: Box<dyn Query> = Box::new(RangeQuery::new(lower.clone(), upper.clone()));
+                ranges.push(RangeWarm::new(field_id, lower, upper, None, false));
+                Ok(apply_boost(q, *boost))
+            }
+            Clause::TermAttr { key, value, boost } => {
                 let f = Filter {
                     key: key.clone(),
                     value: value.clone(),
                 };
-                Ok(term_query(
-                    filter_term(fields, &f)?,
-                    IndexRecordOption::Basic,
-                ))
+                let q = term_query(filter_term(s.fields(), &f)?, IndexRecordOption::Basic);
+                Ok(apply_boost(q, *boost))
             }
-            Clause::TermId(id) => Ok(term_query(
-                Term::from_field_text(fields.id, id),
-                IndexRecordOption::Basic,
-            )),
+            Clause::TermId { id, boost } => {
+                let q = term_query(
+                    Term::from_field_text(s.fields().id, id),
+                    IndexRecordOption::Basic,
+                );
+                Ok(apply_boost(q, *boost))
+            }
             Clause::Bool(b) => {
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
                 for (occur, list) in [
@@ -495,13 +1443,13 @@ impl Clause {
                     (Occur::MustNot, &b.must_not),
                 ] {
                     for c in list {
-                        clauses.push((occur, c.translate(s)?));
+                        clauses.push((occur, c.translate_into(s, ranges)?));
                     }
                 }
                 for c in &b.filter {
                     clauses.push((
                         Occur::Must,
-                        Box::new(ConstScoreQuery::new(c.translate(s)?, 0.0)),
+                        Box::new(ConstScoreQuery::new(c.translate_into(s, ranges)?, 0.0)),
                     ));
                 }
                 // Tantivy matches nothing with only `must_not` clauses; OpenSearch matches
@@ -517,9 +1465,151 @@ impl Clause {
                         ));
                     }
                 }
-                Ok(Box::new(BooleanQuery::new(clauses)))
+                // Default: 1 when only `should` clauses decide, 0 when a `must` or `filter`
+                // clause does (or there is no `should`). A given minimum can be an integer or
+                // a percentage, positive or negative.
+                let default =
+                    usize::from(!b.should.is_empty() && b.must.is_empty() && b.filter.is_empty());
+                let min = match b.minimum_should_match {
+                    Some(spec) => spec.resolve(b.should.len()),
+                    None => default,
+                };
+                let q: Box<dyn Query> =
+                    Box::new(BooleanQuery::with_minimum_required_clauses(clauses, min));
+                Ok(apply_boost(q, b.boost))
             }
+            Clause::Exists { field } => Err(OsError::unsupported(format!(
+                "exists query on field [{field}] is unsupported: spock's schema has no fast \
+                 fields; a bare `*` matches every document"
+            ))),
+            Clause::Regexp { field } => Err(OsError::unsupported(format!(
+                "regexp query on field [{field}] is unsupported on cold object storage: its \
+                 term-dictionary expansion cannot be pre-warmed"
+            ))),
+            Clause::Wildcard { field } => Err(OsError::unsupported(format!(
+                "wildcard query on field [{field}] is unsupported on cold object storage: its \
+                 term-dictionary expansion cannot be pre-warmed"
+            ))),
         }
+    }
+}
+
+fn apply_boost(q: Box<dyn Query>, boost: Option<f32>) -> Box<dyn Query> {
+    match boost {
+        Some(b) => Box::new(BoostQuery::new(q, b)),
+        None => q,
+    }
+}
+
+fn match_terms_query(
+    s: &SnapshotSearcher,
+    field: Field,
+    text: &str,
+    and: bool,
+) -> Parsed<Option<Box<dyn Query>>> {
+    let tokens = analyze(s, field, text)?;
+    // As `QueryParser` does, a repeated word counts once.
+    let mut seen = HashSet::new();
+    let mut terms = vec![];
+    for (_, t) in tokens {
+        if seen.insert(t.clone()) {
+            terms.push(t);
+        }
+    }
+    let occur = if and { Occur::Must } else { Occur::Should };
+    let mut queries: Vec<(Occur, Box<dyn Query>)> = terms
+        .into_iter()
+        .map(|t| (occur, term_query(t, IndexRecordOption::WithFreqs)))
+        .collect();
+    Ok(match queries.len() {
+        0 => None,
+        1 => Some(queries.pop().expect("one clause").1),
+        _ => Some(Box::new(BooleanQuery::new(queries))),
+    })
+}
+
+/// A constant-score term set: any matching term matches, with score 1 (times a boost),
+/// matching Tantivy's `TermSetQuery` used by the native `IN [...]` syntax. Exact terms are
+/// warmed as ordinary postings, so no dictionary expansion happens in the sync step.
+fn term_set_query(mut terms: Vec<Term>) -> Box<dyn Query> {
+    let mut seen = HashSet::new();
+    terms.retain(|t| seen.insert(t.clone()));
+    match terms.len() {
+        0 => Box::new(EmptyQuery),
+        1 => Box::new(ConstScoreQuery::new(
+            term_query(terms.pop().expect("one"), IndexRecordOption::Basic),
+            1.0,
+        )),
+        _ => Box::new(DisjunctionMaxQuery::new(
+            terms
+                .into_iter()
+                .map(|t| {
+                    Box::new(ConstScoreQuery::new(
+                        term_query(t, IndexRecordOption::Basic),
+                        1.0,
+                    )) as Box<dyn Query>
+                })
+                .collect(),
+        )),
+    }
+}
+
+fn text_value<'a>(v: &'a TermsValue, field: &str) -> Parsed<&'a str> {
+    match v {
+        TermsValue::Text(s) => Ok(s),
+        TermsValue::Attr(_) => Err(OsError::parsing(format!(
+            "[terms] on [{field}] needs string values"
+        ))),
+    }
+}
+
+fn range_bound(
+    s: &SnapshotSearcher,
+    field: Field,
+    field_name: &str,
+    bound: &RangeBound,
+    label: &str,
+) -> Parsed<Bound<Term>> {
+    let Value::String(text) = &bound.value else {
+        return Err(OsError::illegal(format!(
+            "[range] {label} bound on field [{field_name}] must be a string or \"*\""
+        )));
+    };
+    if text == "*" {
+        return Ok(Bound::Unbounded);
+    }
+    let term = if field_name == "_id" {
+        Term::from_field_text(field, text)
+    } else {
+        single_analyzed_term(s, field, text, "range", field_name)?.ok_or_else(|| {
+            OsError::illegal(format!(
+                "[range] {label} bound {text:?} on field [{field_name}] analyzes to no terms"
+            ))
+        })?
+    };
+    Ok(if bound.inclusive {
+        Bound::Included(term)
+    } else {
+        Bound::Excluded(term)
+    })
+}
+
+/// Analyzes `text` like the field's configured analyzer and returns its single term, or
+/// `None` when analysis yields no tokens. More than one token is a bad value.
+fn single_analyzed_term(
+    s: &SnapshotSearcher,
+    field: Field,
+    text: &str,
+    what: &str,
+    field_name: &str,
+) -> Parsed<Option<Term>> {
+    let tokens = analyze(s, field, text)?;
+    match tokens.len() {
+        0 => Ok(None),
+        1 => Ok(Some(tokens.into_iter().next().expect("one").1)),
+        n => Err(OsError::illegal(format!(
+            "[{what}] value {text:?} on field [{field_name}] analyzes to {n} terms, expected 1"
+        ))),
     }
 }
 
@@ -546,7 +1636,6 @@ fn analyze(s: &SnapshotSearcher, field: Field, text: &str) -> Parsed<Vec<(usize,
     });
     Ok(out)
 }
-
 // ---------------------------------------------------------------------------------------
 // Response
 

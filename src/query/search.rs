@@ -68,12 +68,51 @@ pub struct ParserOptions {
 
 /// One term-dictionary range that must be expanded and warmed before the sync step.
 #[derive(Clone, Debug)]
-struct RangeWarm {
+pub(crate) struct RangeWarm {
     field: Field,
     lower: Bound<Term>,
     upper: Bound<Term>,
     limit: Option<u64>,
     positions: bool,
+}
+
+impl RangeWarm {
+    /// A dictionary range over `field` with an optional expansion cap and positional reads.
+    pub(crate) fn new(
+        field: Field,
+        lower: Bound<Term>,
+        upper: Bound<Term>,
+        limit: Option<u64>,
+        positions: bool,
+    ) -> RangeWarm {
+        RangeWarm {
+            field,
+            lower,
+            upper,
+            limit,
+            positions,
+        }
+    }
+}
+
+/// Wraps `inner` with the dictionary expansions `ranges` so [`SnapshotSearcher::warm`] warms
+/// them before the sync step. Shared with the OpenSearch DSL.
+pub(crate) fn planned_query(inner: Box<dyn Query>, ranges: Vec<RangeWarm>) -> Box<dyn Query> {
+    if ranges.is_empty() {
+        inner
+    } else {
+        Box::new(SpockQuery { inner, ranges })
+    }
+}
+
+/// The term-dictionary bounds of every term starting with `prefix`: `[prefix, end)`.
+pub(crate) fn prefix_bounds(field: Field, prefix: &Term) -> (Bound<Term>, Bound<Term>) {
+    let lower = Bound::Included(prefix.clone());
+    let upper = match prefix_end(prefix.serialized_value_bytes()) {
+        Some(end) => Bound::Excluded(raw_text_term(field, &end)),
+        None => Bound::Unbounded,
+    };
+    (lower, upper)
 }
 
 /// A parsed query together with the dictionary expansions its warm-up needs beyond
