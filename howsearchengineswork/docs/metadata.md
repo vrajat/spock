@@ -32,14 +32,14 @@ Take a filter for December 15–31. Store `event_date` as a [fast field](segment
   <figcaption><strong>Figure 2.</strong> The alive bitset excludes old B. A narrower date range lets Tantivy rule out S1.</figcaption>
 </figure>
 
-Move the start date to December 19. Tantivy checks both segment readers. S1’s date column ends on December 18, so Tantivy skips its date scan and finds B′ in S2. `meta.json` lists the segments and their delete state. The date bounds are in the segment’s fast field, which Tantivy accesses through the open segment reader.
+Move the start date to December 19. Tantivy checks both segment readers. S1’s date column ends on December 18, so Tantivy skips its date scan and finds B′ in S2. `meta.json` lists the segments and their delete state. The date bounds are in the segment’s fast field, which Tantivy accesses through the open segment reader. Whether anything can rule a segment out before it is opened depends on what the system records beside its documents, which [Partitioning a search index](partitioning.md) compares.
 
 ## How Iceberg manages files
 
 Iceberg describes a version of a table with a **snapshot**. The snapshot points to **manifests** that list its data and delete files. A commit publishes the new snapshot with an atomic change to the table’s metadata pointer. A reader can keep using the snapshot it opened. [Iceberg snapshots](https://iceberg.apache.org/spec/#snapshots)
 
 - **Independent writers.** Writers can prepare files in parallel. If two writers append from the same snapshot, one publishes first and the other can retry its append against the new snapshot. [Iceberg commit retries](https://iceberg.apache.org/spec/#commit-conflict-resolution-and-retry)
-- **Pruning before files are opened.** Manifests can record per-file bounds. If a manifest records the date bounds for S1 and S2, a query for December 19–31 can skip opening S1 because its latest date is December 18. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning)
+- **Pruning before files are opened.** Manifests can record per-file bounds. If a manifest records the date bounds for S1 and S2, a query for December 19–31 can skip opening S1 because its latest date is December 18. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning) The structures a system consults to decide such skips are compared in [Partitioning a search index](partitioning.md).
 
 <figure>
   <img src="assets/metadata-pruning.png" width="750" height="360" alt="The manifest records that S1 spans November 20 through December 18 and S2 spans December 3 through December 20. For a query starting December 19, the storage system skips S1 and opens only S2. Tantivy finds B′ in S2.">

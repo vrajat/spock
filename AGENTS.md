@@ -91,6 +91,8 @@ Write for engineers who want to understand how a system behaves well enough to m
 - Use short paragraphs and headings that tell the reader what each section explains. Use tables for comparisons and diagrams for relationships that are easier to see. Use first person when describing work you did or a choice you made.
 - End with the conclusion the example supports. If you recommend a choice, say when it fits and what would change the decision.
 
+For learning-site voice, use [Deletes and Updates](howsearchengineswork/docs/deletes.md) and [Merging segments](howsearchengineswork/docs/merging.md) as references. Open with the mechanism, constraint, or trade the reader came to understand. Use a compact example when it shows a behavior the reader needs to see. An example can appear after the opening.
+
 When editing, preserve the author's wording, useful examples, and structure where they serve the requested goal.
 
 ## Benchmarks and docs

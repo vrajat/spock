@@ -14,10 +14,15 @@ FIGURES = (
     "ingestion.py",
     "merge-segments.py",
     "metadata-files.py",
+    "partitioning-loki.py",
+    "partitioning-opensearch.py",
+    "partitioning-quickwit.py",
+    "partitioning-tantivy.py",
     "postings-intersection.py",
     "query-execution.py",
     "segment-layout.py",
     "segment-postings.py",
+    "wand-trace.py",
 )
 
 

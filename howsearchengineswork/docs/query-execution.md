@@ -23,6 +23,6 @@ Spock passes the query to Tantivy, whose searcher scores and collects hits acros
   <figcaption><strong>Figure 1.</strong> Spock fetches stored source after Tantivy combines the highest-scoring references across segments.</figcaption>
 </figure>
 
-The scores decide which documents survive collection. [BM25](bm25.md) works out those scores from the same three documents.
+The scores decide which documents survive collection. [BM25](bm25.md) works out those scores from the same three documents. [How search engines skip scoring](pruning.md) is the next step, showing how a reader collects the exact top hits while skipping most scoring.
 
 If the caller also adds `lang = 'en'`, Spock requires an exact match on the language attribute alongside the text match. If C has no `lang` attribute, the filter excludes it even though its body contains `storage`. The filter leaves the scores of A and B unchanged. [Spock’s filter clauses](https://spock.vrajat.com/opensearch/#query-clauses)

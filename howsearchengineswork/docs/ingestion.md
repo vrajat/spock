@@ -11,7 +11,7 @@ The boundary matters even if very little changes. An update just after the 10:05
 
 ## Ingestion in Tantivy
 
-A Tantivy worker can write B′ and C into one segment if they arrive in the same small batch. A commit publishes that segment and the delete for old B.
+A Tantivy worker can write B′ and C into one segment if they arrive in the same small batch. Before the commit, the worker writes the segment’s postings and their per-block skip metadata, as [What’s inside a segment?](segments.md) shows. A commit publishes that segment and the delete for old B.
 
 If the writer commits each change separately, the first commit publishes B′ and the second publishes C in another segment. A reader that reloads between commits can find B′. C is still absent. [Metadata for large search indexes](metadata.md)
 

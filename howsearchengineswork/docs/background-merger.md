@@ -41,7 +41,7 @@ Including the 2 GB segment adds 2 GB of input reads and more bytes to write. It 
   <figcaption><strong>Figure 2.</strong> The merged January to March range overlaps February even though it contains no February rows.</figcaption>
 </figure>
 
-Merging that pair widens recorded bounds, so the merged range passes a bounds check the originals failed. The point transfers even when another mechanism still avoids opening the file. The wider range is a cost to weigh, not always a hard veto, so a policy can prefer a different pair.
+Merging that pair widens recorded bounds, so the merged range passes a bounds check the originals failed. The point transfers even when another mechanism still avoids opening the file. The wider range is a cost to weigh, not always a hard veto, so a policy can prefer a different pair. A merge that broadens an output’s bounds can undo useful locality. One defense is Quickwit’s ingestion partition key, which keeps services in separate splits that its merges do not mix, as [Partitioning a search index](partitioning.md) introduces.
 
 ## Comparing merge policies
 

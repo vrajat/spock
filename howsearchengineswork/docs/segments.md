@@ -24,7 +24,7 @@ Suppose a segment contains A, `Iceberg storage`, and C, `Storage on local disks`
 | What the query needs | Where the segment gets it |
 | --- | --- |
 | Find matches | The term dictionary locates the postings for `iceberg` and `storage`. For a phrase query, positions tell us that the words are adjacent in A. See [Inverted indexes and phrase queries](inverted-indexes.md). |
-| Score matches | Postings provide term counts. Field norms store encoded field lengths, such as A’s two body tokens. See [BM25](bm25.md). |
+| Score matches | Postings provide term counts. Field norms store encoded field lengths, such as A’s two body tokens. The postings also carry per-block skip metadata, from which [How search engines skip scoring](pruning.md) computes a block’s score bound. See [BM25](bm25.md). |
 | Fetch a hit | Spock retrieves `_source` from the document store using A’s segment-local document ID. The indexed `title` and `body` fields are not stored. |
 
 Tantivy also supports fast fields, which store a field such as publication date in a column for operations like sorting or aggregation. [Tantivy’s segment components](https://docs.rs/tantivy/latest/tantivy/index/enum.SegmentComponent.html)
