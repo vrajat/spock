@@ -251,6 +251,11 @@ async fn bool_combinations() {
     assert_eq!(sorted(one), w3);
     let should = all_ids(&r, json!({"bool": {"should": [m3, m7]}})).await;
     assert_eq!(sorted(should), union(&w3, &w7));
+    // A `should` next to only a `must_not` keeps the default minimum of 1: `must_not`
+    // does not make `should` clauses optional, as in OpenSearch.
+    let should_not = all_ids(&r, json!({"bool": {"should": [m3, m7], "must_not": g}})).await;
+    let u = union(&w3, &w7);
+    assert_eq!(sorted(should_not), minus(&u, &g1));
     let not = all_ids(&r, json!({"bool": {"must": m3, "must_not": m7}})).await;
     assert_eq!(sorted(not), minus(&w3, &w7));
     let filtered = all_ids(&r, json!({"bool": {"must": m3, "filter": g}})).await;
@@ -1340,6 +1345,28 @@ async fn configured_analysis_matches_native_and_reference() {
     let (full, total) = reference.search("*", 1000);
     assert_eq!(total, all.hits.total.value as usize);
     assert_same_ranking(&scored(&all), &full, 1000, "zero_terms_query all");
+    // multi_match reaches the zero-token path only when every requested field yields
+    // nothing: a single 41-byte token is dropped by the legacy length boundary on title
+    // and by the english pipeline's identical length filter on body.
+    let long_token = "a".repeat(41);
+    let mm_none = run(
+        &r,
+        json!({"query": {"multi_match": {"query": long_token, "fields": ["title", "body"]}}, "size": 1000}),
+    )
+    .await;
+    assert_eq!(mm_none.hits.total.value, 0);
+    let mm_all = run(
+        &r,
+        json!({"query": {"multi_match": {"query": long_token, "fields": ["title", "body"], "zero_terms_query": "all"}}, "size": 1000}),
+    )
+    .await;
+    assert_eq!(mm_all.hits.total.value as usize, f.live_docs().len());
+    assert_same_ranking(
+        &scored(&mm_all),
+        &full,
+        1000,
+        "multi_match zero_terms_query all",
+    );
     for dsl in [
         json!({"prefix": {"body": "the"}}),
         json!({"match_phrase_prefix": {"body": "the"}}),
@@ -1404,6 +1431,11 @@ async fn new_mappings_warm_before_sync_and_match_native_scores() {
             "match phrase prefix one term",
             json!({"match_phrase_prefix": {"body": "w12"}}),
             Some("body:[w12 TO w13}"),
+        ),
+        (
+            "range all unbounded",
+            json!({"range": {"title": {"gte": "*", "lte": "*"}}}),
+            Some("title:[* TO *]"),
         ),
         (
             "prefix body",
@@ -1612,6 +1644,11 @@ async fn new_mappings_warm_before_sync_and_match_native_scores() {
                 vec![w3.clone(), w7.clone(), w11.clone()],
             ),
             bool_terms(schema, &["w3", "w7", "w11"], 3, None),
+        ),
+        (
+            "msm -1 of 3",
+            msm(json!(-1), None, vec![w3.clone(), w7.clone(), w11.clone()]),
+            bool_terms(schema, &["w3", "w7", "w11"], 2, None),
         ),
         (
             "msm -34 percent",
@@ -1837,6 +1874,8 @@ async fn new_mapping_validation_errors() {
         json!({"multi_match": {"query": "x", "fields": ["body", "body"]}}),
         json!({"multi_match": {"query": "x", "fields": ["attrs.group"]}}),
         json!({"multi_match": {"query": "x", "fields": ["body"], "type": "phrase"}}),
+        json!({"multi_match": {"query": "x", "fields": ["body"], "analyzer": "en_stem"}}),
+        json!({"match": {"body": {"query": "x", "analyzer": "en_stem"}}}),
         json!({"bool": {"should": [{"match_all": {}}], "minimum_should_match": true}}),
         json!({"exists": {"field": "nope"}}),
         json!({"exists": {}}),

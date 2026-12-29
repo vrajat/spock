@@ -501,13 +501,10 @@ impl SnapshotSearcher {
                     let tokens = self.field_tokens(field, &literal.phrase)?;
                     if tokens.len() >= 2 {
                         let prefix = Term::from_field_text(field, tokens.last().expect("checked"));
-                        let upper = match prefix_end(prefix.serialized_value_bytes()) {
-                            Some(end) => Bound::Excluded(raw_text_term(field, &end)),
-                            None => Bound::Unbounded,
-                        };
+                        let (lower, upper) = prefix_bounds(field, &prefix);
                         ranges.push(RangeWarm {
                             field,
-                            lower: Bound::Included(prefix),
+                            lower,
                             upper,
                             limit: Some(u64::from(PHRASE_PREFIX_MAX_EXPANSIONS)),
                             positions: true,

@@ -1529,8 +1529,9 @@ fn match_terms_query(
 }
 
 /// A constant-score term set: any matching term matches, with score 1 (times a boost),
-/// matching Tantivy's `TermSetQuery` used by the native `IN [...]` syntax. Exact terms are
-/// warmed as ordinary postings, so no dictionary expansion happens in the sync step.
+/// matching Tantivy's `TermSetQuery` used by the native `IN [...]` syntax. The shape exists
+/// for that score guarantee; the exact terms warm through `query_terms` like any term query
+/// (as `TermSetQuery` itself would), so no dictionary expansion happens in the sync step.
 fn term_set_query(mut terms: Vec<Term>) -> Box<dyn Query> {
     let mut seen = HashSet::new();
     terms.retain(|t| seen.insert(t.clone()));

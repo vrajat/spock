@@ -183,7 +183,7 @@ spock --root file:///tmp/spock-analyze --namespace ns --index docs --json \
   analyze --field body "Running-shoes"
 ```
 
-`title` uses `default-v1` and yields `running` (bytes 0..7) and `shoes` (8..13); `body` uses `en_stem` and yields `run` (0..7) and `shoe` (8..13). Both report positions 0 and 1 with `position_length` 1. `--json analyze --analyzer en_stem "Running-shoes"` reports the same body tokens with `"source":"override"` and `"field":null`.
+`title` uses `default-v1` and yields `running` (bytes 0..7) and `shoes` (8..13); `body` uses `en_stem` and yields `run` (0..7) and `shoe` (8..13). Both report positions 0 and 1 with `position_length` 1. The same address flags with `analyze --analyzer en_stem "Running-shoes"` report the same body tokens with `"source":"override"` and `"field":null`. `spock analyze` resolves only the `spock.analyzer` property and, unlike opening a reader, does not check `spock.format`: intended for a metadata-only tool, it can explain an index whose format version this spock refuses to open, and it never opens a segment.
 
 ### Segment file (`*.seg.puffin`)
 
