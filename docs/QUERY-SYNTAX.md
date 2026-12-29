@@ -1,0 +1,84 @@
+# Native query syntax and parser settings
+
+Spock runs native queries through Tantivy 0.27's `QueryParser` over the spock schema.
+`title` and `body` are the default fields; `_id` (raw tokenizer, basic postings) and
+JSON attributes (`attrs.<key>:value`) can be named explicitly. `_source` is stored only and is
+not queryable. A query runs as two warm-up rounds (term dictionary, then postings/positions),
+one synchronous collect step that makes no store request, and one stored-document round.
+
+## Library and CLI settings
+
+`spock::query::search::ParserOptions` carries the parser settings. `SnapshotSearcher::query` and
+`SnapshotSearcher::search` use `ParserOptions::default()`; `query_with` and `search_with` take
+explicit options. The CLI `spock query <q>` exposes the same settings.
+
+| `ParserOptions` field | Default | CLI flag | Meaning |
+|---|---|---|---|
+| `conjunction_by_default: bool` | `false` (OR) | `--default-and` | Unnamed clauses combine with AND instead of OR |
+| `field_boosts: BTreeMap<String, Score>` | empty | `--boost FIELD=SCORE` (repeatable) | Multiplier applied to every clause on the field |
+| `allow_regexes: bool` | `false` | `--allow-regex` | Let `/pattern/` parse (execution remains unsupported; see below) |
+| `fuzzy: BTreeMap<String, FuzzySetting>` | empty | `--fuzzy FIELD=DISTANCE[,prefix][,transpose]` (repeatable) | Make single-token literals on the field fuzzy (execution unsupported) |
+
+Boost scores must be finite and non-negative. Field names name a schema field (`title`, `body`,
+`attrs`, `_id`), not a JSON path.
+
+## Supported syntax
+
+| Family | Syntax | Warming on cold storage |
+|---|---|---|
+| Field scoping | `title:term`, `body:("a" OR "b")`, `attrs.<key>:value`, `_id:value` | Exact terms from `Query::query_terms` (`get_async` dictionary lookup, then `warm_postings`) |
+| Default fields | bare terms search `title` and `body` | Same |
+| Boolean | `AND`, `OR`, `NOT`, `+`, `-`, parentheses; OR by default | Same (recursive `query_terms`) |
+| Query boost | `term^2`, `(a OR b)^0.5` | Same, no extra reads |
+| Field boost | `--boost title=2` / `ParserOptions::field_boosts` | Multiplies scores; no extra reads |
+| Exact phrase and slop | `"one two"`, `"one two"~2` | Exact terms with positions (`warm_postings(term, true)`) |
+| Phrase prefix | `"one tw"*`, `title:"one tw"*` | Prefix term expanded per segment with `warm_postings_range` on `[prefix, prefix_end)`, positions included and limit 50 |
+| Term set | `title:IN [a b c]`, `attrs.group:IN [g1 g2]` | Exact terms from `Query::query_terms`; basic postings |
+| Text range | `title:[a TO c]`, `body:{a TO c}`, `title:[a TO *]`, `title:[* TO c]`, `_id:[x TO y]` | Range expanded per segment with `warm_postings_range` (dictionary range plus postings range, no positions) |
+| Match all | `*` | No reads; `AllQuery` |
+| Attribute filter | `--filter key=value` | Exact term, `ConstScoreQuery(TermQuery, 0)` under `Must` |
+
+`field:*` is an exists query in Tantivy and requires a fast field. None of the spock schema
+fields is fast, so it is rejected with `Error::Unsupported`.
+
+## Rejected syntax and settings
+
+The parser may accept these forms, but cold-storage execution returns `Error::Unsupported` with
+a message naming the syntax, before any store read:
+
+| Form | Why rejected |
+|---|---|
+| `field:*` exists query | Tantivy `ExistsQuery` needs a fast field; spock's fields are not fast |
+| `field:/pattern/` regex | `allow_regexes` is off by default (parse error from Tantivy). When enabled, the query parses into `RegexQuery`, whose term-dictionary automaton expansion cannot be warmed through the public async API; execution is rejected |
+| Fuzzed field terms (`--fuzzy FIELD=DISTANCE`) | `QueryParser` turns matching literals into `FuzzyTermQuery`; its Levenshtein automaton expansion is not pre-warmable with the public async API, so execution is rejected |
+| Range on `attrs` (JSON) | `RangeQuery` on JSON requires a fast field; `attrs` is not fast |
+| Phrase or phrase-prefix on a JSON field (`attrs.<key>:"a b"`, `attrs.<key>:"a b"*`) | JSON fields index `Basic` postings without positions; rejected with `Error::Unsupported` before warming |
+| Single-word wildcard strings (`run*`) | Tantivy's grammar keeps `*` in the unquoted phrase and the analyzer drops it, so left alone `run*` silently matches `run`. Spock rejects unquoted trailing-`*` wildcards with `Error::Invalid`; a quoted single-token phrase prefix such as `"run"*` is parsed as a prefix literal and `QueryParser` rejects it with `PhrasePrefixRequiresAtLeastTwoTerms` (`Error::Invalid`). Only `"two words"*` phrase prefixes expand |
+
+## Cold-storage warming and resource limits
+
+- Phrase prefixes expand at most **50 terms per segment** (`QueryParser` builds
+  `PhrasePrefixQuery` with Tantivy's default `max_expansions = 50`, which the parser does not
+  expose). Warming uses the same limit, so a broad prefix does not warm terms the scorer will
+  not read. Terms beyond the 50th lexicographic expansion are not matched, as in Tantivy.
+- Text ranges have **no expansion cap**: warming reads the term dictionary range and the
+  contiguous postings span from the first to the last matching term in each segment (positions
+  are not read for ranges). A broad range therefore warms most of that field's postings in every
+  matching segment; narrow ranges stay proportional to the terms and postings they cover.
+- Plain exact-term and phrase queries keep the original **two** warm rounds (dictionary lookups,
+  then postings/positions). Queries with phrase-prefix or range expansions count the expansion
+  phase as two rounds (term dictionary, then postings/positions); with exact terms also present
+  (phrase prefix) the query uses three warm rounds and four query rounds including stored docs,
+  while an expansion-only query such as a bare range uses two warm rounds and three query
+  rounds.
+- The synchronous `collect` step performs no store reads; tests assert zero requests and zero
+  rounds after `warm` for every supported family, including nested combinations.
+
+## Verification
+
+`tests/query_parser.rs` exercises every supported family and nested combinations on a cold
+`file://` index with the sync zero-request assertion, compares counts, hits and scores against an
+in-memory Tantivy reference (`ParserReference`), runs phrase-prefix fixtures over two segments
+with separate deletes so expansion and positional reads are exercised in both segments, tests
+the 50-term broad-prefix cap and a broad range, and checks the CLI flags and unsupported-query
+errors.

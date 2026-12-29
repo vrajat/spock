@@ -247,13 +247,15 @@ Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the reso
 5. `Index::open(dir)` → reader (`ReloadPolicy::Manual`) → searcher. `Index::open` runs on `spawn_blocking`.
 - BM25 statistics (doc count, doc freq, token totals) count docs a native delete file hides until a merge drops them, as in a Tantivy index with deletes. Scores equal one Tantivy index of the same docs with the same deletes. After a merge they equal an index of the live docs only, including when the merged segments had deletes: the merge makes the token totals exact (see Maintainer, merge). One residue: the per-block maximum scores in the postings skip data of such a merged segment use Tantivy's estimated average field length, so a block's bound can be slightly low and block-WAND could in principle skip a doc that belongs in the top k; scores and the matching docs are unaffected, and W1M parity after a merge with delete files is 100% up to ties.
 
-A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2).
+A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rounds (G1, G2). A native query that expands terms against the term dictionary alongside exact terms (a phrase prefix) adds the expansion's dictionary round: 4 query rounds and 9 rounds total; a range without exact terms uses 3 query rounds.
 
-**Query (`query/search.rs`):** `QueryParser` over `title` and `body`, or an OpenSearch DSL query. Filters become `ConstScore(Term(attrs.k = v))` under `Must`.
+**Query (`query/search.rs`):** `QueryParser` over `title` and `body`, or an OpenSearch DSL query. Filters become `ConstScore(Term(attrs.k = v))` under `Must`. Parser settings and the syntax inventory are in [QUERY-SYNTAX.md](QUERY-SYNTAX.md).
 1. Collect the terms. Round 1: `get_async` for each term in each segment.
-2. Round 2: `warm_postings` (positions only for phrases).
+2. Round 2: `warm_postings` (positions only for phrases). Phrase-prefix and text-range expansions found from the parsed AST stream their matching terms from each segment's term dictionary with `warm_postings_range` and warm the postings (positions for phrase prefixes, up to Tantivy's 50-term cap); this phase is counted as two rounds (dictionary, then postings/positions).
 3. Sync `search` with `TopDocs` on `spawn_blocking`, served from cache; a read no warm-up covered blocks on the runtime handle (tests assert the sync step makes no request).
 4. Round 3: `doc_async` for the top k.
+
+`SnapshotSearcher::query_with` / `search_with` take `ParserOptions` (conjunction default, field boosts, opt-in regex, field fuzziness); `query` / `search` use the defaults. Exists (`field:*`), regex, fuzzy and JSON range queries are rejected with `Error::Unsupported` naming the syntax because their execution paths cannot be warmed under the no-read contract.
 
 The reader counts rounds with `Counters::count_rounds(n, step)`; a step served wholly from cache counts 0 rounds.
 
@@ -337,6 +339,8 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | `body` | `TEXT`, configured analyzer (may differ from `title`) | `body` |
 | `attrs` | JSON, tokenizer `raw`, `Basic`, no fieldnorms (exact) | `url` and every `fields` key |
 | `_source` | `STORED` | The document as JSON |
+
+**Native query syntax (`QueryParser`, see [QUERY-SYNTAX.md](QUERY-SYNTAX.md)):** default fields `title`/`body`, field scoping, Boolean defaults (OR; `conjunction_by_default` turns them to AND), boosts (`^` and `field_boosts`), exact phrases with slop, phrase prefixes (`"a b"*`, at most 50 expanded terms per segment), term sets (`field:IN [...]`), and text ranges incl. unbounded bounds. Attribute equality literals (`attrs.key:value`), attribute filters and `*` work. Exists `field:*`, regex (`allow_regexes`), fuzzy field settings and JSON ranges return `Error::Unsupported`; regex is off by default and fails parsing when not enabled.
 
 **`query/opensearch.rs`:** OpenSearch request → Tantivy `Query`. Used by the server, the CLI (`query --dsl`) and the library.
 

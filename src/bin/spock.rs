@@ -94,6 +94,23 @@ enum Command {
         filters: Vec<String>,
         #[arg(long, default_value_t = 10, conflicts_with = "dsl")]
         k: usize,
+        /// Compose unnamed query clauses with AND instead of OR.
+        #[arg(long, conflicts_with = "dsl")]
+        default_and: bool,
+        /// Boost a field's clauses by a score multiplier (repeatable): `FIELD=SCORE`.
+        #[arg(long = "boost", value_name = "FIELD=SCORE", conflicts_with = "dsl")]
+        boosts: Vec<String>,
+        /// Allow `/regex/` queries to parse (execution on cold storage is unsupported).
+        #[arg(long, conflicts_with = "dsl")]
+        allow_regex: bool,
+        /// Fuzz single-token terms on a field (repeatable):
+        /// `FIELD=DISTANCE[,prefix][,transpose]`.
+        #[arg(
+            long = "fuzzy",
+            value_name = "FIELD=DISTANCE[,prefix][,transpose]",
+            conflicts_with = "dsl"
+        )]
+        fuzzy: Vec<String>,
         /// An OpenSearch `_search` body (`-` for stdin); prints the response JSON.
         #[arg(long, value_name = "FILE", conflicts_with = "q")]
         dsl: Option<String>,
@@ -279,6 +296,10 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             q,
             filters,
             k,
+            default_and,
+            boosts,
+            allow_regex,
+            fuzzy,
             dsl,
             snapshot,
         } => {
@@ -309,12 +330,61 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 .iter()
                 .map(|f| parse_filter(f))
                 .collect::<Result<_>>()?;
+            let mut options = spock::query::search::ParserOptions {
+                conjunction_by_default: default_and,
+                allow_regexes: allow_regex,
+                ..spock::query::search::ParserOptions::default()
+            };
+            for spec in &boosts {
+                let (name, raw) = spec.split_once('=').ok_or_else(|| {
+                    Error::Invalid(format!("--boost {spec:?} is not FIELD=SCORE"))
+                })?;
+                let score: f32 = raw.parse().map_err(|_| {
+                    Error::Invalid(format!("--boost {spec:?}: {raw:?} is not a number"))
+                })?;
+                options.field_boosts.insert(name.to_string(), score);
+            }
+            for spec in &fuzzy {
+                let (name, raw) = spec.split_once('=').ok_or_else(|| {
+                    Error::Invalid(format!("--fuzzy {spec:?} is not FIELD=DISTANCE"))
+                })?;
+                let mut parts = raw.split(',');
+                let distance: u8 = parts
+                    .next()
+                    .unwrap_or("")
+                    .parse()
+                    .map_err(|_| Error::Invalid(format!("--fuzzy {spec:?}: bad distance")))?;
+                let (mut prefix, mut transpose) = (false, false);
+                for part in parts {
+                    match part {
+                        "prefix" => prefix = true,
+                        "transpose" => transpose = true,
+                        other => {
+                            return Err(Error::Invalid(format!(
+                                "--fuzzy {spec:?}: unknown flag {other:?}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+                options.fuzzy.insert(
+                    name.to_string(),
+                    spock::query::search::FuzzySetting {
+                        prefix,
+                        distance,
+                        transpose_cost_one: transpose,
+                    },
+                );
+            }
             let reader = Reader::open(&a.index()?, ReaderConfig::default()).await?;
             let view = match snapshot {
                 Some(id) => reader.view_at(id).await?,
                 None => reader.view(),
             };
-            let result = view.search(&req).await?;
+            let result = match view.searcher() {
+                Some(searcher) => searcher.search_with(&req, &options).await?,
+                None => spock::query::search::SearchResult::default(),
+            };
             let value = json!({
                 "total": result.total,
                 "hits": result.hits.iter().map(hit_json).collect::<Vec<_>>(),

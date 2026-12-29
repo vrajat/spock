@@ -5,6 +5,7 @@
 //! nothing, then round 3 (stored docs).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -13,9 +14,10 @@ use roaring::RoaringTreemap;
 use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, QueryClone, QueryParser, TermQuery,
 };
-use tantivy::schema::Field;
+use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputBound, UserInputLeaf};
+use tantivy::schema::{Field, FieldType};
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
 use tantivy::{
     DocAddress, DocSet, Index, InvertedIndexReader, Score, Searcher, TERMINATED, TantivyDocument,
@@ -27,6 +29,89 @@ use crate::{Error, Result};
 
 /// Largest `k` a query may ask for (FR13).
 pub const MAX_K: usize = 1_000;
+
+/// Expansions of a phrase-prefix query per segment. Tantivy's `QueryParser` builds a
+/// `PhrasePrefixQuery` with its default `max_expansions` of 50 and exposes no parser setting
+/// for it; the warm-up must match that limit.
+pub const PHRASE_PREFIX_MAX_EXPANSIONS: u32 = 50;
+
+/// Per-field fuzzy setting for the native Tantivy query parser. The parser turns every
+/// single-token literal on the field into a `FuzzyTermQuery`; cold-storage execution rejects
+/// it with an unsupported-query error (see [`ParserOptions::fuzzy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FuzzySetting {
+    pub prefix: bool,
+    pub distance: u8,
+    pub transpose_cost_one: bool,
+}
+
+/// Settings of Tantivy 0.27's `QueryParser` over the spock schema.
+///
+/// Defaults match `QueryParser::for_index(index, [title, body])`: unnamed clauses are ORed,
+/// no field is boosted or fuzzy, and `/regex/` queries are disabled. `title` and `body` are
+/// the default fields; any indexed field can still be named explicitly in the query.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParserOptions {
+    /// Compose clauses that do not name an operator with AND instead of OR. Default: false.
+    pub conjunction_by_default: bool,
+    /// Multipliers for every clause on a field, keyed by field name. Default: empty.
+    pub field_boosts: BTreeMap<String, Score>,
+    /// Allow `/pattern/` regex queries to parse. Default: false. Regex execution is rejected
+    /// with [`Error::Unsupported`] on cold storage because its term-dictionary expansion
+    /// cannot be warmed asynchronously.
+    pub allow_regexes: bool,
+    /// Per-field `FuzzyTermQuery` settings, keyed by field name. Default: empty. Setting a
+    /// field makes the parser build fuzzy queries for it; execution is rejected with
+    /// [`Error::Unsupported`] on cold storage.
+    pub fuzzy: BTreeMap<String, FuzzySetting>,
+}
+
+/// One term-dictionary range that must be expanded and warmed before the sync step.
+#[derive(Clone, Debug)]
+struct RangeWarm {
+    field: Field,
+    lower: Bound<Term>,
+    upper: Bound<Term>,
+    limit: Option<u64>,
+    positions: bool,
+}
+
+/// A parsed query together with the dictionary expansions its warm-up needs beyond
+/// [`Query::query_terms`]. `query_terms` reports the exact terms a query names; phrase-prefix
+/// and range queries expand against each segment's term dictionary during collection, so
+/// those expansions are warmed here.
+struct SpockQuery {
+    inner: Box<dyn Query>,
+    ranges: Vec<RangeWarm>,
+}
+
+impl Clone for SpockQuery {
+    fn clone(&self) -> Self {
+        SpockQuery {
+            inner: self.inner.box_clone(),
+            ranges: self.ranges.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SpockQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl Query for SpockQuery {
+    fn weight(
+        &self,
+        enable_scoring: tantivy::query::EnableScoring<'_>,
+    ) -> tantivy::Result<Box<dyn tantivy::query::Weight>> {
+        self.inner.weight(enable_scoring)
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        self.inner.query_terms(visitor);
+    }
+}
 
 /// An exact match on an attribute. The term has the type of the stored value: a string, an
 /// integer (`i64`, or `u64` above `i64::MAX`), a float or a bool.
@@ -143,18 +228,37 @@ impl SnapshotSearcher {
         &self.index
     }
 
-    /// The Tantivy query of a request.
+    /// The Tantivy query of a request with the default parser settings
+    /// ([`ParserOptions::default`]).
     pub fn query(&self, req: &SearchRequest) -> Result<Box<dyn Query>> {
+        self.query_with(req, &ParserOptions::default())
+    }
+
+    /// The Tantivy query of a request with explicit parser settings.
+    ///
+    /// Queries whose execution on cold storage is not warmed or cannot be warmed
+    /// (exists `field:*`, regex and fuzzy terms, JSON range queries) fail here with
+    /// [`Error::Unsupported`] naming the syntax.
+    pub fn query_with(
+        &self,
+        req: &SearchRequest,
+        options: &ParserOptions,
+    ) -> Result<Box<dyn Query>> {
         if !(1..=MAX_K).contains(&req.k) {
             return Err(Error::Invalid(format!("k must be 1..={MAX_K}: {}", req.k)));
         }
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
+        let mut ranges = vec![];
         if let Some(q) = req.q.as_deref().filter(|q| !q.trim().is_empty()) {
-            let parser =
-                QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.body]);
-            let parsed = parser
-                .parse_query(q)
-                .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
+            let parser = self.query_parser(options)?;
+            let parsed = parser.parse_query(q);
+            // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
+            // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
+            // succeeds there, but both should surface as the clearer errors below.
+            if let Ok(ast) = query_grammar::parse_query(q) {
+                self.collect_warm_ranges(&ast, options, &mut ranges)?;
+            }
+            let parsed = parsed.map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
             clauses.push((Occur::Must, parsed));
         }
         for f in &req.filters {
@@ -165,23 +269,317 @@ impl SnapshotSearcher {
                 Box::new(ConstScoreQuery::new(Box::new(term_query), 0.0)),
             ));
         }
-        Ok(match clauses.len() {
+        let query: Box<dyn Query> = match clauses.len() {
             0 => Box::new(AllQuery),
             1 => clauses.pop().expect("one clause").1,
             _ => Box::new(BooleanQuery::new(clauses)),
+        };
+        Ok(if ranges.is_empty() {
+            query
+        } else {
+            Box::new(SpockQuery {
+                inner: query,
+                ranges,
+            })
+        })
+    }
+
+    fn query_parser(&self, options: &ParserOptions) -> Result<QueryParser> {
+        let mut parser =
+            QueryParser::for_index(&self.index, vec![self.fields.title, self.fields.body]);
+        if options.conjunction_by_default {
+            parser.set_conjunction_by_default();
+        }
+        for (name, boost) in &options.field_boosts {
+            if !boost.is_finite() || *boost < 0.0 {
+                return Err(Error::Invalid(format!(
+                    "field boost for {name:?} must be a finite non-negative number: {boost}"
+                )));
+            }
+            parser.set_field_boost(self.named_field(name)?, *boost);
+        }
+        for (name, fuzzy) in &options.fuzzy {
+            parser.set_field_fuzzy(
+                self.named_field(name)?,
+                fuzzy.prefix,
+                fuzzy.distance,
+                fuzzy.transpose_cost_one,
+            );
+        }
+        if options.allow_regexes {
+            parser.allow_regexes();
+        }
+        Ok(parser)
+    }
+
+    fn named_field(&self, name: &str) -> Result<Field> {
+        match self.index.schema().find_field(name) {
+            Some((field, "")) => Ok(field),
+            Some(_) => Err(Error::Invalid(format!(
+                "parser option field {name:?} names a JSON path; use the field name"
+            ))),
+            None => Err(Error::Invalid(format!(
+                "parser option names unknown field {name:?}"
+            ))),
+        }
+    }
+
+    /// Walks the parsed query AST for the dictionary expansions that collection will perform.
+    fn collect_warm_ranges(
+        &self,
+        ast: &UserInputAst,
+        options: &ParserOptions,
+        ranges: &mut Vec<RangeWarm>,
+    ) -> Result<()> {
+        match ast {
+            UserInputAst::Clause(children) => {
+                for (_, child) in children {
+                    self.collect_warm_ranges(child, options, ranges)?;
+                }
+            }
+            UserInputAst::Boost(child, _) => {
+                self.collect_warm_ranges(child, options, ranges)?;
+            }
+            UserInputAst::Leaf(leaf) => match leaf.as_ref() {
+                UserInputLeaf::Literal(literal) => {
+                    if !literal.prefix
+                        && literal.delimiter == Delimiter::None
+                        && literal.phrase.contains('*')
+                    {
+                        return Err(Error::Invalid(format!(
+                            "query syntax: single-word wildcard literal {:?} is not supported; \
+                             only a quoted phrase prefix such as \"two words\"* expands",
+                            literal.phrase
+                        )));
+                    }
+                    if let Some(name) = &literal.field_name {
+                        let schema = self.index.schema();
+                        let Some((field, path)) = schema.find_field(name) else {
+                            // Defensive: QueryParser reports the unknown field below.
+                            return Ok(());
+                        };
+                        self.literal_warm(field, path, literal, options, ranges)?;
+                    } else {
+                        for field in [self.fields.title, self.fields.body] {
+                            self.literal_warm(field, "", literal, options, ranges)?;
+                        }
+                    }
+                }
+                UserInputLeaf::Range {
+                    field,
+                    lower,
+                    upper,
+                } => {
+                    let Some(name) = field.as_deref() else {
+                        // Defensive: QueryParser reports an unscoped range below.
+                        return Ok(());
+                    };
+                    let schema = self.index.schema();
+                    let Some((field, path)) = schema.find_field(name) else {
+                        // Defensive: QueryParser reports the unknown field below.
+                        return Ok(());
+                    };
+                    let lower_wild =
+                        matches!(lower, UserInputBound::Unbounded) || lower.term_str() == "*";
+                    let upper_wild =
+                        matches!(upper, UserInputBound::Unbounded) || upper.term_str() == "*";
+                    // Tantivy trims a `[* TO *]` range to no query at all.
+                    if lower_wild && upper_wild {
+                        return Ok(());
+                    }
+                    let entry = schema.get_field_entry(field);
+                    match entry.field_type() {
+                        FieldType::Str(_) if path.is_empty() => {
+                            let lower = self.bound_term(field, lower)?;
+                            let upper = self.bound_term(field, upper)?;
+                            ranges.push(RangeWarm {
+                                field,
+                                lower,
+                                upper,
+                                limit: None,
+                                positions: false,
+                            });
+                        }
+                        FieldType::JsonObject(_) => {
+                            return Err(Error::Unsupported(format!(
+                                "range query on JSON field {name:?} is unsupported: JSON \
+                                 ranges need a fast field and `attrs` is not fast"
+                            )));
+                        }
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "range query on field {name:?} is unsupported by the spock schema"
+                            )));
+                        }
+                    }
+                }
+                UserInputLeaf::Set { .. } | UserInputLeaf::All => {}
+                UserInputLeaf::Exists { field } => {
+                    return Err(Error::Unsupported(format!(
+                        "exists query `{field}:*` is unsupported: spock's schema has no fast \
+                         fields; a bare `*` matches every document"
+                    )));
+                }
+                UserInputLeaf::Regex { field, pattern } => {
+                    if !options.allow_regexes {
+                        // QueryParser rejects regexes when disabled; leave its `Invalid` error.
+                        return Ok(());
+                    }
+                    let on = field
+                        .as_ref()
+                        .map(|f| format!(" on field {f:?}"))
+                        .unwrap_or_default();
+                    return Err(Error::Unsupported(format!(
+                        "regex query `/{pattern}/`{on} is unsupported on cold object storage: \
+                         its term-dictionary expansion cannot be pre-warmed, so collection would \
+                         read from storage"
+                    )));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn literal_warm(
+        &self,
+        field: Field,
+        path: &str,
+        literal: &tantivy::query_grammar::UserInputLiteral,
+        options: &ParserOptions,
+        ranges: &mut Vec<RangeWarm>,
+    ) -> Result<()> {
+        let schema = self.index.schema();
+        let entry = schema.get_field_entry(field);
+        let field_name = entry.name();
+        match entry.field_type() {
+            FieldType::Str(_) => {
+                if !path.is_empty() {
+                    // Defensive: QueryParser reports a JSON path on a non-JSON field below.
+                    return Ok(());
+                }
+                let fuzzed = options.fuzzy.contains_key(field_name);
+                if literal.prefix {
+                    let tokens = self.field_tokens(field, &literal.phrase)?;
+                    if tokens.len() >= 2 {
+                        let prefix = Term::from_field_text(field, tokens.last().expect("checked"));
+                        let upper = match prefix_end(prefix.serialized_value_bytes()) {
+                            Some(end) => Bound::Excluded(raw_text_term(field, &end)),
+                            None => Bound::Unbounded,
+                        };
+                        ranges.push(RangeWarm {
+                            field,
+                            lower: Bound::Included(prefix),
+                            upper,
+                            limit: Some(u64::from(PHRASE_PREFIX_MAX_EXPANSIONS)),
+                            positions: true,
+                        });
+                    }
+                } else if fuzzed && self.field_tokens(field, &literal.phrase)?.len() == 1 {
+                    return Err(Error::Unsupported(format!(
+                        "fuzzy term query on field {field_name:?} (literal {:?}) is unsupported \
+                         on cold object storage: its term-dictionary expansion cannot be \
+                         pre-warmed",
+                        literal.phrase
+                    )));
+                }
+            }
+            FieldType::JsonObject(_) => {
+                if options.fuzzy.contains_key(field_name) {
+                    return Err(Error::Unsupported(format!(
+                        "fuzzy term query on JSON field {field_name:?} is unsupported on cold \
+                         object storage"
+                    )));
+                }
+                // JSON fields index Basic postings without positions. A multi-token literal
+                // (or a phrase-prefix literal) would make QueryParser build a PhraseQuery or
+                // PhrasePrefixQuery that only fails at collection, so reject it before warm.
+                let tokens = self.field_tokens(field, &literal.phrase)?;
+                let multiple_words = literal.phrase.split_whitespace().count() >= 2;
+                if literal.prefix || tokens.len() >= 2 || multiple_words {
+                    let form = if literal.prefix {
+                        "phrase-prefix"
+                    } else {
+                        "phrase"
+                    };
+                    return Err(Error::Unsupported(format!(
+                        "{form} query on JSON field {field_name:?} (literal {:?}) is unsupported: \
+                         JSON fields are indexed without positions",
+                        literal.phrase
+                    )));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Tokenizes `phrase` like the field's analyzer, as `QueryParser` does for its terms.
+    fn field_tokens(&self, field: Field, phrase: &str) -> Result<Vec<String>> {
+        let schema = self.index.schema();
+        let entry = schema.get_field_entry(field);
+        let indexing = match entry.field_type() {
+            FieldType::Str(options) => options.get_indexing_options(),
+            FieldType::JsonObject(options) => options.get_text_indexing_options(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Invalid(format!("field {:?} is not indexed", entry.name())))?;
+        let mut analyzer = self
+            .index
+            .tokenizers()
+            .get(indexing.tokenizer())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "tokenizer {:?} for field {:?} is not registered",
+                    indexing.tokenizer(),
+                    entry.name()
+                ))
+            })?;
+        let mut stream = analyzer.token_stream(phrase);
+        let mut tokens = Vec::new();
+        stream.process(&mut |token| tokens.push(token.text.clone()));
+        Ok(tokens)
+    }
+
+    fn bound_term(&self, field: Field, bound: &UserInputBound) -> Result<Bound<Term>> {
+        if matches!(bound, UserInputBound::Unbounded) || bound.term_str() == "*" {
+            return Ok(Bound::Unbounded);
+        }
+        let tokens = self.field_tokens(field, bound.term_str())?;
+        if tokens.len() != 1 {
+            return Err(Error::Invalid(format!(
+                "range boundary {:?} tokenizes to {} terms, not 1",
+                bound.term_str(),
+                tokens.len()
+            )));
+        }
+        let term = Term::from_field_text(field, &tokens[0]);
+        Ok(match bound {
+            UserInputBound::Inclusive(_) => Bound::Included(term),
+            UserInputBound::Exclusive(_) => Bound::Excluded(term),
+            UserInputBound::Unbounded => Bound::Unbounded,
         })
     }
 
     /// Rounds 1 and 2: loads the term blocks and postings that `query` needs.
+    ///
+    /// Exact terms come from [`Query::query_terms`]. A query built by [`SnapshotSearcher::query`]
+    /// or [`SnapshotSearcher::query_with`] also carries its phrase-prefix and range expansions;
+    /// those stream their matching terms from each segment's term dictionary asynchronously and
+    /// warm the postings (and positions for phrase prefixes) before the sync step.
     pub async fn warm(&self, query: Box<dyn Query>, k: usize) -> Result<Warmed> {
         let mut wanted: BTreeMap<Term, bool> = BTreeMap::new();
         query.query_terms(&mut |term, positions| {
             *wanted.entry(term.clone()).or_default() |= positions;
         });
+        let ranges: Vec<RangeWarm> = query
+            .downcast_ref::<SpockQuery>()
+            .map(|q| q.ranges.clone())
+            .unwrap_or_default();
         let terms: Vec<_> = wanted.into_iter().collect();
         let counters = self.store.counters();
-        if !terms.is_empty() {
-            let fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
+        if !terms.is_empty() || !ranges.is_empty() {
+            let mut fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
+            fields.extend(ranges.iter().map(|r| r.field));
             let segments = self.searcher.segment_readers().len();
             let mut wanted = vec![];
             for n in 0..segments {
@@ -202,16 +600,48 @@ impl SnapshotSearcher {
                     });
                 }
             }
-            let found: Vec<_> = counters
-                .count_rounds(1, try_join_all(lookups))
-                .await?
-                .into_iter()
-                .flatten()
-                .collect();
+            let found: Vec<_> = if lookups.is_empty() {
+                vec![]
+            } else {
+                counters
+                    .count_rounds(1, try_join_all(lookups))
+                    .await?
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            };
             let postings = found
                 .iter()
                 .map(|(inv, term, positions)| inv.warm_postings(term, *positions));
-            counters.count_rounds(1, try_join_all(postings)).await?;
+            let opened_ref = &opened;
+            let range_ops: Vec<_> = ranges
+                .iter()
+                .flat_map(|r| {
+                    let r = r.clone();
+                    (0..segments).map(move |n| {
+                        let inverted = opened_ref[&(n, r.field)].clone();
+                        let r = r.clone();
+                        async move {
+                            inverted
+                                .warm_postings_range((r.lower, r.upper), r.limit, r.positions)
+                                .await
+                        }
+                    })
+                })
+                .collect();
+            let postings_fut = try_join_all(postings);
+            let ranges_fut = try_join_all(range_ops);
+            // Each expansion reads its term dictionary and then its postings/positions, so it
+            // adds a second round to the postings phase; plain exact-term queries keep the
+            // original two rounds.
+            let rounds = if ranges.is_empty() { 1 } else { 2 };
+            counters
+                .count_rounds(rounds, async {
+                    let (_postings, _ranges) =
+                        futures::future::try_join(postings_fut, ranges_fut).await?;
+                    Ok::<(), Error>(())
+                })
+                .await?;
         }
         Ok(Warmed {
             searcher: self.clone(),
@@ -316,6 +746,18 @@ impl SnapshotSearcher {
     /// Runs a whole search: both warm-up rounds, the sync step, then the docs.
     pub async fn search(&self, req: &SearchRequest) -> Result<SearchResult> {
         Ok(self.search_timed(req, true, &|| ()).await?.0)
+    }
+
+    /// [`SnapshotSearcher::search`] with explicit [`ParserOptions`].
+    pub async fn search_with(
+        &self,
+        req: &SearchRequest,
+        options: &ParserOptions,
+    ) -> Result<SearchResult> {
+        let query = self.query_with(req, options)?;
+        let warmed = self.warm(query, req.k).await?;
+        let collected = warmed.collect().await?;
+        warmed.hits(collected).await
     }
 
     /// [`SnapshotSearcher::search`] with the time of each phase. With `count` false only the
@@ -434,6 +876,35 @@ impl Warmed {
             total: collected.total,
             hits,
         })
+    }
+}
+
+/// The exclusive end of the strings that start with `prefix` (Tantivy's phrase-prefix bound).
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_owned();
+    while let Some(&last) = end.last() {
+        if last == u8::MAX {
+            end.pop();
+        } else {
+            let len = end.len();
+            end[len - 1] += 1;
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// A `Term` carrying raw value bytes for a range bound. `warm_postings_range` compares only
+/// [`Term::serialized_value_bytes`], which need not be UTF-8 when a prefix end increments a
+/// non-ASCII byte.
+fn raw_text_term(field: Field, bytes: &[u8]) -> Term {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Term::from_field_text(field, text),
+        Err(_) => {
+            let mut term = Term::with_capacity(bytes.len());
+            term.append_bytes(bytes);
+            term
+        }
     }
 }
 
