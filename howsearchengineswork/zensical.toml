@@ -23,8 +23,10 @@ nav = [
   ]},
   {"Query execution" = [
     {"Overview" = "query-execution.md"},
-    {"BM25" = "bm25.md"},
-    {"How search engines skip scoring" = "pruning.md"},
+    {"Score and Collect" = [
+      {"BM25" = "bm25.md"},
+      {"How search engines skip scoring" = "pruning.md"},
+    ]},
   ]},
 ]
 

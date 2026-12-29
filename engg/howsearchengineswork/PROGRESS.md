@@ -4,6 +4,20 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-30 PR #8 merged; PR #9 rebased onto the merged main, learn-partitioning-pruning@fa8b3bf
+
+The maintainer squash-merged PR #8 as `fd6e5e8` with both chapters at head `ad1f6c4`. The comment 453 navigation request arrived after the merge, so its push through the agit ref opened the follow-up PR #9, and the squash left that PR reporting conflicts in PROGRESS.md and zensical.toml: the branch still carried PR #8's full history against main's single squash commit, with the merge-base at the old main `676d3d9`. The fix: the branch is rebuilt as the merged main plus the single navigation commit (cherry-picked cleanly, both files applying onto the identical squash tree), and pushed with the forge's force-push option per its own rejection message; PR #9 now reports mergeable with a two-file diff, the nested Score and Collect group in zensical.toml and this record in PROGRESS.md. The PR #8 watcher retired with no pending records, a closing note acknowledging the merge is posted there (comment 460), the delivery for the navigation change stands on PR #9 (comment 462), and a fresh recipient-scoped watcher runs for PR #9 from `/tmp/spock-prune/pr9-watch/` (baselined at 462, own ids 460 and 462).
+
+Next: the maintainer merges or closes PR #9; coordination continues on its thread until then.
+
+## 2026-12-30 Query execution nav group per Product Editor comment 453, learn-partitioning-pruning@ad1f6c4 + uncommitted
+
+Rajat approved the small Query Execution navigation change, and zensical.toml now carries the dictated structure: Query execution keeps its Overview, and a nested navigation group "Score and Collect" holds BM25 and How search engines skip scoring. The page URLs are unchanged, Partitioning stays under Index storage, and the dedicated Score and Collect overview, Build the Query, Find Matches, and Fetch pages are left for a follow-up once there is content. The nested-group syntax follows the section pattern already used in the file.
+
+Verification: `make learn-build` is clean, the rendered nav carries the "Score and Collect" group with both links, and the browser pass confirms the group heading and the BM25 and skip-scoring links in the navigation at desktop 1440 and mobile 390 and 320 widths, alongside all page markers and sibling backlinks. (The check script needed three repairs this round for a transposed comma and quote on the inserted marker line plus an href form that matched the source path rather than the rendered directory URL; each was caught by the syntax check or the marker failure and fixed before the record was trusted.)
+
+Next: commit, push through `refs/for/main/partitioning-pruning`, and post the revised commit.
+
 ## 2026-12-30 pivot defined per Product Editor comment 450, learn-partitioning-pruning@bd0cf2f + uncommitted
 
 The editor asked for a definition of pivot in the WAND section before Figure 1, since the figure calls document 5 a pivot and the block-max section reuses the term without the prose defining it. The dictated sentence is in verbatim as its own paragraph between the weights paragraph and the figure: WAND considers the current postings cursors in document ID order and adds their score bounds, and the pivot is the first cursor's document ID where that sum is high enough to challenge the cutoff. The existing example is unchanged and now refers to document 5 as the pivot without another walkthrough. The chapter stands at 851 words.
