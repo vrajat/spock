@@ -74,6 +74,117 @@ fn bulk_batches_and_addressing() {
 }
 
 /// A batch from stdin, a batch id that is not greater (refused, then forced), and bad arguments.
+/// The analyzer surface of the CLI: per-field `create` flags, a JSON `--analyzer-config` file
+/// and stdin, the persisted configuration in the load and `info` reports, stem matching
+/// through `query`, and the create-time validation and immutability errors.
+#[test]
+fn analyzer_flags_config_and_reporting() {
+    let cli = Cli::new();
+
+    // Per-field flags; the load report and `info` carry the persisted configuration, and the
+    // stemmed body matches `run`.
+    cli.ok(
+        "docs",
+        &[
+            "create",
+            "--title-analyzer",
+            "default-v1",
+            "--body-analyzer",
+            "en_stem",
+        ],
+    );
+    let dir = TempDir::new().unwrap();
+    let batch = dir.path().join("stem.jsonl");
+    std::fs::write(
+        &batch,
+        "{\"op\":\"upsert\",\"id\":\"rs\",\"title\":\"Running-shoes\",\"body\":\"Running-shoes are made for running\"}\n",
+    )
+    .unwrap();
+    let report = cli.load("docs", &batch, 1);
+    assert_eq!(report["analyzer"]["title"], "default-v1");
+    assert_eq!(report["analyzer"]["body"], "en_stem");
+    assert_eq!(cli.hits("docs", &["run"]), ["rs"]);
+
+    let info = cli.json("docs", &["info"]);
+    assert_eq!(info["analyzer"]["title"], "default-v1");
+    assert_eq!(info["analyzer"]["body"], "en_stem");
+    assert!(cli.ok("docs", &["info"]).contains("body en_stem"));
+
+    // A JSON config file selects presets; stdin (`-`) works the same way.
+    let config = dir.path().join("analyzers.json");
+    std::fs::write(&config, r#"{"title":"raw","body":"whitespace"}"#).unwrap();
+    cli.ok(
+        "plain",
+        &["create", "--analyzer-config", config.to_str().unwrap()],
+    );
+    let info = cli.json("plain", &["info"]);
+    assert_eq!(info["analyzer"]["title"], "raw");
+    assert_eq!(info["analyzer"]["body"], "whitespace");
+
+    let mut stdin_config = cli
+        .command("stdincfg", &["create", "--analyzer-config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut stdin_config.stdin.take().unwrap(),
+        br#"{"title":"raw","body":"raw"}"#,
+    )
+    .unwrap();
+    assert!(stdin_config.wait_with_output().unwrap().status.success());
+    assert_eq!(cli.json("stdincfg", &["info"])["analyzer"]["body"], "raw");
+
+    // Unknown names and malformed configs fail at create; an existing index accepts only the
+    // same configuration.
+    let bad = cli.output("bad", &["create", "--body-analyzer", "bogus"]);
+    assert_eq!(exit_code(&bad), 1);
+    assert!(
+        stderr(&bad).contains("unknown analyzer") && stderr(&bad).contains("en_stem"),
+        "{}",
+        stderr(&bad)
+    );
+
+    let garbage = dir.path().join("garbage.json");
+    std::fs::write(&garbage, "not json").unwrap();
+    let bad_config = cli.output(
+        "badcfg",
+        &["create", "--analyzer-config", garbage.to_str().unwrap()],
+    );
+    assert_eq!(exit_code(&bad_config), 1);
+    assert!(
+        stderr(&bad_config).contains("analyzer config"),
+        "{}",
+        stderr(&bad_config)
+    );
+
+    let same = cli.output(
+        "docs",
+        &[
+            "create",
+            "--title-analyzer",
+            "default-v1",
+            "--body-analyzer",
+            "en_stem",
+        ],
+    );
+    assert_eq!(exit_code(&same), 1);
+    assert!(
+        stderr(&same).contains("already exists"),
+        "{}",
+        stderr(&same)
+    );
+
+    let changed = cli.output("docs", &["create", "--body-analyzer", "default-v1"]);
+    assert_eq!(exit_code(&changed), 1);
+    assert!(
+        stderr(&changed).contains("immutable"),
+        "{}",
+        stderr(&changed)
+    );
+}
+
 #[test]
 fn stdin_batch_ids_and_exit_codes() {
     let cli = Cli::new();

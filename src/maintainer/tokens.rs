@@ -19,7 +19,8 @@ use tantivy::tokenizer::{MAX_TOKEN_LEN, TextAnalyzer, TokenStream};
 use tantivy::{Index, TantivyDocument};
 use tantivy_common::{BinarySerializable, VInt};
 
-use crate::format::schema::{self, SpockSchema};
+use crate::format::analysis::AnalyzerConfig;
+use crate::format::schema::SpockSchema;
 use crate::{Error, Result};
 
 const FOOTER_MAGIC: u32 = 1337;
@@ -33,12 +34,31 @@ fn fields(s: &SpockSchema) -> [Field; 2] {
 /// tokens of deleted docs (a segment without deletes keeps its stored total). A segment whose
 /// deleted docs have more tokens than its stored total (one merged before totals were exact
 /// stores Tantivy's low estimate) has no exact total: `None`.
-pub fn live_totals(index: &Index) -> Result<HashMap<SegmentId, Option<[u64; 2]>>> {
-    let s = SpockSchema::new();
-    let analyzer = index
-        .tokenizers()
-        .get(schema::ANALYZER)
-        .ok_or_else(|| Error::Invalid("analyzer is not registered".into()))?;
+pub fn live_totals(
+    index: &Index,
+    analyzers: &AnalyzerConfig,
+) -> Result<HashMap<SegmentId, Option<[u64; 2]>>> {
+    let s = SpockSchema::with_analyzers(analyzers);
+    let field_analyzers = [
+        index
+            .tokenizers()
+            .get(&analyzers.title_tokenizer())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "analyzer {} is not registered",
+                    analyzers.title_tokenizer()
+                ))
+            })?,
+        index
+            .tokenizers()
+            .get(&analyzers.body_tokenizer())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "analyzer {} is not registered",
+                    analyzers.body_tokenizer()
+                ))
+            })?,
+    ];
     let reader = index
         .reader_builder()
         .reload_policy(tantivy::ReloadPolicy::Manual)
@@ -63,9 +83,13 @@ pub fn live_totals(index: &Index) -> Result<HashMap<SegmentId, Option<[u64; 2]>>
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| Error::Invalid("a stored doc has no _source".into()))?;
                 let v: serde_json::Value = serde_json::from_str(src)?;
-                for (t, key) in total.iter_mut().zip(["title", "body"]) {
+                for ((t, analyzer), key) in total
+                    .iter_mut()
+                    .zip(&field_analyzers)
+                    .zip(["title", "body"])
+                {
                     let text = v.get(key).and_then(|x| x.as_str()).unwrap_or("");
-                    match t.checked_sub(count_tokens(&analyzer, text)) {
+                    match t.checked_sub(count_tokens(analyzer, text)) {
                         Some(v) => *t = v,
                         None => exact = false,
                     }
@@ -105,6 +129,9 @@ pub fn patch(
     meta: &tantivy::index::SegmentMeta,
     totals: [u64; 2],
 ) -> Result<()> {
+    // `SpockSchema::new()` gives the right field ids whatever analyzers the index configures:
+    // the schema fixes the field order, so only the tokenizers differ, and rewriting the
+    // token totals needs no tokenizer at all.
     let s = SpockSchema::new();
     let segment = meta.id();
     // What Tantivy reads as the totals now; the bytes we overwrite must be exactly these.
@@ -212,7 +239,8 @@ mod tests {
         let s = SpockSchema::new();
         let dir = tempfile::tempdir().unwrap();
         let index = Index::create_in_dir(dir.path(), s.schema.clone()).unwrap();
-        schema::register_analyzer(&index);
+        let config = AnalyzerConfig::legacy();
+        config.register(&index).unwrap();
         let mut w = index
             .writer_with_num_threads::<TantivyDocument>(1, 15_000_000)
             .unwrap();
@@ -226,13 +254,13 @@ mod tests {
         w.commit().unwrap();
         drop(w);
         let meta = index.searchable_segment_metas().unwrap().remove(0);
-        let exact = live_totals(&index).unwrap();
+        let exact = live_totals(&index, &config).unwrap();
         assert_eq!(exact[&meta.id()], Some([4, 4]));
 
         patch(&index, dir.path(), &meta, [1, 1]).unwrap();
         let index = Index::open_in_dir(dir.path()).unwrap();
-        schema::register_analyzer(&index);
-        let exact = live_totals(&index).unwrap();
+        config.register(&index).unwrap();
+        let exact = live_totals(&index, &config).unwrap();
         assert_eq!(exact[&meta.id()], None);
     }
 }

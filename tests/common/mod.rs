@@ -10,7 +10,8 @@ use iceberg::spec::{DataFile, NestedField, PrimitiveType, Schema, Type};
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use roaring::RoaringTreemap;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
-use spock::format::schema::{self, ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, SpockSchema};
+use spock::format::analysis::{AnalyzerConfig, AnalyzerDef, FilterDef, Language, TokenizerDef};
+use spock::format::schema::{ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, SpockSchema};
 use spock::format::segment::{self, BuildConfig};
 use spock::query::search::SearchResult;
 use spock::table::snapshot::{Batch, SnapshotBuilder};
@@ -53,9 +54,21 @@ pub async fn new_index_with(
     (catalog, root.namespace("ns").unwrap().index("idx").unwrap())
 }
 
-/// Creates an index that carries the `spock.analyzer` property.
+/// Creates an index that carries the legacy `spock.analyzer=default-v1` property.
 pub async fn new_index(dir: &TempDir) -> (SpockCatalog, IndexRef) {
     let props = HashMap::from([(ANALYZER_PROPERTY.to_string(), ANALYZER_VERSION.to_string())]);
+    new_index_with(dir, props).await
+}
+
+/// Creates an index with the property for `analyzers`.
+pub async fn new_index_analyzers(
+    dir: &TempDir,
+    analyzers: &AnalyzerConfig,
+) -> (SpockCatalog, IndexRef) {
+    let props = HashMap::from([(
+        ANALYZER_PROPERTY.to_string(),
+        analyzers.property_value().unwrap(),
+    )]);
     new_index_with(dir, props).await
 }
 
@@ -113,6 +126,115 @@ pub fn docs(prefix: &str, n: usize) -> Vec<Doc> {
     (0..n).map(|i| doc(prefix, i)).collect()
 }
 
+/// The configuration used by analyzer parity tests: the legacy analyzer on `title` and an
+/// English-stemmed, stop-word-filtered custom analyzer on `body`.
+pub fn stem_config() -> AnalyzerConfig {
+    AnalyzerConfig::new("default-v1", "english").with_analyzer(
+        "english",
+        AnalyzerDef {
+            tokenizer: TokenizerDef::Simple,
+            filters: vec![
+                FilterDef::RemoveLong { limit: 41 },
+                FilterDef::Lowercase,
+                FilterDef::StopWords {
+                    language: Language::English,
+                },
+                FilterDef::Stem {
+                    language: Language::English,
+                },
+            ],
+        },
+    )
+}
+
+/// Queries over [`prose_docs`] that exercise stop words, stemmers, accents, hyphens and
+/// field differences.
+pub const PROSE_QUERIES: &[&str] = &[
+    "run",
+    "running",
+    "runs",
+    "runner",
+    "shoes",
+    "Running-shoes",
+    "quick fox",
+    "body:run title:running",
+    "title:running",
+    "body:run",
+    "storage search",
+    "indexing indexed",
+    "cafe",
+    "naive",
+    "runner AND shoes",
+];
+
+/// Deterministic prose docs with stop words, case, hyphens, accents and a long token, for
+/// analyzer and stemmer coverage. Every doc also has exact-match attributes.
+pub fn prose_docs(prefix: &str, n: usize) -> Vec<Doc> {
+    const WORDS: &[&str] = &[
+        "the",
+        "quick",
+        "brown",
+        "fox",
+        "jumps",
+        "over",
+        "a",
+        "lazy",
+        "dog",
+        "running",
+        "runs",
+        "runner",
+        "Running-shoes",
+        "shoes",
+        "of",
+        "and",
+        "is",
+        "are",
+        "café",
+        "naïve",
+        "storage",
+        "search",
+        "indexing",
+        "indexed",
+        "queries",
+        "query",
+    ];
+    const LONG: &str = "0123456789012345678901234567890123456789X";
+    (0..n)
+        .map(|i| {
+            let seed = prefix.bytes().fold(11u64, |h, b| mix(h ^ u64::from(b))) ^ i as u64;
+            let mut state = mix(seed);
+            let mut next = move || {
+                state = mix(state);
+                state
+            };
+            let pick =
+                |next: &mut dyn FnMut() -> u64| WORDS[(next() % WORDS.len() as u64) as usize];
+            let title = (0..3)
+                .map(|_| pick(&mut next))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut body = (0..24)
+                .map(|_| pick(&mut next))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if i % 5 == 0 {
+                body.push(' ');
+                body.push_str(LONG);
+            }
+            let mut fields = BTreeMap::new();
+            fields.insert("group".to_string(), Attr::Str(format!("g{}", i % 4)));
+            fields.insert("tag".to_string(), Attr::Str(format!("Tag-{i}")));
+            Doc {
+                id: format!("{prefix}-{i}"),
+                title,
+                body,
+                url: Some(format!("https://example.org/{prefix}/{i}")),
+                fields,
+            }
+        })
+        .collect()
+}
+
 /// A written segment: its data file entry, its docs and each doc's Tantivy doc id.
 pub struct Seg {
     pub file: DataFile,
@@ -120,10 +242,25 @@ pub struct Seg {
     pub doc_ids: HashMap<String, u32>,
 }
 
-/// Builds and writes a real segment of `docs`.
+/// Builds and writes a real segment of `docs` with the legacy analyzer.
 pub async fn write_segment(index: &IndexRef, docs: Vec<Doc>) -> Seg {
-    let built = segment::build_segment(docs.iter().cloned().map(Ok), &BuildConfig { heap_mib: 46 })
-        .unwrap();
+    write_segment_with(index, docs, &AnalyzerConfig::legacy()).await
+}
+
+/// Builds and writes a real segment of `docs` with `analyzers`.
+pub async fn write_segment_with(
+    index: &IndexRef,
+    docs: Vec<Doc>,
+    analyzers: &AnalyzerConfig,
+) -> Seg {
+    let built = segment::build_segment(
+        docs.iter().cloned().map(Ok),
+        &BuildConfig {
+            heap_mib: 46,
+            analyzers: analyzers.clone(),
+        },
+    )
+    .unwrap();
     let key = format!("{}data/{}.seg.puffin", index.prefix(), uuid::Uuid::new_v4());
     let file = segment::write_segment(index.store(), &key, &built)
         .await
@@ -132,7 +269,7 @@ pub async fn write_segment(index: &IndexRef, docs: Vec<Doc>) -> Seg {
 
     // Tantivy doc ids are not insertion order, so read each doc's id back from the built index.
     let local = Index::open_in_dir(built.path()).unwrap();
-    let s = SpockSchema::new();
+    let s = SpockSchema::with_analyzers(analyzers);
     let searcher = local.reader().unwrap().searcher();
     let mut doc_ids = HashMap::new();
     for reader in searcher.segment_readers() {
@@ -168,18 +305,42 @@ pub struct Fixture {
     pub deleted: HashSet<String>,
     /// Snapshot ids in commit order.
     pub snapshots: Vec<i64>,
+    /// The analyzer configuration persisted in the index property.
+    pub analyzers: AnalyzerConfig,
 }
 
 impl Fixture {
     /// `sizes` docs per segment; with `delete_every = Some(k)`, every k-th doc of each
     /// segment is deleted in a last Overwrite.
     pub async fn build(sizes: &[usize], delete_every: Option<usize>) -> Fixture {
+        Self::build_with_analyzers(sizes, delete_every, &AnalyzerConfig::legacy()).await
+    }
+
+    /// [`Fixture::build`] with `analyzers` persisted on the index and used for every segment.
+    pub async fn build_with_analyzers(
+        sizes: &[usize],
+        delete_every: Option<usize>,
+        analyzers: &AnalyzerConfig,
+    ) -> Fixture {
+        Self::build_with(sizes, delete_every, analyzers, docs).await
+    }
+
+    /// [`Fixture::build`] with `analyzers` and doc generator `make`.
+    pub async fn build_with<F>(
+        sizes: &[usize],
+        delete_every: Option<usize>,
+        analyzers: &AnalyzerConfig,
+        make: F,
+    ) -> Fixture
+    where
+        F: Fn(&str, usize) -> Vec<Doc>,
+    {
         let dir = TempDir::new().unwrap();
-        let (catalog, index) = new_index(&dir).await;
+        let (catalog, index) = new_index_analyzers(&dir, analyzers).await;
         let mut segs = vec![];
         let mut snapshots = vec![];
         for (n, size) in sizes.iter().enumerate() {
-            let seg = write_segment(&index, docs(&format!("s{n}"), *size)).await;
+            let seg = write_segment_with(&index, make(&format!("s{n}"), *size), analyzers).await;
             let table = SnapshotBuilder::new(&catalog, &index)
                 .await
                 .unwrap()
@@ -215,6 +376,7 @@ impl Fixture {
             segs,
             deleted,
             snapshots,
+            analyzers: analyzers.clone(),
         }
     }
 
@@ -239,14 +401,23 @@ impl Reference {
     /// Indexes `docs` in one writer, then deletes the ids in `deleted` (no merge, so the
     /// statistics count deleted docs as Tantivy's do for unmerged segments).
     pub fn new(docs: &[&Doc], deleted: &HashSet<String>) -> Reference {
-        let fields = SpockSchema::new();
+        Self::with_analyzers(docs, deleted, &AnalyzerConfig::legacy())
+    }
+
+    /// The reference index with `analyzers` registered and selected on `title` and `body`.
+    pub fn with_analyzers(
+        docs: &[&Doc],
+        deleted: &HashSet<String>,
+        analyzers: &AnalyzerConfig,
+    ) -> Reference {
+        let fields = SpockSchema::with_analyzers(analyzers);
         let index = Index::create(
             RamDirectory::create(),
             fields.schema.clone(),
             Default::default(),
         )
         .unwrap();
-        schema::register_analyzer(&index);
+        analyzers.register(&index).unwrap();
         let mut w = index.writer_with_num_threads(1, 50_000_000).unwrap();
         for d in docs {
             w.add_document(fields.document(d)).unwrap();

@@ -17,9 +17,10 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
+use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes::{self, DeleteData};
 use crate::format::schema::{
-    self, ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
+    self, ANALYZER_PROPERTY, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::index::cache::{BlockCache, CacheStats};
@@ -371,15 +372,13 @@ impl Shared {
     async fn open(&self, table: &Table, snapshot: Option<i64>) -> Result<View> {
         let md = table.metadata();
         let location = table.metadata_location().unwrap_or_default().to_string();
-        match md.properties().get(ANALYZER_PROPERTY) {
-            Some(v) if v == ANALYZER_VERSION => {}
-            other => {
-                return Err(Error::Invalid(format!(
-                    "{}: {ANALYZER_PROPERTY} is {other:?}, this reader needs {ANALYZER_VERSION:?}",
-                    self.index.url()
-                )));
-            }
-        }
+        let analyzers = AnalyzerConfig::from_property(
+            md.properties().get(ANALYZER_PROPERTY).map(String::as_str),
+        )
+        .map_err(|e| match e {
+            Error::Invalid(message) => Error::Invalid(format!("{}: {message}", self.index.url())),
+            other => other,
+        })?;
         match md.properties().get(FORMAT_PROPERTY) {
             None => {}
             Some(v) if v == FORMAT_VERSION => {}
@@ -486,7 +485,7 @@ impl Shared {
             inputs.push(SegmentInput { segment, delete });
         }
         inputs.sort_by(|a, b| a.segment.url.cmp(&b.segment.url));
-        let searcher = self.build_searcher(&inputs).await?;
+        let searcher = self.build_searcher(&inputs, &analyzers).await?;
         Ok(View {
             index_name: self.index.name().to_string(),
             snapshot_id: Some(snapshot_id),
@@ -549,9 +548,18 @@ impl Shared {
 
     /// Opens the Tantivy index over `inputs` on a blocking thread: opening reads the hotcache
     /// ranges synchronously, and a miss there blocks on a fetch.
-    async fn build_searcher(&self, inputs: &[SegmentInput]) -> Result<Option<SnapshotSearcher>> {
+    async fn build_searcher(
+        &self,
+        inputs: &[SegmentInput],
+        analyzers: &AnalyzerConfig,
+    ) -> Result<Option<SnapshotSearcher>> {
         if inputs.is_empty() {
             return Ok(None);
+        }
+        let fields = SpockSchema::with_analyzers(analyzers);
+        for input in inputs {
+            schema::check_schema_json(&input.segment.head.meta.schema, &fields, analyzers)
+                .map_err(|e| Error::Invalid(format!("{}: {e}", input.segment.url)))?;
         }
         let (store, cache, rt) = (
             self.index.store().clone(),
@@ -559,12 +567,13 @@ impl Shared {
             Handle::current(),
         );
         let inputs = inputs.to_vec();
+        let analyzers = analyzers.clone();
         let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
             let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
             let index = Index::open(dir)?;
-            schema::register_analyzer(&index);
-            let fields = SpockSchema::new();
-            check_schema(&index, &fields)?;
+            analyzers.register(&index)?;
+            let fields = SpockSchema::with_analyzers(&analyzers);
+            schema::check_schema(&index.schema(), &fields, &analyzers)?;
             let reader = index
                 .reader_builder()
                 .reload_policy(ReloadPolicy::Manual)
@@ -594,27 +603,6 @@ impl Shared {
             .lock()
             .unwrap()
             .retain(|_, d| Arc::strong_count(d) > 1);
-    }
-}
-
-/// A segment's schema must name the fields at the ids the reader uses.
-fn check_schema(index: &Index, fields: &SpockSchema) -> Result<()> {
-    let schema = index.schema();
-    let same = [
-        ("_id", fields.id),
-        ("title", fields.title),
-        ("body", fields.body),
-        ("attrs", fields.attrs),
-        ("_source", fields.source),
-    ]
-    .iter()
-    .all(|(name, field)| schema.get_field(name).ok() == Some(*field));
-    if same {
-        Ok(())
-    } else {
-        Err(Error::Invalid(
-            "segment schema is not the spock schema".into(),
-        ))
     }
 }
 

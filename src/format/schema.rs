@@ -1,14 +1,17 @@
-//! The Tantivy schema, the `default` analyzer and the document type.
+//! The Tantivy schema, the legacy analyzer and the document type.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 use tantivy::schema::{
-    Field, IndexRecordOption, JsonObjectOptions, OwnedValue, STORED, Schema, TextFieldIndexing,
-    TextOptions,
+    Field, FieldType, IndexRecordOption, JsonObjectOptions, OwnedValue, STORED, Schema,
+    TextFieldIndexing, TextOptions,
 };
 use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
 use tantivy::{Index, TantivyDocument};
+
+use crate::format::analysis::AnalyzerConfig;
+use crate::{Error, Result};
 
 /// Name of the text analyzer; table property `spock.analyzer` records its version.
 pub const ANALYZER: &str = "spock_default";
@@ -52,7 +55,8 @@ pub fn analyzer() -> TextAnalyzer {
         .build()
 }
 
-/// Registers the analyzer on an index. Every index spock writes or opens needs it.
+/// Registers the legacy analyzer on an index. Every index spock writes or opens needs the
+/// analyzers its `spock.analyzer` property selects; this is the legacy profile only.
 pub fn register_analyzer(index: &Index) {
     index.tokenizers().register(ANALYZER, analyzer());
 }
@@ -75,7 +79,13 @@ impl Default for SpockSchema {
 }
 
 impl SpockSchema {
+    /// The schema with the legacy `default-v1` analyzer on `title` and `body`.
     pub fn new() -> SpockSchema {
+        Self::with_analyzers(&AnalyzerConfig::legacy())
+    }
+
+    /// The schema with the analyzers `config` assigns to `title` and `body`.
+    pub fn with_analyzers(config: &AnalyzerConfig) -> SpockSchema {
         let mut b = Schema::builder();
         // `_id` and `attrs` are never scored by length, so they carry no fieldnorms.
         let id_indexing = TextFieldIndexing::default()
@@ -88,13 +98,15 @@ impl SpockSchema {
                 .set_indexing_options(id_indexing)
                 .set_stored(),
         );
-        let text = TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer(ANALYZER)
-                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-        );
-        let title = b.add_text_field("title", text.clone());
-        let body = b.add_text_field("body", text);
+        let text = |tokenizer: &str| {
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(tokenizer)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            )
+        };
+        let title = b.add_text_field("title", text(&config.title_tokenizer()));
+        let body = b.add_text_field("body", text(&config.body_tokenizer()));
         let attrs = b.add_json_field(
             "attrs",
             JsonObjectOptions::default().set_indexing_options(
@@ -136,6 +148,66 @@ impl SpockSchema {
         d.add_text(self.source, source);
         d
     }
+}
+
+/// Checks that a Tantivy schema has the spock fields at the ids `fields` uses, the analyzers
+/// `config` assigns to `title` and `body`, and exact `raw` tokenizers for `_id` and `attrs`.
+pub fn check_schema(schema: &Schema, fields: &SpockSchema, config: &AnalyzerConfig) -> Result<()> {
+    let same = [
+        ("_id", fields.id),
+        ("title", fields.title),
+        ("body", fields.body),
+        ("attrs", fields.attrs),
+        ("_source", fields.source),
+    ]
+    .iter()
+    .all(|(name, field)| schema.get_field(name).ok() == Some(*field));
+    if !same {
+        return Err(Error::Invalid(
+            "segment schema is not the spock schema".into(),
+        ));
+    }
+    let text_tokenizer = |field: Field| match schema.get_field_entry(field).field_type() {
+        FieldType::Str(opts) => opts
+            .get_indexing_options()
+            .map(|i| i.tokenizer().to_string()),
+        _ => None,
+    };
+    for (name, field, expected) in [
+        ("title", fields.title, config.title_tokenizer()),
+        ("body", fields.body, config.body_tokenizer()),
+        ("_id", fields.id, "raw".to_string()),
+    ] {
+        let got = text_tokenizer(field);
+        if got.as_deref() != Some(expected.as_str()) {
+            return Err(Error::Invalid(format!(
+                "segment schema tokenizer for {name} is {got:?}, expected {expected:?}"
+            )));
+        }
+    }
+    let attrs = match schema.get_field_entry(fields.attrs).field_type() {
+        FieldType::JsonObject(opts) => opts
+            .get_text_indexing_options()
+            .map(|i| i.tokenizer().to_string()),
+        _ => None,
+    };
+    if attrs.as_deref() != Some("raw") {
+        return Err(Error::Invalid(format!(
+            "segment schema tokenizer for attrs is {attrs:?}, expected \"raw\""
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_schema`] for a segment meta's serialized schema JSON.
+pub fn check_schema_json(
+    schema: &serde_json::Value,
+    fields: &SpockSchema,
+    config: &AnalyzerConfig,
+) -> Result<()> {
+    let schema: Schema = serde_json::from_value(schema.clone())
+        .map_err(|e| Error::Invalid(format!("segment schema is not valid: {e}")))?;
+    check_schema(&schema, fields, config)
 }
 
 fn attr_value(v: &Attr) -> OwnedValue {

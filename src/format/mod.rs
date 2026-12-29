@@ -1,5 +1,6 @@
 //! On-storage formats: the Tantivy schema and document type, and segment files.
 
+pub mod analysis;
 pub mod deletes;
 pub mod puffin;
 pub mod schema;

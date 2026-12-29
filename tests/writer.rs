@@ -9,7 +9,8 @@ use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
-use spock::format::schema::{ANALYZER_PROPERTY, ANALYZER_VERSION, FORMAT_PROPERTY};
+use spock::format::analysis::AnalyzerConfig;
+use spock::format::schema::{ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, FORMAT_PROPERTY};
 use spock::ingest::batch::{BatchOptions, BatchReader};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
@@ -563,4 +564,151 @@ async fn heap_below_the_minimum_is_refused_before_any_work() {
     );
     let err = w.load(&file, 1).await.unwrap_err();
     assert!(matches!(err, Error::Invalid(_)), "{err}");
+}
+
+/// A fresh temp root and index address, without creating the index.
+fn fresh() -> (TempDir, IndexRef) {
+    let dir = TempDir::new().unwrap();
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    (dir, index)
+}
+
+/// A configured index persists its analyzer property, validates settings before writing,
+/// rejects an incompatible change on create, and analyzes title and body with their own
+/// analyzers while leaving `_id` and attributes exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_with_analyzers_persists_and_validates() {
+    let (dir, index) = fresh();
+    let analyzers = AnalyzerConfig::new("default-v1", "en_stem");
+    Writer::create_index_with(&index, &analyzers).await.unwrap();
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(&index).await.unwrap();
+    assert_eq!(
+        table.metadata().properties()[ANALYZER_PROPERTY],
+        analyzers.property_value().unwrap()
+    );
+
+    // The same config on create is still AlreadyExists; a different one is Invalid.
+    let again = Writer::create_index_with(&index, &analyzers)
+        .await
+        .unwrap_err();
+    assert!(matches!(again, Error::AlreadyExists(_)), "{again}");
+    let changed = Writer::create_index_with(&index, &AnalyzerConfig::legacy())
+        .await
+        .unwrap_err();
+    assert!(matches!(changed, Error::Invalid(_)), "{changed}");
+
+    // Unknown names and invalid settings fail at create before writing the root.
+    let (bad_dir, bad_index) = fresh();
+    for bad in [
+        AnalyzerConfig::new("default-v1", "unknown"),
+        AnalyzerConfig::new("default-v1", "bad_regex").with_analyzer(
+            "bad_regex",
+            spock::format::analysis::AnalyzerDef {
+                tokenizer: spock::format::analysis::TokenizerDef::Regex {
+                    pattern: "(".into(),
+                },
+                filters: vec![],
+            },
+        ),
+    ] {
+        let err = Writer::create_index_with(&bad_index, &bad)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert!(bad_index.root_file().read().await.unwrap().is_none());
+    }
+    drop(bad_dir);
+
+    let line = json!({
+        "op": "upsert", "id": "Doc-ID",
+        "title": "Running-shoes",
+        "body": "Running-shoes are fast and runners run.",
+        "fields": {"case": "Running-Shoes"},
+    })
+    .to_string();
+    let file = batch_file(dir.path(), "b", &[line]);
+    let report = Writer::new(&index, config()).load(&file, 1).await.unwrap();
+    assert_eq!(report.analyzer, analyzers);
+    let info = spock::maintainer::info(&index).await.unwrap();
+    assert_eq!(info.analyzer, analyzers);
+
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    // `en_stem` stems body terms, so `run` matches the English-stemmed body.
+    let req = SearchRequest::new("run", 10);
+    let hits = reader.search(&req).await.unwrap();
+    assert_eq!(
+        hits.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+        ["Doc-ID"]
+    );
+    // `_id` is exact (raw): case matters, both get and term lookup.
+    assert!(reader.get("Doc-ID").await.unwrap().is_some());
+    assert!(reader.get("doc-id").await.unwrap().is_none());
+    // Attributes stay exact (raw): case matters for filter values.
+    let filter = |v: &str| SearchRequest {
+        q: None,
+        filters: vec![spock::query::search::Filter {
+            key: "case".into(),
+            value: Attr::Str(v.into()),
+        }],
+        k: 10,
+    };
+    assert_eq!(
+        reader.search(&filter("Running-Shoes")).await.unwrap().total,
+        1
+    );
+    assert_eq!(
+        reader.search(&filter("running-shoes")).await.unwrap().total,
+        0
+    );
+}
+
+/// The 40-byte boundary is preserved for default-v1: a 40-byte token is indexed, a 41-byte token
+/// is dropped, and `run` does not match `Running-shoes` under the legacy analyzer.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_default_v1_keeps_40_byte_tokens_and_is_unchanged() {
+    let (dir, index) = fresh();
+    Writer::create_index(&index).await.unwrap();
+    let long40 = "a".repeat(40);
+    let long41 = "b".repeat(41);
+    let line = json!({
+        "op": "upsert", "id": "d1",
+        "title": "Running-shoes",
+        "body": format!("foo {long40} {long41} bar"),
+    })
+    .to_string();
+    let file = batch_file(dir.path(), "b", &[line]);
+    Writer::new(&index, config()).load(&file, 1).await.unwrap();
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    assert_eq!(
+        reader
+            .search(&SearchRequest::new("run", 10))
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    assert_eq!(
+        reader
+            .search(&SearchRequest::new(&long40, 10))
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    assert_eq!(
+        reader
+            .search(&SearchRequest::new(&long41, 10))
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(&index).await.unwrap();
+    assert_eq!(
+        table.metadata().properties()[ANALYZER_PROPERTY],
+        ANALYZER_VERSION
+    );
 }

@@ -22,8 +22,9 @@ use tantivy::directory::{
 use tantivy::indexer::NoMergePolicy;
 use tantivy::{HasLen, Index, ReloadPolicy, Searcher};
 
+use crate::format::analysis::AnalyzerConfig;
 use crate::format::puffin::{BlobMeta, PuffinWriter, Tail};
-use crate::format::schema::{self, Doc, SpockSchema};
+use crate::format::schema::{Doc, SpockSchema};
 use crate::storage::Store;
 use crate::{Error, Result};
 
@@ -45,15 +46,20 @@ const OVERHEAD: usize = 16 << 20;
 /// Most segments merged at once; merge memory grows with the fan-in.
 pub const MERGE_FANIN: usize = 10;
 
-/// Segment build settings. `heap_mib` is the Tantivy indexing heap (one thread).
+/// Segment build settings. `heap_mib` is the Tantivy indexing heap (one thread);
+/// `analyzers` is the index's durable analysis, which sets each text field's analyzer.
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
     pub heap_mib: usize,
+    pub analyzers: AnalyzerConfig,
 }
 
 impl Default for BuildConfig {
     fn default() -> Self {
-        BuildConfig { heap_mib: 256 }
+        BuildConfig {
+            heap_mib: 256,
+            analyzers: AnalyzerConfig::legacy(),
+        }
     }
 }
 
@@ -210,9 +216,9 @@ where
 {
     let half = arena_bytes(config.heap_mib)?;
     let dir = tempfile::TempDir::new()?;
-    let s = SpockSchema::new();
+    let s = SpockSchema::with_analyzers(&config.analyzers);
     let index = Index::create_in_dir(dir.path(), s.schema.clone())?;
-    schema::register_analyzer(&index);
+    config.analyzers.register(&index)?;
     // Tantivy's budget counts its arena but not its queue of up to 10,000 pending documents,
     // so half the budget goes to the arena and a commit caps queued document bytes at the rest.
     let mut writer = index.writer_with_num_threads::<tantivy::TantivyDocument>(1, half)?;
@@ -244,7 +250,7 @@ where
         ids = index.searchable_segment_ids()?;
     }
     writer.wait_merging_threads()?;
-    finish_segment(dir, &index, flushed_segments)
+    finish_segment(dir, &index, flushed_segments, &config.analyzers)
 }
 
 /// Half of the heap after the fixed overhead: the Tantivy arena size, and the queue cap.
@@ -261,6 +267,7 @@ pub(crate) fn finish_segment(
     dir: tempfile::TempDir,
     index: &Index,
     flushed_segments: usize,
+    analyzers: &AnalyzerConfig,
 ) -> Result<BuiltSegment> {
     let metas = index.searchable_segment_metas()?;
     let [seg] = metas.as_slice() else {
@@ -286,7 +293,7 @@ pub(crate) fn finish_segment(
         }
     }
     files.sort();
-    let hotcache = record_hotcache(dir.path(), &files)?;
+    let hotcache = record_hotcache(dir.path(), &files, analyzers)?;
     Ok(BuiltSegment {
         dir,
         files,
@@ -306,14 +313,18 @@ fn doc_bytes(doc: &Doc) -> usize {
 
 /// Opens the segment through a recording directory: open, reader, searcher, probe lookups.
 /// The recorded ranges, plus every `.fieldnorm` file whole, become the hotcache.
-fn record_hotcache(dir: &Path, files: &[(String, u64)]) -> Result<Hotcache> {
+fn record_hotcache(
+    dir: &Path,
+    files: &[(String, u64)],
+    analyzers: &AnalyzerConfig,
+) -> Result<Hotcache> {
     let recording = RecordingDirectory {
         inner: Arc::new(MmapDirectory::open(dir).map_err(|e| Error::Io(std::io::Error::other(e)))?),
         log: Arc::default(),
     };
     let log = recording.log.clone();
     let index = Index::open(recording)?;
-    schema::register_analyzer(&index);
+    analyzers.register(&index)?;
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)

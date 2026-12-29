@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Root};
+use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::Attr;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
@@ -55,7 +56,19 @@ enum Command {
     /// List the namespaces of the root, or the indexes of the namespace.
     Ls,
     /// Create an empty index.
-    Create,
+    Create {
+        /// Analyzer for the title field: default-v1, default, raw, whitespace, en_stem, or a
+        /// custom name defined in --analyzer-config.
+        #[arg(long)]
+        title_analyzer: Option<String>,
+        /// Analyzer for the body field (same names as --title-analyzer).
+        #[arg(long)]
+        body_analyzer: Option<String>,
+        /// JSON analyzer configuration file (`-` for stdin):
+        /// {"title","body","analyzers":{"name":{"tokenizer":{...},"filters":[...]}}}.
+        #[arg(long)]
+        analyzer_config: Option<PathBuf>,
+    },
     /// Load a batch file (`.jsonl`, `_bulk` NDJSON, `.gz`, or `-` for stdin).
     Load {
         #[arg(long)]
@@ -193,9 +206,32 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let names = ls(a).await?;
             print_value(json, &json!(names), |_| names.join("\n"));
         }
-        Command::Create => {
+        Command::Create {
+            title_analyzer,
+            body_analyzer,
+            analyzer_config,
+        } => {
             let index = a.index()?;
-            Writer::create_index(&index).await?;
+            let mut analyzers = match analyzer_config {
+                Some(path) => {
+                    let text = if path.as_os_str() == "-" {
+                        let mut text = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                        text
+                    } else {
+                        std::fs::read_to_string(&path)?
+                    };
+                    AnalyzerConfig::from_json(&text)?
+                }
+                None => AnalyzerConfig::legacy(),
+            };
+            if let Some(name) = title_analyzer {
+                analyzers.title = name;
+            }
+            if let Some(name) = body_analyzer {
+                analyzers.body = name;
+            }
+            Writer::create_index_with(&index, &analyzers).await?;
             print_value(json, &json!({"created": index.url()}), |_| {
                 format!("created {}", index.url())
             });
@@ -223,17 +259,19 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 "batch_id": report.batch_id, "snapshot_id": report.snapshot_id,
                 "ops": report.ops, "upserts": report.upserts, "deletes": report.deletes,
                 "replaced": report.replaced, "segment": report.segment,
-                "attempts": report.attempts,
+                "attempts": report.attempts, "analyzer": report.analyzer,
             });
             print_value(json, &value, |_| {
                 format!(
-                    "loaded batch {} as snapshot {}: {} ops, {} upserts, {} deletes, {} replaced",
+                    "loaded batch {} as snapshot {}: {} ops, {} upserts, {} deletes, {} replaced (analyzer title={}, body={})",
                     report.batch_id,
                     report.snapshot_id,
                     report.ops,
                     report.upserts,
                     report.deletes,
-                    report.replaced
+                    report.replaced,
+                    report.analyzer.title,
+                    report.analyzer.body
                 )
             });
         }
@@ -533,6 +571,10 @@ fn info_text(i: &IndexInfo) -> String {
     out += &format!(
         "bytes      segments {}, deletes {}, manifests {}, metadata {}\n",
         i.bytes.segments, i.bytes.deletes, i.bytes.manifests, i.bytes.metadata
+    );
+    out += &format!(
+        "analyzer   title {}, body {}\n",
+        i.analyzer.title, i.analyzer.body
     );
     out += "snapshots:";
     for s in &i.snapshots {

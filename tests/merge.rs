@@ -6,12 +6,18 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use common::{Fixture, QUERIES, Reference, assert_same_ranking, scored};
+use common::{
+    Fixture, PROSE_QUERIES, QUERIES, Reference, assert_same_ranking, batch, prose_docs, scored,
+    stem_config, write_segment, write_segment_with,
+};
 use serde_json::{Value, json};
+use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
+use spock::format::analysis::AnalyzerConfig;
 use spock::maintainer::{MergeConfig, Merger};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
+use spock::table::snapshot::SnapshotBuilder;
 use spock::writer::{Failpoint, Pause, Step, Writer, WriterConfig};
 use tempfile::TempDir;
 
@@ -405,4 +411,80 @@ async fn a_lost_commit_response_is_settled_as_committed() {
     let again = Merger::new(&index, merge_config()).merge().await.unwrap();
     assert!(again.merged.is_empty(), "the merge was not applied twice");
     assert_eq!(live(&index).await.len(), 1);
+}
+
+/// A configured index with an English-stemmed, stop-word-filtered body and a legacy title
+/// merges segments with deletes to the same top 10 and BM25 scores as local Tantivy over the
+/// live docs: the token accounting re-analyzes deleted docs with each field's persisted analyzer.
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_analyzers_merge_with_deletes_matches_tantivy() {
+    let cfg = stem_config();
+    let f = Fixture::build_with(&[400, 300, 250], Some(7), &cfg, prose_docs).await;
+    assert!(f.deleted.len() > 100);
+
+    let report = Merger::new(&f.index, merge_config()).merge().await.unwrap();
+    assert_eq!(report.merged.len(), 3);
+    assert_eq!(report.dropped_docs as usize, f.deleted.len());
+    assert_eq!(report.live_docs as usize, f.live_docs().len());
+    assert!(live(&f.index).await.values().all(Option::is_none));
+
+    let reference = Reference::with_analyzers(&f.live_docs(), &HashSet::new(), &cfg);
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(reader.view().segment_count(), 1);
+    for q in PROSE_QUERIES {
+        let all = reader.search(&SearchRequest::new(q, 1_000)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_eq!(all.total as usize, total, "{q}: total");
+        let ids: HashSet<_> = all.hits.iter().map(|h| h.id.clone()).collect();
+        assert!(
+            ids.is_disjoint(&f.deleted),
+            "{q}: a deleted doc was returned"
+        );
+        let want_ids: HashSet<_> = want.iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(ids, want_ids, "{q}: matching docs");
+        let scores: std::collections::HashMap<_, _> = want.into_iter().collect();
+        for (id, g) in scored(&all) {
+            let w = scores[&id];
+            assert!(
+                (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                "{q}: {id}: {g} vs {w}"
+            );
+        }
+        let top = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want_top, _) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&top), &want_top, 10, q);
+    }
+    // The English-stemmed body is live after the merge: run matches Running-shoes.
+    let run = reader
+        .search(&SearchRequest::new("body:run", 1_000))
+        .await
+        .unwrap();
+    assert!(run.total > 0, "stemmed body did not match run");
+}
+
+/// A merge refuses segments whose schema tokenizers do not match the persisted analyzer
+/// configuration, so a snapshot cannot silently combine incompatible postings.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_rejects_segments_with_incompatible_analyzers() {
+    let (_dir, index) = new_index().await;
+    let legacy = write_segment(&index, prose_docs("a", 10)).await;
+    let stem = AnalyzerConfig::new("default-v1", "en_stem");
+    let other = write_segment_with(&index, prose_docs("b", 10), &stem).await;
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![legacy.file.clone(), other.file.clone()], &batch(1))
+        .await
+        .unwrap();
+    let err = Merger::new(&index, merge_config())
+        .merge()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m.contains("tokenizer") || m.contains("schema")),
+        "{err}"
+    );
 }

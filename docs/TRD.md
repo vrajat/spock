@@ -84,7 +84,8 @@ src/
     namespace.rs      root URL / namespace / index addressing, delimited listing
     catalog.rs        SpockCatalog: iceberg Catalog impl over root.rs
   format/
-    schema.rs         Tantivy schema, analyzer, document type
+    schema.rs         Tantivy schema, legacy analyzer, document type
+    analysis.rs       Durable per-field analyzer configuration and custom pipelines
     segment.rs        build a segment; Puffin file with segment meta and hotcache
     puffin.rs         Puffin writer (streaming) and footer reader, shared by segment and delete files
     deletes.rs        native Tantivy .del files, *.del.puffin blobs and their delete-file entries
@@ -139,10 +140,23 @@ docs/
   - CLI: `--root <url> --namespace <ns> --index <name>` (env `SPOCK_ROOT`, `SPOCK_NAMESPACE`), or `--index-url <url>` for one index.
   - Library: `Root::open(url)?.namespace(ns)?.index(name)?` → `IndexRef`, which the roles take.
 - **Table:** format v3, unpartitioned. Schema `id`, `title`, `body`, `url` (strings) describes the documents; nothing reads segments through it.
-- **Table properties:** `spock.format=1`, `spock.analyzer=default-v1`, `spock.last-batch-id`.
+- **Table properties:** `spock.format=1`, `spock.analyzer`, `spock.last-batch-id`. `spock.analyzer` is `default-v1` for the legacy profile or `analyzers-v1:<json>` for a versioned analyzer configuration (see Analysis configuration).
 - A reader refuses a `spock.format` other than `1` (`Unsupported`); a missing one means 1. This POC replaces the delete representation without a migration or dual-format compatibility layer.
 - **Snapshot summary:** `spock.batch-id`, `spock.upserts`, `spock.deletes`, `spock.segments`, and the standard totals `added-data-files` (segments this snapshot adds), `total-records` (docs in the live data files, deleted ones included) and `total-delete-files` (live native delete entries).
 - **Manifest lists carry no dead manifests:** a snapshot's list leaves out a manifest with no live (Added or Existing) entry. A Replace or reclaim that would rewrite a manifest into all-Deleted entries writes none, and a delete manifest that loses its last native delete entry is dropped the same way. Old snapshots keep their own lists, so expire and gc reachability are unchanged.
+
+### Analysis configuration (`format/analysis.rs`)
+
+`spock.analyzer` records the index's analysis durably:
+
+- `default-v1` is the legacy profile on both fields: `SimpleTokenizer`, `RemoveLongFilter::limit(41)` (keeps tokens up to 40 bytes inclusive) and `LowerCaser`, registered as `spock_default`. Existing indexes keep this exact value and behaviour, including BM25 scores.
+- `analyzers-v1:<json>` is the canonical JSON of `AnalyzerConfig`: a `BTreeMap` of named custom definitions and the analyzer name selected for `title` and for `body`. Deterministic map ordering makes the encoding canonical; unknown versions and malformed or invalid configurations are rejected early with `Invalid` naming `spock.analyzer`.
+- Built-in analyzer names available without definitions: `default-v1`, and Tantivy's registered `default`, `raw`, `whitespace` and `en_stem`. `default` and `en_stem` match Tantivy exactly (their `RemoveLongFilter::limit(40)` drops a 40-byte token, unlike `default-v1`).
+- A custom analyzer is `{"tokenizer": ..., "filters": [...]}`. Tokenizers: `simple` (`SimpleTokenizer`), `whitespace` (`WhitespaceTokenizer`), `raw` (`RawTokenizer`), `regex` (`RegexTokenizer` with a `pattern`), and `ngram` (`NgramTokenizer` with `min_gram`, `max_gram`, `prefix_only`). Ordered filters: `lowercase` (`LowerCaser`), `remove_long` (`RemoveLongFilter::limit(limit)`), `ascii_folding` (`AsciiFoldingFilter`), `stop_words` (a language list from `StopWordFilter::new`), `stop_words_list` (explicit words), `stem` (`Stemmer` for a language), `alpha_num_only` (`AlphaNumOnlyFilter`) and `split_compound_words` (`SplitCompoundWords` with a dictionary). JSON example: `{"title":"default-v1","body":"english","analyzers":{"english":{"tokenizer":{"type":"simple"},"filters":[{"type":"lowercase"},{"type":"stop_words","language":"english"},{"type":"stem","language":"english"}]}}}`.
+- Feature gates: stemming and `en_stem` need Tantivy's `stemmer` feature; language stop-word lists need Tantivy's `stopwords` feature. `Cargo.toml` depends on Tantivy with default features enabled (both included). Languages without a Tantivy stop-word list are rejected by validation.
+- Construction validates before anything is written or opened: unknown analyzer names, custom names shadowing a preset, names outside `[a-z0-9_-]{1,64}`, invalid regexes, n-gram bounds (`min_gram >= 1`, `min_gram <= max_gram`), `remove_long` limit 0, empty stop-word lists or dictionaries and unsupported stop-word languages fail with `Invalid`. Custom definition names and presets are registered under `spock:<name>` (the legacy profile stays `spock_default`); every open and build site registers all configured analyzers before parsing, writing or token counting.
+- `_id` and `attrs` keep tokenizer `raw` and `Basic` indexing with no fieldnorms, so exact ids and attribute filters never use a text analyzer. The schema check also verifies those tokenizers.
+- **Immutability and reindexing:** index-time analysis is fixed per index. Changing it requires creating a new index with the desired `--title-analyzer`/`--body-analyzer`/`--analyzer-config` (or library `AnalyzerConfig`) and loading/replaying the corpus into it, then switching readers; a snapshot never mixes postings from two configurations. `Writer::create_index_with` returns `AlreadyExists` for the same configuration and rejects a different one on an existing index. Reading and merging validate every segment meta's schema tokenizers against the persisted configuration, and merge validates all picked heads before downloading, so an altered property or a segment built with another analyzer is refused instead of silently combined. Snapshots of one index all share its immutable analysis.
 
 ### Segment file (`*.seg.puffin`)
 
@@ -222,7 +236,7 @@ Memory (FR10, G12): the id map, the index heap, and merge buffers, plus the reso
 ## Reader (`reader.rs`, `index/`, `query/`)
 
 **Open a view** of the head or of a snapshot id. Each operation pins one view for its whole run: a CLI run, a library `Reader::open`, or one server refresh.
-1. Round 1: GET `root.json`. Round 2: GET the metadata it names. The table must have `spock.analyzer = default-v1`; another value or none is `Invalid`.
+1. Round 1: GET `root.json`. Round 2: GET the metadata it names. The table's `spock.analyzer` must be `default-v1` or a valid `analyzers-v1:<json>` configuration; another value or none is `Invalid` (see Analysis configuration).
 2. Round 3: the manifest list. Round 4: the manifests, in parallel. Read the manifest entries directly, not through `plan_files`, because `FileScanTask` drops `split_offsets` → segment path, size, suffix start, native delete range.
 3. Round 5: a range GET per segment from `split_offsets[0]` to the end (`first_read` bytes when absent), and a range GET per native `.del` blob, all in parallel. Cache the immutable delete bytes; do not construct an alive set while opening the reader.
 4. `SnapshotDirectory`:
@@ -298,7 +312,7 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 
 **Implementation notes:**
 - Merge: rounds of at most 10 within `heap_mib`; the merged doc count must equal the sum of `max_doc` minus deleted docs; with deletes, the token totals are made exact (below). `Stale` deletes the uploaded merged segment first; at most 5 attempts and 32 commits per attempt; any other error leaves the upload to gc.
-- Merge token totals (`maintainer::tokens`): when Tantivy merges segments with deleted docs it estimates each field's token total from quantized fieldnorms, which biases BM25's average field length. spock replaces the estimate: before the first round, for each input segment, the exact live total of `title` and `body` is the segment's stored total (exact when the segment itself was built without estimation) minus the tokens of its deleted docs, counted by running the analyzer over the stored `_source` of each deleted doc (work proportional to the deletes, not the segment). After a merge that dropped deleted docs, the 8-byte total that opens each field's section of the merged `.idx` file is overwritten with the sum over the merged inputs, and the file's footer checksum is rewritten (temp file and rename). Later rounds, which have no deletes, then sum exact stored totals. A segment merged by an older version keeps its estimate (it is stored in the segment), and no format change is needed: the totals are where Tantivy always put them. Merges without deletes are untouched.
+- Merge token totals (`maintainer::tokens`): when Tantivy merges segments with deleted docs it estimates each field's token total from quantized fieldnorms, which biases BM25's average field length. spock replaces the estimate: before the first round, for each input segment, the exact live total of `title` and `body` is the segment's stored total (exact when the segment itself was built without estimation) minus the tokens of its deleted docs, counted by running the analyzer over the stored `_source` of each deleted doc (work proportional to the deletes, not the segment). Each field is re-analyzed with the analyzer the persisted configuration assigns to it, not one shared analyzer. After a merge that dropped deleted docs, the 8-byte total that opens each field's section of the merged `.idx` file is overwritten with the sum over the merged inputs, and the file's footer checksum is rewritten (temp file and rename). Later rounds, which have no deletes, then sum exact stored totals. A segment merged by an older version keeps its estimate (it is stored in the segment), and no format change is needed: the totals are where Tantivy always put them. Merges without deletes are untouched.
 - Expire: when nothing expires the commit has no updates; `SpockCatalog::update` checks the requirements and returns the base table without writing a metadata file or moving the root. The crate caps the metadata log at `write.metadata.previous-versions-max` (default 100); files that drop off the log leave `reach` and are deleted.
 - Gc: last-modified comes from the LIST entry (`Store::list`) when the store returns it, else from a HEAD on the unreachable key; a key with neither is kept. On S3, Last-Modified of a multipart object is the time the upload completes, not when it started, and has one-second resolution. `grace` must exceed the longest time from any writer's or merge's upload to its commit: a segment uploaded but not yet committed looks unreachable.
 
@@ -319,9 +333,9 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | Field | Options | Filled from |
 |---|---|---|
 | `_id` | `STRING \| STORED` | `id` |
-| `title` | `TEXT`, analyzer `spock_default` (simple, lower case, ≤ 40-byte tokens; not Tantivy's built-in `default`, which drops 40-byte tokens), positions on | `title` |
-| `body` | `TEXT`, same analyzer | `body` |
-| `attrs` | JSON, tokenizer `raw`, `Basic` | `url` and every `fields` key |
+| `title` | `TEXT`, configured analyzer (default legacy `spock_default`: simple, lower case, ≤ 40-byte tokens; not Tantivy's built-in `default`, which drops 40-byte tokens), positions on | `title` |
+| `body` | `TEXT`, configured analyzer (may differ from `title`) | `body` |
+| `attrs` | JSON, tokenizer `raw`, `Basic`, no fieldnorms (exact) | `url` and every `fields` key |
 | `_source` | `STORED` | The document as JSON |
 
 **`query/opensearch.rs`:** OpenSearch request → Tantivy `Query`. Used by the server, the CLI (`query --dsl`) and the library.
@@ -365,12 +379,12 @@ The reader counts rounds with `Counters::count_rounds(n, step)`; a step served w
 | CLI (`spock`) | Library |
 |---|---|
 | `ls [--namespace <ns>]` | `Root::namespaces()`, `Namespace::indexes()` |
-| `create` | `Writer::create_index(&IndexRef)` |
-| `load --batch <file> --batch-id <n> [--force]` | `Writer::new(&IndexRef, WriterConfig).load(batch)` |
+| `create [--title-analyzer <name>] [--body-analyzer <name>] [--analyzer-config <file>]` | `Writer::create_index(&IndexRef)` (legacy) or `Writer::create_index_with(&IndexRef, &AnalyzerConfig)` |
+| `load --batch <file> --batch-id <n> [--force]` | `Writer::new(&IndexRef, WriterConfig).load(batch)`; the report includes the persisted analyzer configuration |
 | `query (<q> [--filter k=v]… [--k n] \| --dsl <file>) [--snapshot <id>]` | `Reader::open(&IndexRef, ReaderConfig)?.search(req)`, or `.search_dsl(&Request)` |
 | `get <id>` | `Reader::get(id)` |
 | `merge`, `expire`, `gc` | `Merger::new(&IndexRef, MergeConfig).merge()`, `maintainer::expire(&IndexRef, &ExpireConfig)`, `maintainer::gc(&IndexRef, &GcConfig)` |
-| `info` | `maintainer::info(&IndexRef)`: snapshots, segments, deleted ratio, bytes by kind over `reach` |
+| `info` | `maintainer::info(&IndexRef)`: snapshots, segments, deleted ratio, bytes by kind over `reach`, and the analyzer configuration |
 | `serve [--listen <addr>] [--refresh-ms n] [--cache-mib n] [--cache-dir <dir>] [--cache-disk-mib n] [--cache-metadata-mib n] [--cache-metadata-disk-mib n] [--first-read n]` (feature `server`) | `server::router_with(Namespace, ServerConfig)`; listens on 127.0.0.1:9200 by default; needs `--root` and `--namespace`, no index |
 
 Every command takes `--root`, `--namespace` and `--index`, or `--index-url`. `--index` and `--index-url` exclude each other. `ls` lists the namespaces when no namespace is given, else the namespace's indexes. Exit codes: 0 success, 1 error, 2 bad arguments, 3 lost race. `query --dsl` (`-` is stdin) excludes the positional query, `--filter` and `--k`, prints the `_search` response JSON, and exits 2 when the file is not a valid request (`parsing_exception`, or a bad `from`/`size`).

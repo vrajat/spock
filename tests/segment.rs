@@ -104,7 +104,14 @@ fn build_and_write(
     n: usize,
     heap_mib: usize,
 ) -> (BuiltSegment, u64, Store) {
-    let seg = segment::build_segment(docs(n), &BuildConfig { heap_mib }).unwrap();
+    let seg = segment::build_segment(
+        docs(n),
+        &BuildConfig {
+            heap_mib,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap();
     let store = store(dir);
     let file = rt
         .block_on(segment::write_segment(&store, KEY, &seg))
@@ -247,7 +254,14 @@ fn segment_head_rejects_a_damaged_footer() {
 #[test]
 fn only_text_fields_have_fieldnorms() {
     let _g = serial();
-    let seg = segment::build_segment(docs(200), &BuildConfig { heap_mib: 46 }).unwrap();
+    let seg = segment::build_segment(
+        docs(200),
+        &BuildConfig {
+            heap_mib: 46,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap();
     let index = Index::open_in_dir(seg.path()).unwrap();
     let s = SpockSchema::new();
     let reader = index.reader().unwrap().searcher();
@@ -365,7 +379,14 @@ fn build_heap_bounded_for_long_docs() {
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
     let started = std::time::Instant::now();
-    let seg = segment::build_segment(docs_with(1_500, 5_000), &BuildConfig { heap_mib }).unwrap();
+    let seg = segment::build_segment(
+        docs_with(1_500, 5_000),
+        &BuildConfig {
+            heap_mib,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap();
     let peak = PEAK.load(Ordering::Relaxed) - base;
     eprintln!(
         "1,500 long docs: {} flushed segments, peak heap {:.1} MiB for heap_mib {heap_mib}, {:.1} s",
@@ -388,21 +409,42 @@ fn build_heap_bounded_for_long_docs() {
 #[test]
 fn heap_below_the_minimum_is_an_error() {
     let _g = serial();
-    let err = segment::build_segment(docs(10), &BuildConfig { heap_mib: 45 }).unwrap_err();
+    let err = segment::build_segment(
+        docs(10),
+        &BuildConfig {
+            heap_mib: 45,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap_err();
     assert!(matches!(err, spock::Error::Invalid(_)), "{err:?}");
 }
 
 #[test]
 fn empty_build_is_an_error() {
     let _g = serial();
-    let err = segment::build_segment(docs(0), &BuildConfig { heap_mib: 46 }).unwrap_err();
+    let err = segment::build_segment(
+        docs(0),
+        &BuildConfig {
+            heap_mib: 46,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap_err();
     assert!(matches!(err, spock::Error::Invalid(_)), "{err:?}");
 }
 
 #[test]
 fn index_meta_json_opens_as_tantivy_meta() {
     let _g = serial();
-    let seg = segment::build_segment(docs(10), &BuildConfig { heap_mib: 46 }).unwrap();
+    let seg = segment::build_segment(
+        docs(10),
+        &BuildConfig {
+            heap_mib: 46,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap();
     let json = SegmentMeta::index_meta_json(&[&seg.meta]).unwrap();
     std::fs::write(seg.path().join("meta.json"), json).unwrap();
     let index = Index::open_in_dir(seg.path()).unwrap();
@@ -524,4 +566,46 @@ impl Directory for PuffinSegmentDir {
     fn watch(&self, _: WatchCallback) -> tantivy::Result<WatchHandle> {
         Ok(WatchHandle::empty())
     }
+}
+
+/// A segment built with configured analyzers records their tokenizer names in its meta schema
+/// and reopens with the same per-field analyzers registered.
+#[test]
+fn configured_segment_records_and_reopens_analyzers() {
+    let _g = serial();
+    let cfg = spock::format::analysis::AnalyzerConfig::new("default-v1", "en_stem");
+    cfg.validate().unwrap();
+    let built = segment::build_segment(
+        docs(20),
+        &BuildConfig {
+            heap_mib: 46,
+            analyzers: cfg.clone(),
+        },
+    )
+    .unwrap();
+    let fields = SpockSchema::with_analyzers(&cfg);
+    schema::check_schema_json(&built.meta.schema, &fields, &cfg).unwrap();
+    let meta = built.meta.schema.to_string();
+    assert!(meta.contains("spock_default"), "{meta}");
+    assert!(meta.contains("spock:en_stem"), "{meta}");
+
+    let index = Index::open_in_dir(built.path()).unwrap();
+    cfg.register(&index).unwrap();
+    schema::check_schema(&index.schema(), &fields, &cfg).unwrap();
+    let s = &fields;
+    let tokens = |mut analyzer: tantivy::tokenizer::TextAnalyzer, text: &str| {
+        let mut out = vec![];
+        analyzer
+            .token_stream(text)
+            .process(&mut |tok| out.push(tok.text.clone()));
+        out
+    };
+    assert_eq!(
+        tokens(index.tokenizer_for_field(s.title).unwrap(), "Running-shoes"),
+        ["running", "shoes"]
+    );
+    assert_eq!(
+        tokens(index.tokenizer_for_field(s.body).unwrap(), "Running-shoes"),
+        ["run", "shoe"]
+    );
 }

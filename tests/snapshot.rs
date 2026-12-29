@@ -66,7 +66,14 @@ fn rewrite_delete_body(bytes: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u
 
 /// Builds and writes a real segment of `n` docs; returns its data file entry.
 async fn segment(index: &IndexRef, name: &str, n: usize) -> DataFile {
-    let built = segment::build_segment(docs(name, n), &BuildConfig { heap_mib: 46 }).unwrap();
+    let built = segment::build_segment(
+        docs(name, n),
+        &BuildConfig {
+            heap_mib: 46,
+            ..BuildConfig::default()
+        },
+    )
+    .unwrap();
     let key = format!("{}data/{}.seg.puffin", index.prefix(), uuid::Uuid::new_v4());
     let file = segment::write_segment(index.store(), &key, &built)
         .await

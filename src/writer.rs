@@ -16,9 +16,8 @@ use roaring::RoaringTreemap;
 use tokio::sync::Notify;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
-use crate::format::schema::{
-    ANALYZER_PROPERTY, ANALYZER_VERSION, Doc, FORMAT_PROPERTY, FORMAT_VERSION,
-};
+use crate::format::analysis::AnalyzerConfig;
+use crate::format::schema::{ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION};
 use crate::format::segment::{self, BuildConfig};
 use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
 use crate::ingest::plan::{OpKind, Plan};
@@ -179,6 +178,8 @@ pub struct LoadReport {
     pub segment: Option<String>,
     /// Commit attempts: 1 plus the rebases.
     pub attempts: u32,
+    /// The index's persisted analyzer configuration.
+    pub analyzer: AnalyzerConfig,
 }
 
 /// A segment built and uploaded once, reused by every commit attempt.
@@ -204,13 +205,40 @@ impl Writer {
         }
     }
 
-    /// Creates an empty index with `spock.format=1` and `spock.analyzer=default-v1`.
-    /// `AlreadyExists` if it exists.
+    /// Creates an empty index with `spock.format=1` and the legacy
+    /// `spock.analyzer=default-v1`. `AlreadyExists` if an index with the same configuration
+    /// exists; `Invalid` if an existing index has a different analyzer configuration, because
+    /// index-time analysis is immutable and changing it requires a new index.
     pub async fn create_index(index: &IndexRef) -> Result<()> {
-        if index.root_file().read().await?.is_some() {
-            return Err(Error::AlreadyExists(index.url()));
-        }
+        Self::create_index_with(index, &AnalyzerConfig::legacy()).await
+    }
+
+    /// Creates an empty index with `spock.format=1` and `analyzers` persisted in the
+    /// `spock.analyzer` property. The configuration is validated before anything is written.
+    /// An existing index with the same configuration is `AlreadyExists`; a different one is
+    /// `Invalid` (analysis is immutable per index).
+    pub async fn create_index_with(index: &IndexRef, analyzers: &AnalyzerConfig) -> Result<()> {
+        let property = analyzers.property_value()?;
         let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        if index.root_file().read().await?.is_some() {
+            let (_, table) = catalog.head(index).await?;
+            let existing = AnalyzerConfig::from_property(
+                table
+                    .metadata()
+                    .properties()
+                    .get(ANALYZER_PROPERTY)
+                    .map(String::as_str),
+            );
+            return match existing {
+                Ok(existing) if &existing == analyzers => Err(Error::AlreadyExists(index.url())),
+                Ok(_) => Err(Error::Invalid(format!(
+                    "{}: {ANALYZER_PROPERTY} is already set to a different analyzer configuration; \
+                     index-time analysis is immutable, create a new index to change it",
+                    index.url()
+                ))),
+                Err(e) => Err(e),
+            };
+        }
         let field =
             |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::String));
         let schema = Schema::builder()
@@ -226,7 +254,7 @@ impl Writer {
             .schema(schema)
             .properties(HashMap::from([
                 (FORMAT_PROPERTY.to_string(), FORMAT_VERSION.to_string()),
-                (ANALYZER_PROPERTY.to_string(), ANALYZER_VERSION.to_string()),
+                (ANALYZER_PROPERTY.to_string(), property),
             ]))
             .build();
         catalog
@@ -268,8 +296,19 @@ impl Writer {
 
         let mut uploaded: Option<Uploaded> = None;
         let mut built = false;
+        let mut analyzers: Option<AnalyzerConfig> = None;
         for attempt in 1..=self.config.max_attempts {
             let (builder, view) = self.base(batch_id, attempt == 1).await?;
+            if analyzers.is_none() {
+                analyzers = Some(AnalyzerConfig::from_property(
+                    builder
+                        .table()
+                        .metadata()
+                        .properties()
+                        .get(ANALYZER_PROPERTY)
+                        .map(String::as_str),
+                )?);
+            }
             if attempt == 1 {
                 self.hit(Step::Head).await?;
             }
@@ -279,7 +318,8 @@ impl Writer {
             }
             if !built {
                 if plan.ids(OpKind::Upsert).next().is_some() {
-                    let seg = self.build(path, &plan).await?;
+                    let analyzer_config = analyzers.as_ref().expect("set above").clone();
+                    let seg = self.build(path, &plan, &analyzer_config).await?;
                     self.hit(Step::Build).await?;
                     uploaded = Some(self.upload(seg).await?);
                     self.hit(Step::Upload).await?;
@@ -328,6 +368,7 @@ impl Writer {
                 replaced,
                 segment: uploaded.as_ref().map(|u| u.url.clone()),
                 attempts: attempt,
+                analyzer: analyzers.clone().expect("set above"),
             });
         }
         Err(Error::Conflict)
@@ -389,10 +430,16 @@ impl Writer {
     }
 
     /// Pass 2: the last upsert of each id, built into one segment on a blocking thread.
-    async fn build(&self, path: &Path, plan: &Arc<Plan>) -> Result<segment::BuiltSegment> {
+    async fn build(
+        &self,
+        path: &Path,
+        plan: &Arc<Plan>,
+        analyzers: &AnalyzerConfig,
+    ) -> Result<segment::BuiltSegment> {
         let (path, options, plan) = (path.to_path_buf(), self.options(), plan.clone());
         let config = BuildConfig {
             heap_mib: self.config.heap_mib,
+            analyzers: analyzers.clone(),
         };
         tokio::task::spawn_blocking(move || {
             let docs =

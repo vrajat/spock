@@ -61,7 +61,7 @@ Every task is done when, besides its own checks:
   - deleted docs never appear;
   - a view pinned to an old snapshot is unchanged by later commits.
 - **Deferred note:** a metadata or segment file that the root or a manifest references but that is missing is `Unexpected`, not `TableNotFound`.
-- **Deferred from P1.2:** register `spock_default` on every index open and check `spock.analyzer`; attribute filter terms use the stored value's type (string, i64, u64, f64, bool).
+- **Deferred from P1.2:** register `spock_default` on every index open and check `spock.analyzer` (extended to versioned per-field analyzer configs in #15); attribute filter terms use the stored value's type (string, i64, u64, f64, bool).
 - **Deferred from P1.3:** `SegmentHead::read` checks the footer magic and that every blob range lies inside the file size.
 
 ### P1.6 Writer
@@ -202,3 +202,8 @@ Every task is done when, besides its own checks:
 - **Files:** `website/docs/{index,cost,scale,how-it-works,benchmarks,opensearch}.md`, `website/docs/stylesheets/extra.css`, `website/zensical.toml` (nav, markdown extensions), `website/scripts/`, `website/data/`, `website/snippets/`, `website/README.md`.
 - **Done when:** `uvx zensical build --clean` reports no issues and every number traces to a phase JSON file.
 - **Open:** the S3 run of W1M is complete and on the site (segments, parity, race, storage, real-S3 tests 4/4). Pending: PMC (G12 and PMC columns), the N-concurrent-readers experiment, and G5 warm on local disk.
+
+### #15 Configurable Tantivy analyzers per text field
+- **Does:** versioned per-field analyzer configuration in `spock.analyzer` (`default-v1` or `analyzers-v1:<json>`), built-in presets (`default-v1`, `default`, `raw`, `whitespace`, `en_stem`) and ordered custom Tantivy pipelines (simple/whitespace/raw/regex/ngram tokenizers; lowercase, remove-long, ASCII folding, stop words, language stemming, alphanumeric-only, compound split), validation at create/open/merge, analyzer-driven segment build, reader refresh, merge, deleted-doc token accounting, CLI create flags and load report, and `spock info` reporting; immutable index analysis with schema-tokenizer checks so incompatible postings cannot be combined.
+- **Files:** `src/format/{analysis,schema,segment}.rs`, `src/{writer,reader}.rs`, `src/maintainer/{info,merge,tokens}.rs`, `src/bin/spock.rs`, `tests/{common/mod,writer,reader,merge,segment}.rs`, `docs/{PRD,TRD}.md`.
+- **Done when:** `make check` passes; CLI creates a per-field `en_stem` index where `Running-shoes` matches `run`, while a default-v1 index keeps `spock.analyzer=default-v1` and the 40-byte boundary and query behaviour unchanged; configured English-stemmed/different-analyzer fields match local Tantivy across append, reopen, refresh and merge with deletes including BM25 parity after merge.

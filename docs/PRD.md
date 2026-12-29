@@ -114,7 +114,7 @@ Targets are what we expect to reach. The bench report records the real values. A
   - Namespaces and indexes can be listed.
   - Names match `[a-z0-9_-]{1,64}`.
 - FR2. A document has a string `id`, the full-text fields `title` and `body`, an optional `url`, and optional flat `fields` (string, number or bool) used as exact-match attributes.
-- FR3. One analyzer: simple tokenizer, lower case, tokens over 40 bytes dropped. Positions are recorded, so phrase queries work.
+- FR3. Configurable analysis per text field: `title` and `body` each select a named analyzer. The default and legacy profile `default-v1` is the simple tokenizer, lower case and tokens over 40 bytes dropped; positions are recorded, so phrase queries work. Built-in presets also expose Tantivy's `default`, `raw`, `whitespace` and `en_stem`, and custom ordered pipelines combine Tantivy's simple, whitespace, raw, regex and n-gram tokenizers with lowercasing, length filtering, ASCII folding, stop-word removal (language lists or explicit words), language stemming, alphanumeric filtering and compound splitting. Each index persists its versioned analyzer definitions and field assignments; index-time analysis is immutable per index, so changing it requires a new index and reindexing. `_id` and attributes keep exact match with the raw tokenizer.
 
 ### Writer
 

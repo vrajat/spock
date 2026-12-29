@@ -6,11 +6,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use common::{
-    Fixture, QUERIES, Reference, assert_same_ranking, batch, doc, new_index, new_index_with,
-    scored, write_segment,
+    Fixture, PROSE_QUERIES, QUERIES, Reference, assert_same_ranking, batch, doc, new_index,
+    new_index_analyzers, new_index_with, prose_docs, scored, stem_config, write_segment,
+    write_segment_with,
 };
 use iceberg::ErrorKind;
 use spock::Error;
+use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::{Attr, Doc};
 use spock::query::search::{Filter, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
@@ -536,4 +538,202 @@ async fn top_hits_without_the_count_match_the_counted_search() {
         );
         assert!(t.warm_ms >= 0.0 && t.collect_ms >= 0.0 && t.fetch_ms >= 0.0);
     }
+}
+
+/// A configured index matches local Tantivy across segments with deletes, reopens, refreshes
+/// with a new configured segment, and rejects a segment built with a different analyzer.
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_analyzers_match_tantivy_across_open_refresh_and_append() {
+    let cfg = stem_config();
+    let f = Fixture::build_with(&[120, 80], Some(7), &cfg, prose_docs).await;
+    let reference = Reference::with_analyzers(&f.all_docs(), &f.deleted, &cfg);
+    let live = Reference::with_analyzers(&f.live_docs(), &HashSet::new(), &cfg);
+
+    let reader = open(&f).await;
+    assert_eq!(reader.view().segment_count(), 2);
+    for q in PROSE_QUERIES {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: total");
+
+        let all = reader.search(&SearchRequest::new(q, 1_000)).await.unwrap();
+        let ids: HashSet<_> = all.hits.iter().map(|h| h.id.clone()).collect();
+        assert!(ids.is_disjoint(&f.deleted), "{q}: returned a deleted doc");
+        let (live_hits, live_total) = live.search(q, 1_000);
+        assert_eq!(all.total as usize, live_total, "{q}: live matches");
+        let live_ids: HashSet<_> = live_hits.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, live_ids, "{q}: live ids");
+    }
+
+    // Reopen the same snapshot in a fresh reader: the persisted config reconstructs the
+    // per-field analyzers and gives the same ranking.
+    let reopened = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    for q in PROSE_QUERIES {
+        let a = scored(&reader.search(&SearchRequest::new(q, 50)).await.unwrap());
+        let b = scored(&reopened.search(&SearchRequest::new(q, 50)).await.unwrap());
+        assert_eq!(a, b, "{q}: reopen changed results");
+    }
+
+    // Append a configured segment, then refresh the existing reader.
+    let pinned = reader.view();
+    let extra_docs = prose_docs("late", 40);
+    let extra = write_segment_with(&f.index, extra_docs.clone(), &cfg).await;
+    let b = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
+    let table = b
+        .append(vec![extra.file.clone()], &batch(10))
+        .await
+        .unwrap();
+    let _ = table;
+    assert_eq!(pinned.num_docs() as usize, f.live_docs().len());
+    assert!(reader.refresh().await.unwrap());
+    assert!(!reader.refresh().await.unwrap());
+    let now = reader.view();
+    assert_eq!(now.segment_count(), 3);
+    assert_eq!(
+        now.num_docs() as usize,
+        f.live_docs().len() + extra_docs.len()
+    );
+
+    // A view pinned to the pre-append snapshot reconstructs the configured analyzers too.
+    let before = reader.view_at(pinned.snapshot_id().unwrap()).await.unwrap();
+    assert_eq!(before.segment_count(), 2);
+    let before_searcher = before.searcher().unwrap();
+    for q in PROSE_QUERIES {
+        let got = before_searcher
+            .search(&SearchRequest::new(q, 10))
+            .await
+            .unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: view_at total");
+    }
+
+    let all_docs: Vec<&Doc> = f.all_docs().into_iter().chain(&extra_docs).collect();
+    let after = Reference::with_analyzers(&all_docs, &f.deleted, &cfg);
+    for q in PROSE_QUERIES {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = after.search(q, 1_000);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}: total after refresh");
+    }
+}
+
+/// `en_stem` on `body` and the legacy analyzer on `title` match local Tantivy, and the fields
+/// answer differently: `run` matches the stemmed body, not `Running-shoes` in the legacy title.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_field_analyzers_stem_only_the_selected_field() {
+    let cfg = AnalyzerConfig::new("default-v1", "en_stem");
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index_analyzers(&dir, &cfg).await;
+    let docs = vec![
+        Doc {
+            id: "stem".into(),
+            title: "Running-shoes".into(),
+            body: "Running-shoes are made for running".into(),
+            url: None,
+            fields: Default::default(),
+        },
+        Doc {
+            id: "other".into(),
+            title: "Unrelated".into(),
+            body: "nothing here".into(),
+            url: None,
+            fields: Default::default(),
+        },
+    ];
+    let seg = write_segment_with(&index, docs.clone(), &cfg).await;
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg.file.clone()], &batch(1))
+        .await
+        .unwrap();
+
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let refs: Vec<&Doc> = docs.iter().collect();
+    let reference = Reference::with_analyzers(&refs, &HashSet::new(), &cfg);
+    for q in [
+        "body:run",
+        "title:run",
+        "run",
+        "body:running",
+        "title:running",
+    ] {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 10);
+        assert_same_ranking(&scored(&got), &want, 10, q);
+        assert_eq!(got.total as usize, total, "{q}");
+    }
+    let body = reader
+        .search(&SearchRequest::new("body:run", 10))
+        .await
+        .unwrap();
+    assert_eq!(body.hits.len(), 1, "stemmed body matches run");
+    assert_eq!(body.hits[0].id, "stem");
+    let title = reader
+        .search(&SearchRequest::new("title:run", 10))
+        .await
+        .unwrap();
+    assert_eq!(title.total, 0, "legacy title keeps running");
+}
+
+/// A reader rejects an unknown analyzer configuration version and a segment whose schema
+/// tokenizers do not match the persisted configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn incompatible_analyzer_property_and_segments_are_rejected() {
+    for value in [
+        "default-v2",
+        "analyzers-v2:{}",
+        "analyzers-v1:{broken",
+        "analyzers-v1:{\"title\":\"missing\",\"body\":\"default-v1\"}",
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (_catalog, index) = new_index_with(
+            &dir,
+            [("spock.analyzer".to_string(), value.to_string())].into(),
+        )
+        .await;
+        let err = Reader::open(&index, ReaderConfig::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("spock.analyzer")),
+            "{value}: {err}"
+        );
+    }
+
+    // A segment built with `en_stem` cannot silently combine with a default-v1 index property.
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index(&dir).await;
+    let bad = AnalyzerConfig::new("default-v1", "en_stem");
+    let seg = write_segment_with(
+        &index,
+        vec![Doc {
+            id: "x".into(),
+            title: "Running-shoes".into(),
+            body: "running".into(),
+            url: None,
+            fields: Default::default(),
+        }],
+        &bad,
+    )
+    .await;
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg.file.clone()], &batch(1))
+        .await
+        .unwrap();
+    let err = Reader::open(&index, ReaderConfig::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m.contains("tokenizer")),
+        "{err}"
+    );
 }

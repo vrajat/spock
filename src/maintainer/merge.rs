@@ -12,8 +12,9 @@ use tantivy::indexer::NoMergePolicy;
 use tokio::io::AsyncWriteExt;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
+use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes;
-use crate::format::schema;
+use crate::format::schema::{self, ANALYZER_PROPERTY, SpockSchema};
 use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
@@ -109,6 +110,14 @@ impl Merger {
         arena_bytes(self.config.heap_mib)?;
         for attempt in 1..=self.config.max_attempts {
             let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+            let analyzers = AnalyzerConfig::from_property(
+                builder
+                    .table()
+                    .metadata()
+                    .properties()
+                    .get(ANALYZER_PROPERTY)
+                    .map(String::as_str),
+            )?;
             let Some(picked) = self.pick(&builder).await? else {
                 return Ok(MergeReport {
                     attempts: attempt,
@@ -130,7 +139,7 @@ impl Merger {
                     Err(e) => return Err(e),
                 }
             }
-            let (built, dropped) = self.build(&picked).await?;
+            let (built, dropped) = self.build(&picked, &analyzers).await?;
             let store = self.index.store();
             let key = format!(
                 "{}data/{}.seg.puffin",
@@ -254,7 +263,15 @@ impl Merger {
 
     /// Downloads the picked segments with their `.del` files, merges them, and returns the
     /// merged segment and the number of deleted docs it dropped.
-    async fn build(&self, picked: &Picked) -> Result<(segment::BuiltSegment, u64)> {
+    async fn build(
+        &self,
+        picked: &Picked,
+        analyzers: &AnalyzerConfig,
+    ) -> Result<(segment::BuiltSegment, u64)> {
+        let fields = SpockSchema::with_analyzers(analyzers);
+        for head in &picked.heads {
+            schema::check_schema_json(&head.meta.schema, &fields, analyzers)?;
+        }
         let dir = match &self.config.temp_dir {
             Some(parent) => tempfile::TempDir::new_in(parent)?,
             None => tempfile::TempDir::new()?,
@@ -303,13 +320,16 @@ impl Merger {
         tokio::fs::write(dir.path().join("meta.json"), serde_json::to_vec(&meta)?).await?;
 
         let heap_mib = self.config.heap_mib;
+        let analyzers = analyzers.clone();
         let expected = listed
             .iter()
             .map(|(m, c)| u64::from(m.max_doc) - u64::from(*c))
             .sum::<u64>();
-        let built = tokio::task::spawn_blocking(move || merge_dir(dir, &with_deletes, heap_mib))
-            .await
-            .map_err(join_error)??;
+        let built = tokio::task::spawn_blocking(move || {
+            merge_dir(dir, &with_deletes, heap_mib, &analyzers)
+        })
+        .await
+        .map_err(join_error)??;
         if u64::from(built.meta.max_doc) != expected {
             return Err(Error::Invalid(format!(
                 "merged segment has {} docs, expected {expected}",
@@ -336,9 +356,12 @@ fn merge_dir(
     dir: tempfile::TempDir,
     with_deletes: &BTreeSet<String>,
     heap_mib: usize,
+    analyzers: &AnalyzerConfig,
 ) -> Result<segment::BuiltSegment> {
     let index = Index::open_in_dir(dir.path())?;
-    schema::register_analyzer(&index);
+    analyzers.register(&index)?;
+    let fields = SpockSchema::with_analyzers(analyzers);
+    schema::check_schema(&index.schema(), &fields, analyzers)?;
     let mut writer =
         index.writer_with_num_threads::<tantivy::TantivyDocument>(1, arena_bytes(heap_mib)?)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
@@ -348,7 +371,7 @@ fn merge_dir(
     let exact = if with_deletes.is_empty() {
         None
     } else {
-        Some(tokens::live_totals(&index)?)
+        Some(tokens::live_totals(&index, analyzers)?)
     };
     let mut first = true;
     while ids.len() > 1 || (first && !with_deletes.is_empty()) {
@@ -379,7 +402,7 @@ fn merge_dir(
         ids = index.searchable_segment_ids()?;
     }
     writer.wait_merging_threads()?;
-    segment::finish_segment(dir, &index, flushed)
+    segment::finish_segment(dir, &index, flushed, analyzers)
 }
 
 fn join_error(e: tokio::task::JoinError) -> Error {
