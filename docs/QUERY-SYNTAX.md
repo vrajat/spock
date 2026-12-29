@@ -52,8 +52,14 @@ a message naming the syntax, before any store read:
 | `field:/pattern/` regex | `allow_regexes` is off by default (parse error from Tantivy). When enabled, the query parses into `RegexQuery`, whose term-dictionary automaton expansion cannot be warmed through the public async API; execution is rejected |
 | Fuzzed field terms (`--fuzzy FIELD=DISTANCE`) | `QueryParser` turns matching literals into `FuzzyTermQuery`; its Levenshtein automaton expansion is not pre-warmable with the public async API, so execution is rejected |
 | Range on `attrs` (JSON) | `RangeQuery` on JSON requires a fast field; `attrs` is not fast |
-| Phrase or phrase-prefix on a JSON field (`attrs.<key>:"a b"`, `attrs.<key>:"a b"*`) | JSON fields index `Basic` postings without positions; rejected with `Error::Unsupported` before warming |
+| Phrase or phrase-prefix on a JSON field (`attrs.<key>:"a b"`, `attrs.<key>:"a b"*`) | Fail-closed rejection with `Error::Unsupported` before warming: phrase semantics on JSON fields are unsupported — with a splitting tokenizer the phrase would only fail at collection (`Basic` postings, no positions), and the prefix form is a parser error even with today's `raw` tokenizer. A quoted multi-word value previously matched exactly under `raw` (one term); for an exact multi-word attribute lookup use `--filter <key>="a b"` or the DSL `term` clause |
 | Single-word wildcard strings (`run*`) | Tantivy's grammar keeps `*` in the unquoted phrase and the analyzer drops it, so left alone `run*` silently matches `run`. Spock rejects unquoted trailing-`*` wildcards with `Error::Invalid`; a quoted single-token phrase prefix such as `"run"*` is parsed as a prefix literal and `QueryParser` rejects it with `PhrasePrefixRequiresAtLeastTwoTerms` (`Error::Invalid`). Only `"two words"*` phrase prefixes expand |
+
+Adjacent policy for sets and ranges: inside an `IN` set or a range bound a trailing star
+tokenizes away and the element matches exactly — `title:IN [w1 w2*]` matches `w2`, and
+`title:[w* TO w9]` treats the bound as `w` (Tantivy parity). Set elements and range bounds
+become fully warmed exact terms, so there is no unwarmed-expansion trap there and no
+rejection applies.
 
 ## Cold-storage warming and resource limits
 

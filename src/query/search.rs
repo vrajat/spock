@@ -490,9 +490,11 @@ impl SnapshotSearcher {
                          object storage"
                     )));
                 }
-                // JSON fields index Basic postings without positions. A multi-token literal
-                // (or a phrase-prefix literal) would make QueryParser build a PhraseQuery or
-                // PhrasePrefixQuery that only fails at collection, so reject it before warm.
+                // JSON fields index Basic postings without positions, so phrase semantics
+                // on them are unsupported. With a splitting tokenizer QueryParser would
+                // build a PhraseQuery or PhrasePrefixQuery that only fails at collection;
+                // the prefix form is a parser error even with today's raw tokenizer.
+                // Reject the literal before warm.
                 let tokens = self.field_tokens(field, &literal.phrase)?;
                 let multiple_words = literal.phrase.split_whitespace().count() >= 2;
                 if literal.prefix || tokens.len() >= 2 || multiple_words {
