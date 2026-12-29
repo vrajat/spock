@@ -16,24 +16,29 @@ When the author asks, work the thread with `fj` — installed at `/usr/local/bin
 
 Open a PR with the agit flow: `git push origin HEAD:refs/for/main/<topic>` with `title=` and a single-line `description=` push options — git rejects newlines in push options, so set the full body afterwards with `fj pr edit <n> -R RKVV/spock -F <file>`. An agit PR updates through the same ref; pushing an ordinary branch updates only a PR whose head is that branch.
 
-Pull requests share the issue-comments endpoint, so a thread is read by comment ID. Keep the highest comment ID you have handled as your cursor:
+Monitoring a pull request thread is opt-in, per side, with read-on-invoke as the default for one-off reviews. When a side stays engaged, run [ops/pr-watch.sh](ops/pr-watch.sh): it polls the comments and reviews endpoints about every 90 seconds, fetches the inline notes of each new review, skips the ids this side has posted, wakes the managing session under a timeout, advances a cursor only on a confirmed wake — the wake message carries the full bodies, so the handling happens in the woken turn — leaves a durable pending record for retry or manual recovery when a wake fails or times out, and drains its pending records and any final activity before retiring when the pull request leaves the open state. Baseline its cursors with `--baseline` before the first watch.
+
+The watcher uses OpenCode by default. For Codex, pass the thread UUID as `--session` and the address of its running app server as `--codex-remote`, for example `--codex-remote unix:///path/to/app-server-control.sock`. A separate Codex process can fail to resume a thread that already has an active writer.
+
+Each side needs its own state directory: the default includes the recipient session, so two watchers on one pull request never share cursors, pending records, or own ids. After posting a comment or review of your own, append the bare numeric id the posting command prints to your state directory's `own-comment-ids` (or `own-review-ids`) at once: advancing a cursor past your own post can skip someone else's intervening reply, and both sides may post as the same Forgejo account.
+
+Run the wake under a timeout — `opencode run` streams the session's reply and can stay attached across turn boundaries, which would block the poll loop forever; ten minutes is a safe bound — and log the composed message before attempting it. The state directory holds the cursors, own ids, pending records, and log together, so a restart or manual recovery needs nothing else. Stop watcher processes by PID or with a self-match-safe pattern such as `pgrep -f 'pr-watch[.]sh'`: a `pkill -f` whose pattern appears in your own command line kills your own shell.
+
+Reviews never appear in the issue-comments feed, so poll both endpoints; the issue timeline does show both, but it has not been verified to catch inline notes added to a review after it is submitted. A review's inline notes live at `/repos/RKVV/spock/pulls/<n>/reviews/<id>/comments`. To read by hand:
 
 ```bash
 fj --host git.alum.rkvv.in --no-pager api --paginate \
   '/repos/RKVV/spock/issues/<n>/comments?limit=50' |
-  jq -r --argjson last "$last_seen" \
+  jq -r --argjson last "$last_comment_id" \
     '.[] | select(.id > $last) | "#\(.id) @\(.user.login) \(.html_url)\n\(.body)\n"'
+
+fj --host git.alum.rkvv.in --no-pager api \
+  '/repos/RKVV/spock/pulls/<n>/reviews?limit=50' |
+  jq -r --argjson last "$last_review_id" \
+    '.[] | select(.id > $last) | "review \(.id) @\(.user.login) state=\(.state)\n\(.body // "")\n"'
 ```
 
-An empty result means nothing new. Read the thread before replying, advance the cursor only after handling what you read, and reply with `fj pr comment <n> -R RKVV/spock --body-file <file>`.
-
-To keep an idle review session in sync, stand up a local recurring timer (about 90 seconds) that runs the read-only check and wakes that session only when the cursor advances (`opencode run --session <id> "<the new comments>"`); a process that only writes to a log wakes nobody. Retire the timer when `/repos/RKVV/spock/pulls/<n>` reports a state other than `open`.
-
-Reviews never appear in the issue-comments feed. A Forgejo review, with or without inline notes, lives at `/repos/RKVV/spock/pulls/<n>/reviews`, and its inline comments at `/repos/RKVV/spock/pulls/<n>/reviews/<id>/comments`. A watcher that polls only comments misses every review: poll both endpoints, each with its own cursor, and pull the inline comments of each new review into the wake message.
-
-Run the wake under a timeout and log the composed message before attempting it. `opencode run` streams the session's reply and can stay attached across turn boundaries, which blocks a synchronous timer loop forever; ten minutes is a safe bound. The log is the durable record. Advance the cursors on success or on timeout so a delivered item is never redelivered, and retry only on a real failure. This refines the advance-after-handling rule above: a watcher may advance on delivery because the wake message carries the full bodies, and the handling happens in the woken turn.
-
-After posting a comment of your own, advance the comment cursor past its ID at once; a tick racing the post otherwise redelivers it. Stop watcher processes by PID or with a self-match-safe pattern such as `pgrep -f 'watch-pr[5]'`: a `pkill -f` whose pattern appears in your own command line kills your own shell. Keep the watcher script, its cursors, and its log together in one directory (for example `/tmp/spock-merger/`) so a restart needs nothing else.
+Empty results from both mean nothing new. Read the thread before replying, advance a hand-kept cursor only after handling what you read, and reply with `fj pr comment <n> -R RKVV/spock --body-file <file>`.
 
 ## Project records
 
