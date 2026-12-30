@@ -100,6 +100,16 @@ For learning-site voice, use [Deletes and Updates](howsearchengineswork/docs/del
 
 When editing, preserve the author's wording, useful examples, and structure where they serve the requested goal.
 
+## Writing learning-site chapters
+
+Use [Build a query](howsearchengineswork/docs/build-query.md) as the editorial reference for How Search Engines Work. Teach the mechanism in terms that apply across engines, then use a concrete implementation to show how it works.
+
+- Open with a concrete input and a difference the reader can explain by the end. In the footwear catalog, an AND query can match two descriptions while an exact phrase matches only one. Carry the same input, data, and labels across related lessons.
+- Follow the input through the system. Name each step by what it does and introduce technical terms when they become necessary to follow the example. Show an intermediate result the reader can inspect, such as a token stream, query tree, postings trace, or measurement.
+- Use Tantivy where its implementation makes the mechanism visible. Explain what changes in another engine or at another stage of the pipeline only when the difference affects matches, scores, or cost. Link to product documentation for setup, flags, and feature limits.
+- Match the format to the information. Use numbered steps for a workflow, a tree or diagram for structure, and a compact table for outcomes or trade-offs. Use prose to explain why the result follows and headings that name what the reader will learn.
+- Before handoff, run the worked example and check that the prose, figures, and tables agree. Review from the reader's point of view. Can they explain the observed result and predict what changes when one input or setting changes? Check the rendered lesson at desktop and mobile widths.
+
 ## Benchmarks and docs
 
 Use local MinIO for cache experiments unless the task calls for cloud measurements. Put the latency proxy in [scripts/bench](scripts/bench/) in front of it to emulate S3 request latency and per-connection bandwidth. Benchmark release builds. Record sample count, build profile, dataset, cache configuration, and the emulated latency and bandwidth. Report reader open, refresh, and query costs separately. Label what the run measured and what still needs verification.

@@ -1,5 +1,16 @@
 # Learning site revisions
 
+## Analyze and build the query
+
+Under Query execution, group an overview and three short lessons as **Analyze and build the query**. Retain the overview URL. Follow the same footwear corpus through each lesson so the reader can predict the terms for D1, explain how a phrase resolves, and see why the synonym matches D3.
+
+- **Overview.** A workflow shows the document and query paths through Tantivy's field analyzer and the positions used to match a phrase.
+- **Analyze text.** A token trace makes tokenizer, filters, byte offsets, and positions visible. Compare Tantivy's per-field pipeline with OpenSearch's separate search analyzer and SQLite FTS5's stemming and substring choices.
+- **Build a query.** Show the input syntax, query tree, and resulting reads. Use Tantivy for the worked example and compare text parsing, structured requests, and direct query construction.
+- **Expand synonyms.** Use the two-path figure and results table to explain phrase alternatives. Compare Spock's query rewrite, OpenSearch's search-time token graph, and index-time expansion.
+
+Use [Spock's capability matrix](../../docs/CAPABILITIES.md) and [native syntax documentation](../../docs/QUERY-SYNTAX.md) for product behavior. Validate the examples with the local CLI fixture. Regenerate the figures, run `make learn-build`, and inspect navigation, text, and figures at desktop and phone widths.
+
 ## Research paper theme
 
 Readers should be able to follow an inverted-index walkthrough with the same visual cues they would find in a computer science proceedings paper. Use LaTeX-like serif typography, a ruled masthead, numbered figure captions, restrained rules around tables, and diagrams that use the same paper and ink palette as the lessons. Keep one reading column at web widths, with site and section navigation available beside it or in a mobile drawer.

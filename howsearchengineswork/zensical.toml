@@ -23,6 +23,12 @@ nav = [
   ]},
   {"Query execution" = [
     {"Overview" = "query-execution.md"},
+    {"Analyze and build the query" = [
+      {"Overview" = "analyze-query.md"},
+      {"Analyze text" = "analyze-text.md"},
+      {"Build a query" = "build-query.md"},
+      {"Expand synonyms" = "query-synonyms.md"},
+    ]},
     {"Score and Collect" = [
       {"BM25" = "bm25.md"},
       {"How search engines skip scoring" = "pruning.md"},

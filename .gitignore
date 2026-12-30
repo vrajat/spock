@@ -3,4 +3,6 @@ website/site/
 website/.cache/
 howsearchengineswork/site/
 howsearchengineswork/.cache/
+howsearchengineswork/.preview-*.toml
+howsearchengineswork/.preview-site-*/
 __pycache__/

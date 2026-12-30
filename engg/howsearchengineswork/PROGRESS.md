@@ -4,6 +4,63 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-30 Learning-site editorial directive, learn-analyze-query@29db820 + uncommitted
+
+[AGENTS.md](../../AGENTS.md#writing-learning-site-chapters) names [Build a query](../../howsearchengineswork/docs/build-query.md) as the editorial reference and records a review test for future lessons. The reader should be able to explain the worked result and predict what changes when one input or setting changes. Verified that the reference points to the chapter and ran `git diff --check`.
+
+## 2026-12-30 Query lesson editorial pass and LAN preview repair, learn-analyze-query@29db820 + uncommitted
+
+The overview, [Analyze text](../../howsearchengineswork/docs/analyze-text.md), and [Expand synonyms](../../howsearchengineswork/docs/query-synonyms.md) now lead with the matching problem and use a workflow and catalog example to explain the mechanism. The analyzer lesson distinguishes terms, positions, and offsets. The synonym lesson explains phrase paths and compares query rewriting, search analysis, and index-time expansion. [Build a query](../../howsearchengineswork/docs/build-query.md) keeps its structure and names the opening phrase explicitly.
+
+- The footwear fixture passed token, synonym, and phrase checks. Direct CLI checks verified stemming `running` and `runs`, the boosted Boolean query, and the exact and one-gap versions of `red running shoes`. A SQLite FTS5 query verified the `unn` substring example.
+- `make learn-serve` now uses a per-port output directory and derives its preview config from `zensical.toml` at startup. A clean `make learn-build` ran while the LAN preview was serving. Chromium loaded the updated lessons, nav, figures, and styles at 1440, 390, and 320 px afterward. The [LAN preview](http://192.168.0.128:8005/analyze-query/) is running on port 8005.
+
+## 2026-12-30 Query building lesson revised, learn-analyze-query@29db820 + uncommitted
+
+[Build a query](../../howsearchengineswork/docs/build-query.md) introduces the general translation from input to a query tree, traces one Tantivy example, and compares parsing with structured requests and direct query construction. It uses the catalog to show how Boolean matching, phrases, slop, and boosts affect execution. The [How Query Engines Work chapter](https://howqueryengineswork.com/09-query-planner.html) informed the structure.
+
+- The local footwear fixture returned D1 and D2 for the boosted Boolean query, D1 for the exact phrase, and D1 and D2 for the phrase with slop 1.
+- `UV_CACHE_DIR=/tmp/spock-uv-cache UV_OFFLINE=1 make learn-build` passed. Chromium verified the revised page and its stylesheets at 1440, 390, and 320 px. The [LAN preview](http://192.168.0.128:8005/build-query/) is ready for editorial review.
+
+## 2026-12-30 Tantivy query lesson series verified, learn-analyze-query@29db820 + uncommitted
+
+The new navigation group contains the [Overview](../../howsearchengineswork/docs/analyze-query.md), [Analyze text](../../howsearchengineswork/docs/analyze-text.md), [Build a query](../../howsearchengineswork/docs/build-query.md), and [Expand synonyms](../../howsearchengineswork/docs/query-synonyms.md). The earlier delivery entry describes the single-page version and is superseded by this entry. The overview retains the same URL and uses a [new workflow figure](../../howsearchengineswork/scripts/query-workflow.py). The synonym page keeps the existing figure. All examples use the same three footwear documents. The alternatives show what changes with a separate OpenSearch search analyzer, OpenSearch synonym graphs, or an SQLite FTS5 tokenizer.
+
+Three `opencode-go/deepseek-v4.1-flash` engineers drafted the lessons in parallel and corrected the examples. The `opencode-go/glm-5.3` lead reproduced the missing index argument in the draft and ran both verification commands successfully. The review process ended before its summary. The manager verified the corrected CLI, the analyzer length boundary against source, and the distinction between native and DSL prefix caps.
+
+- `python3 howsearchengineswork/scripts/render-figures.py` reproduced the diagrams. The workflow PNG was byte-identical on a second render.
+- `UV_CACHE_DIR=/tmp/spock-uv-cache UV_OFFLINE=1 make learn-build` reported no issues. `bash /tmp/spock-query-lesson-fixture/verify.sh` passed. The native and DSL boosted phrase examples both returned D1 and D2 with scores within 1e-6.
+- `node /tmp/spock-query-series-browser.cjs http://192.168.0.128:8005` checked navigation, both figures, captions, links, and no page overflow at 1440, 390, and 320 px. The query execution overview retained its reduced-motion still. Screenshots are under `/tmp/spock-query-series-*`.
+- The current local branch is available for editorial review at `http://192.168.0.128:8005/analyze-query/`.
+
+## 2026-12-30 Plan for a skimmable query lesson series, learn-analyze-query@29db820 + uncommitted
+
+The reader approved the technical content and asked for shorter lessons, workflows, and Tantivy-first examples. Split the existing page into a linked overview and three lessons under **Analyze and build the query**. Keep the existing overview URL and footwear corpus.
+
+1. Own `howsearchengineswork/docs/analyze-text.md`. Trace the Tantivy analyzer stages, token bytes and positions, then explain Spock's saved field configuration and give a compact comparison with OpenSearch and SQLite FTS5. Verify the token examples with the existing CLI fixture.
+2. Own `howsearchengineswork/docs/build-query.md`. Show how Tantivy's parser builds Boolean and phrase queries, then map that to Spock DSL and the object-storage warm plan. Verify the example with the CLI fixture and the native syntax reference.
+3. Own `howsearchengineswork/docs/query-synonyms.md`. Reuse the phrase-path figure to explain query-time expansion, preserve the results table, and compare graph-aware search analysis. Verify the phrase, slop, and Boolean outcomes with the CLI fixture.
+4. Own the `analyze-query.md` overview, navigation, workflow generator and output, registration, and project records. Run the full figure renderer and `make learn-build`. Verify the four pages and figures in Chromium at desktop and mobile widths, then serve the series on the existing LAN preview.
+
+## 2026-12-30 Analyze and Build the Query delivered, learn-analyze-query@29db820 + uncommitted
+
+[The new lesson](../../howsearchengineswork/docs/analyze-query.md) follows three footwear documents through tokenization, filters, stemming, byte offsets and positions, native and DSL query construction, synonym alternatives, and dictionary warming. The query execution overview and navigation link to the lesson. [The phrase path generator](../../howsearchengineswork/scripts/query-analysis.py) is registered with the shared renderer and produces the [520 × 428 PNG](../../howsearchengineswork/docs/assets/query-analysis.png).
+
+Two OpenCode engineers took the bounded chapter and figure tasks with `opencode-go/deepseek-v4.1-flash`. The mobile figure revision raised the label size, and the chapter revision corrected phrase-prefix coverage and links. The first `opencode-go/glm-5.3` lead pass verified the CLI fixture. Both lead attempts timed out before returning a verdict, so independent lead sign-off is pending. The manager verified the final chapter and examples against the merged Spock implementation.
+
+- `cargo build --offline --bin spock` and `bash /tmp/spock-query-lesson-fixture/verify.sh` passed. The fixture builds a local index with `en_stem` and a directional `sneakers` rule, then checks token bytes and positions, native and DSL hits, exact phrases and one-position slop, prefix expansion, and the accent and stop-word examples in a custom analyzer.
+- `python3 howsearchengineswork/scripts/render-figures.py` reproduced the new PNG byte for byte and left all existing figures unchanged. `UV_CACHE_DIR=/tmp/spock-uv-cache UV_OFFLINE=1 make learn-build` reported no issues.
+- Chromium checked the overview-to-lesson link, navigation, headings, search control, figure, caption, and local article links at 1440, 390, and 320 px without horizontal page overflow. The overview's reduced-motion still also loaded. Screenshots and the check script are under `/tmp/spock-query-lesson-*`.
+- The local preview is at `http://127.0.0.1:8005/analyze-query/`. The chapter is on the local branch for editorial review.
+
+## 2026-12-30 Analyze and Build the Query plan, learn-analyze-query@29db820 + uncommitted
+
+Use the running-shoes search from [Spock's capability matrix](../../docs/CAPABILITIES.md) to connect analyzed tokens, query trees and the reads those trees require. The working branch starts at Forgejo main with the full text-analysis implementation.
+
+1. Write `howsearchengineswork/docs/analyze-query.md`. Explain tokenizer and ordered filters, offsets and positions, analyzer configuration, text and exact clauses, Boolean and phrase construction, synonym paths, and dictionary expansion. Check the examples against `docs/CAPABILITIES.md` and validate the chapter with `make learn-build`.
+2. Own `howsearchengineswork/scripts/query-analysis.py`, its `docs/assets/query-analysis.png` output, and `scripts/render-figures.py`. Draw the two paths for a synonym inside an exact phrase. Verify with `python3 howsearchengineswork/scripts/render-figures.py` and check the generated still at mobile width.
+3. Integrate the chapter through `howsearchengineswork/zensical.toml`, `docs/query-execution.md`, and this project's design and progress records. Run `make learn-build`, serve the site, and verify navigation, headings, links, the figure and the article at desktop and mobile widths.
+
 ## 2026-12-30 PR #8 merged; PR #9 rebased onto the merged main, learn-partitioning-pruning@fa8b3bf
 
 The maintainer squash-merged PR #8 as `fd6e5e8` with both chapters at head `ad1f6c4`. The comment 453 navigation request arrived after the merge, so its push through the agit ref opened the follow-up PR #9, and the squash left that PR reporting conflicts in PROGRESS.md and zensical.toml: the branch still carried PR #8's full history against main's single squash commit, with the merge-base at the old main `676d3d9`. The fix: the branch is rebuilt as the merged main plus the single navigation commit (cherry-picked cleanly, both files applying onto the identical squash tree), and pushed with the forge's force-push option per its own rejection message; PR #9 now reports mergeable with a two-file diff, the nested Score and Collect group in zensical.toml and this record in PROGRESS.md. The PR #8 watcher retired with no pending records, a closing note acknowledging the merge is posted there (comment 460), the delivery for the navigation change stands on PR #9 (comment 462), and a fresh recipient-scoped watcher runs for PR #9 from `/tmp/spock-prune/pr9-watch/` (baselined at 462, own ids 460 and 462).

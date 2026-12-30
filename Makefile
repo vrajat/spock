@@ -36,8 +36,10 @@ docs: docs-serve
 learn-build:
 	cd $(LEARN_SITE) && $(UV) run --no-project --with zensical $(ZENSICAL) build --clean
 
+# Give each preview its own output so clean builds cannot remove its assets.
 learn-serve:
-	cd $(LEARN_SITE) && $(UV) run --no-project --with zensical $(ZENSICAL) serve --dev-addr $(LEARN_HOST):$(LEARN_PORT)
+	cd $(LEARN_SITE) && sed 's/^site_dir = .*/site_dir = ".preview-site-$(LEARN_PORT)"/' zensical.toml > .preview-$(LEARN_PORT).toml
+	cd $(LEARN_SITE) && $(UV) run --no-project --with zensical $(ZENSICAL) serve --config-file .preview-$(LEARN_PORT).toml --dev-addr $(LEARN_HOST):$(LEARN_PORT)
 
 # Redraw the percentile charts from a bench run's phase files: make docs-charts OUT=<bench-out-dir>
 docs-charts:
