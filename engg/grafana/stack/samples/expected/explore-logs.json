@@ -1,0 +1,109 @@
+{
+  "label": "explore-logs",
+  "source": "engg/grafana/stack/samples/capture.sample.jsonl: lines 5-9",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_search",
+        "query": {
+          "size": [
+            "0"
+          ],
+          "track_total_hits": [
+            "true"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "authorization": "<redacted>",
+          "x-api-key": "<redacted>",
+          "x-grafana-id": "<redacted>"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "hits": {
+            "total": {
+              "value": 17,
+              "relation": "eq"
+            },
+            "hits": [
+              {
+                "_index": "logs-2026",
+                "_id": "1",
+                "_source": {
+                  "level": "error",
+                  "message": "disk full",
+                  "duration_ms": 42
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/binary/thumbnail",
+        "query": {},
+        "headers": {},
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/octet-stream",
+        "body": {
+          "b64": "iVBORw0KGgoA//4="
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/unreachable/_search",
+        "query": {
+          "q": [
+            "level:error"
+          ]
+        },
+        "headers": {},
+        "body": null
+      },
+      "response": {
+        "status": null,
+        "content_type": null,
+        "body": null,
+        "upstream_error": "ConnectionRefusedError: [Errno 111] Connection refused"
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_cat/indices",
+        "query": {
+          "format": [
+            "json"
+          ],
+          "h": [
+            "index,health"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "text/plain; charset=UTF-8",
+        "body": "logs-2026 green\n"
+      }
+    }
+  ]
+}

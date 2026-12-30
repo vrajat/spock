@@ -1,0 +1,169 @@
+{
+  "label": "msearch-item-error",
+  "source": ".state/captures/capture.jsonl: lines 21-22",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-forwarded-for": "<redacted>",
+          "x-grafana-id": "<redacted>",
+          "x-grafana-referer": ""
+        },
+        "body": {
+          "ndjson": [
+            {
+              "index": "checkout-logs"
+            },
+            {
+              "query": {
+                "match_all": {}
+              }
+            },
+            {
+              "index": "checkout-missing"
+            },
+            {
+              "query": {
+                "match_all": {}
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 7,
+                  "relation": "eq"
+                },
+                "max_score": 1.0,
+                "hits": [
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "before-window",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "before-window",
+                      "@timestamp": 1797767999000,
+                      "title": "checkout",
+                      "body": "timeout before the window"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "at-start",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "at-start",
+                      "@timestamp": 1797768000000,
+                      "title": "checkout",
+                      "body": "timeout contacting inventory"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "retry",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "retry",
+                      "@timestamp": 1797768042000,
+                      "title": "checkout",
+                      "body": "timeout retrying inventory"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "other-service",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "other-service",
+                      "@timestamp": 1797768065000,
+                      "title": "payments",
+                      "body": "timeout contacting the processor"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "success",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "success",
+                      "@timestamp": 1797768105000,
+                      "title": "checkout",
+                      "body": "order completed"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "at-end",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "at-end",
+                      "@timestamp": 1797768179999,
+                      "title": "checkout",
+                      "body": "timeout writing confirmation"
+                    }
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "after-window",
+                    "_score": 1.0,
+                    "_source": {
+                      "id": "after-window",
+                      "@timestamp": 1797768180000,
+                      "title": "checkout",
+                      "body": "timeout after the window"
+                    }
+                  }
+                ]
+              },
+              "status": 200
+            },
+            {
+              "error": {
+                "root_cause": [
+                  {
+                    "type": "index_not_found_exception",
+                    "reason": "no such index [checkout-missing]",
+                    "index": "checkout-missing",
+                    "resource.id": "checkout-missing",
+                    "resource.type": "index_or_alias",
+                    "index_uuid": "_na_"
+                  }
+                ],
+                "type": "index_not_found_exception",
+                "reason": "no such index [checkout-missing]",
+                "index": "checkout-missing",
+                "resource.id": "checkout-missing",
+                "resource.type": "index_or_alias",
+                "index_uuid": "_na_"
+              },
+              "status": 404
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

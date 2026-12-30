@@ -1,0 +1,47 @@
+{
+  "label": "prefix-cat-indices",
+  "source": ".state/captures/capture.jsonl: lines 33-34",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/spock/_cat/indices",
+        "query": {
+          "format": [
+            "json"
+          ],
+          "h": [
+            "index,status,health,docs.count"
+          ]
+        },
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "gzip",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-forwarded-for": "<redacted>",
+          "x-grafana-id": "<redacted>",
+          "x-grafana-referer": ""
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": [
+          {
+            "index": ".plugins-ml-config",
+            "status": "open",
+            "health": "green",
+            "docs.count": "1"
+          },
+          {
+            "index": "checkout-logs",
+            "status": "open",
+            "health": "yellow",
+            "docs.count": "7"
+          }
+        ]
+      }
+    }
+  ]
+}

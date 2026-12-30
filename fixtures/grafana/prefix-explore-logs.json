@@ -1,0 +1,193 @@
+{
+  "label": "prefix-explore-logs",
+  "source": ".state/captures/capture.jsonl: lines 35-36",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/spock/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "checkout-logs",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "aggs": {
+                "1": {
+                  "date_histogram": {
+                    "field": "@timestamp",
+                    "interval": "1m",
+                    "min_doc_count": 0,
+                    "extended_bounds": {
+                      "min": 1797768000000,
+                      "max": 1797768179999
+                    },
+                    "format": "epoch_millis"
+                  }
+                }
+              },
+              "docvalue_fields": [
+                "@timestamp"
+              ],
+              "fields": [
+                {
+                  "field": "@timestamp",
+                  "format": "strict_date_optional_time_nanos"
+                }
+              ],
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "title:checkout AND body:timeout"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 500,
+              "sort": [
+                {
+                  "@timestamp": {
+                    "order": "desc",
+                    "unmapped_type": "boolean"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 3,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": [
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "at-end",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-end",
+                      "@timestamp": 1797768179999,
+                      "title": "checkout",
+                      "body": "timeout writing confirmation"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:59.999Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768179999
+                    ]
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "retry",
+                    "_score": null,
+                    "_source": {
+                      "id": "retry",
+                      "@timestamp": 1797768042000,
+                      "title": "checkout",
+                      "body": "timeout retrying inventory"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:42.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768042000
+                    ]
+                  },
+                  {
+                    "_index": "checkout-logs",
+                    "_id": "at-start",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-start",
+                      "@timestamp": 1797768000000,
+                      "title": "checkout",
+                      "body": "timeout contacting inventory"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768000000
+                    ]
+                  }
+                ]
+              },
+              "aggregations": {
+                "1": {
+                  "buckets": [
+                    {
+                      "key_as_string": "1797768000000",
+                      "key": 1797768000000,
+                      "doc_count": 2
+                    },
+                    {
+                      "key_as_string": "1797768060000",
+                      "key": 1797768060000,
+                      "doc_count": 0
+                    },
+                    {
+                      "key_as_string": "1797768120000",
+                      "key": 1797768120000,
+                      "doc_count": 1
+                    }
+                  ]
+                }
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

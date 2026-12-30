@@ -1,0 +1,74 @@
+{
+  "label": "save-and-test",
+  "source": "engg/grafana/stack/samples/capture.sample.jsonl: lines 3-4",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {},
+        "headers": {
+          "authorization": "<redacted>",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana/11.0.0"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "index": "logs-2026"
+            },
+            {
+              "query": {
+                "match_all": {}
+              },
+              "size": 0
+            },
+            {
+              "index": "logs-2026"
+            },
+            {
+              "query": {
+                "term": {
+                  "level": "error"
+                }
+              },
+              "size": 5
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "hits": {
+                "total": {
+                  "value": 42,
+                  "relation": "eq"
+                },
+                "hits": []
+              },
+              "status": 200
+            },
+            {
+              "took": 0,
+              "timed_out": false,
+              "hits": {
+                "total": {
+                  "value": 3,
+                  "relation": "eq"
+                },
+                "hits": []
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

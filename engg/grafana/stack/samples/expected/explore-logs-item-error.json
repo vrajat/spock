@@ -1,0 +1,68 @@
+{
+  "label": "explore-logs-item-error",
+  "source": "engg/grafana/stack/samples/capture.sample.jsonl: lines 10-11",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {},
+        "headers": {
+          "authorization": "<redacted>",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana/11.0.0"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "index": "logs-2026"
+            },
+            {
+              "query": {
+                "match": {
+                  "message": "disk full"
+                }
+              }
+            },
+            {
+              "index": "missing-index"
+            },
+            {
+              "query": {
+                "match_all": {}
+              }
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "hits": {
+                "total": {
+                  "value": 2,
+                  "relation": "eq"
+                },
+                "hits": []
+              },
+              "status": 200
+            },
+            {
+              "error": {
+                "type": "index_not_found_exception",
+                "reason": "no such index [missing-index]",
+                "index": "missing-index"
+              },
+              "status": 404
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

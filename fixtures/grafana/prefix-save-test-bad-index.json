@@ -1,0 +1,48 @@
+{
+  "label": "prefix-save-test-bad-index",
+  "source": ".state/captures/capture.jsonl: lines 41-42",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/spock/checkout-missing/_field_caps",
+        "query": {
+          "fields": [
+            "*"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-grafana-id": "<redacted>"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 404,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "error": {
+            "root_cause": [
+              {
+                "type": "index_not_found_exception",
+                "reason": "no such index [checkout-missing]",
+                "index": "checkout-missing",
+                "resource.id": "checkout-missing",
+                "resource.type": "index_or_alias",
+                "index_uuid": "_na_"
+              }
+            ],
+            "type": "index_not_found_exception",
+            "reason": "no such index [checkout-missing]",
+            "index": "checkout-missing",
+            "resource.id": "checkout-missing",
+            "resource.type": "index_or_alias",
+            "index_uuid": "_na_"
+          },
+          "status": 404
+        }
+      }
+    }
+  ]
+}

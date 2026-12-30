@@ -1,0 +1,149 @@
+{
+  "label": "prefix-field-discovery",
+  "source": ".state/captures/capture.jsonl: lines 29-30",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/spock/checkout-logs/_field_caps",
+        "query": {
+          "fields": [
+            "*"
+          ]
+        },
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "gzip",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-forwarded-for": "<redacted>",
+          "x-grafana-id": "<redacted>",
+          "x-grafana-referer": ""
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "indices": [
+            "checkout-logs"
+          ],
+          "fields": {
+            "_routing": {
+              "_routing": {
+                "type": "_routing",
+                "searchable": true,
+                "aggregatable": false
+              }
+            },
+            "_doc_count": {
+              "long": {
+                "type": "long",
+                "searchable": false,
+                "aggregatable": false
+              }
+            },
+            "_index": {
+              "_index": {
+                "type": "_index",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "_feature": {
+              "_feature": {
+                "type": "_feature",
+                "searchable": false,
+                "aggregatable": false
+              }
+            },
+            "body": {
+              "text": {
+                "type": "text",
+                "searchable": true,
+                "aggregatable": false
+              }
+            },
+            "title": {
+              "keyword": {
+                "type": "keyword",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "_ignored": {
+              "_ignored": {
+                "type": "_ignored",
+                "searchable": true,
+                "aggregatable": false
+              }
+            },
+            "_seq_no": {
+              "_seq_no": {
+                "type": "_seq_no",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "@timestamp": {
+              "date": {
+                "type": "date",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "_nested_path": {
+              "_nested_path": {
+                "type": "_nested_path",
+                "searchable": true,
+                "aggregatable": false
+              }
+            },
+            "_field_names": {
+              "_field_names": {
+                "type": "_field_names",
+                "searchable": true,
+                "aggregatable": false
+              }
+            },
+            "_data_stream_timestamp": {
+              "_data_stream_timestamp": {
+                "type": "_data_stream_timestamp",
+                "searchable": false,
+                "aggregatable": false
+              }
+            },
+            "_source": {
+              "_source": {
+                "type": "_source",
+                "searchable": false,
+                "aggregatable": false
+              }
+            },
+            "id": {
+              "keyword": {
+                "type": "keyword",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "_id": {
+              "_id": {
+                "type": "_id",
+                "searchable": true,
+                "aggregatable": true
+              }
+            },
+            "_version": {
+              "_version": {
+                "type": "_version",
+                "searchable": false,
+                "aggregatable": false
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

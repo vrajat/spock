@@ -1,0 +1,32 @@
+apiVersion: 1
+datasources:
+  # The unprefixed data source: every request Grafana emits hits the proxy and
+  # is recorded. File-provisioned data sources are read-only in Grafana, so
+  # the URL-prefix probe of #23 uses its own prefixed twin below instead of an
+  # API update.
+  - name: Spock checkout logs
+    uid: spock-checkout
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://capture:9200
+    jsonData:
+      database: checkout-logs
+      flavor: opensearch
+      version: "3.10.1"
+      timeField: "@timestamp"
+      logMessageField: body
+
+  # The #23 routing experiment: same cluster, same index, REST prefix on the
+  # base URL. Every flow is driven against both data sources and the capture
+  # log must show the prefix preserved on every path.
+  - name: Spock checkout logs (prefixed)
+    uid: spock-checkout-prefix
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://capture:9200/spock
+    jsonData:
+      database: checkout-logs
+      flavor: opensearch
+      version: "3.10.1"
+      timeField: "@timestamp"
+      logMessageField: body

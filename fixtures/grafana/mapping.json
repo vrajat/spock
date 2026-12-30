@@ -1,0 +1,46 @@
+{
+  "label": "mapping",
+  "source": ".state/captures/capture.jsonl: lines 11-12",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/checkout-logs/_mapping",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "gzip",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-forwarded-for": "<redacted>",
+          "x-grafana-id": "<redacted>",
+          "x-grafana-referer": ""
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "checkout-logs": {
+            "mappings": {
+              "properties": {
+                "@timestamp": {
+                  "type": "date"
+                },
+                "body": {
+                  "type": "text"
+                },
+                "id": {
+                  "type": "keyword"
+                },
+                "title": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

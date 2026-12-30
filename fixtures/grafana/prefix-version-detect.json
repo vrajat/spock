@@ -1,0 +1,43 @@
+{
+  "label": "prefix-version-detect",
+  "source": ".state/captures/capture.jsonl: lines 27-28",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/spock/",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "accept-encoding": "gzip",
+          "user-agent": "Grafana/13.4.1 (linux; amd64) grafana-opensearch-datasource/2.34.9",
+          "x-forwarded-for": "<redacted>",
+          "x-grafana-id": "<redacted>",
+          "x-grafana-referer": ""
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "name": "<node>",
+          "cluster_name": "docker-cluster",
+          "cluster_uuid": "<uuid>",
+          "version": {
+            "distribution": "opensearch",
+            "number": "3.10.1",
+            "build_type": "tar",
+            "build_hash": "8f41a7a09efd4fc25dfb52f8fa392a1bb930c260",
+            "build_date": "2026-11-24T19:22:07.637013074Z",
+            "build_snapshot": false,
+            "lucene_version": "10.6.0",
+            "minimum_wire_compatibility_version": "2.19.0",
+            "minimum_index_compatibility_version": "2.0.0"
+          },
+          "tagline": "The OpenSearch Project: https://opensearch.org/"
+        }
+      }
+    }
+  ]
+}

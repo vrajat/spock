@@ -1,0 +1,14 @@
+{"index":{"_index":"checkout-logs","_id":"before-window"}}
+{"id":"before-window","@timestamp":1797767999000,"title":"checkout","body":"timeout before the window"}
+{"index":{"_index":"checkout-logs","_id":"at-start"}}
+{"id":"at-start","@timestamp":1797768000000,"title":"checkout","body":"timeout contacting inventory"}
+{"index":{"_index":"checkout-logs","_id":"retry"}}
+{"id":"retry","@timestamp":1797768042000,"title":"checkout","body":"timeout retrying inventory"}
+{"index":{"_index":"checkout-logs","_id":"other-service"}}
+{"id":"other-service","@timestamp":1797768065000,"title":"payments","body":"timeout contacting the processor"}
+{"index":{"_index":"checkout-logs","_id":"success"}}
+{"id":"success","@timestamp":1797768105000,"title":"checkout","body":"order completed"}
+{"index":{"_index":"checkout-logs","_id":"at-end"}}
+{"id":"at-end","@timestamp":1797768179999,"title":"checkout","body":"timeout writing confirmation"}
+{"index":{"_index":"checkout-logs","_id":"after-window"}}
+{"id":"after-window","@timestamp":1797768180000,"title":"checkout","body":"timeout after the window"}

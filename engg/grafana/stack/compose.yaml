@@ -1,0 +1,53 @@
+# Pinned capture rig for the Grafana work (#22–#26). Not the shipped stack of #26;
+# see README.md for what this file does and how to run it.
+name: spock-grafana-capture
+
+services:
+  opensearch:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+    # No host port: the capture proxy fronts OpenSearch, and nothing else
+    # should reach it, so every Grafana exchange is recorded.
+    healthcheck:
+      test: ['CMD-SHELL', 'curl -fsS http://localhost:9200/ >/dev/null']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  capture:
+    build:
+      context: ./capture
+    image: spock-grafana-capture-proxy:1
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      - UPSTREAM=http://opensearch:9200
+      # Emulates a REST-prefix plugin for the #23 probe: requests under
+      # /spock are recorded as sent and forwarded with the prefix stripped.
+      - STRIP_PREFIX=/spock
+    ports:
+      # Loopback only: the stack runs anonymous-admin Grafana and an
+      # OpenSearch with security disabled behind the proxy.
+      - '127.0.0.1:19200:9200'
+    volumes:
+      - ./.state/captures:/captures
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    depends_on:
+      capture:
+        condition: service_started
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    ports:
+      - '127.0.0.1:3300:3000'
+    volumes:
+      # run.sh downloads the pinned data source plugin into .state/plugins.
+      - ./.state/plugins:/var/lib/grafana/plugins:ro
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro

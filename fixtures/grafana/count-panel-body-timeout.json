@@ -1,0 +1,118 @@
+{
+  "label": "count-panel-body-timeout",
+  "source": ".state/captures/capture.jsonl: lines 19-20",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "checkout-logs",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "aggs": {
+                "2": {
+                  "date_histogram": {
+                    "field": "@timestamp",
+                    "interval": "60s",
+                    "min_doc_count": 0,
+                    "extended_bounds": {
+                      "min": 1797768000000,
+                      "max": 1797768179999
+                    },
+                    "format": "epoch_millis"
+                  }
+                }
+              },
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "body:timeout"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 0
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 4,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": []
+              },
+              "aggregations": {
+                "2": {
+                  "buckets": [
+                    {
+                      "key_as_string": "1797768000000",
+                      "key": 1797768000000,
+                      "doc_count": 2
+                    },
+                    {
+                      "key_as_string": "1797768060000",
+                      "key": 1797768060000,
+                      "doc_count": 1
+                    },
+                    {
+                      "key_as_string": "1797768120000",
+                      "key": 1797768120000,
+                      "doc_count": 1
+                    }
+                  ]
+                }
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

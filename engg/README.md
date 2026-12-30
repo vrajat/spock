@@ -5,5 +5,6 @@ Each project has a directory with product and technical requirements and a short
 | Project | Requirements and design | Handoff |
 |---|---|---|
 | Segment and Iceberg SSD cache | [Design](segment-cache/DESIGN.md) | [Progress](segment-cache/PROGRESS.md) |
+| Grafana through a Spock OpenSearch plugin | [Design](grafana/DESIGN.md) | [Progress](grafana/PROGRESS.md) |
 
 Spock's repository-wide requirements and architecture are in [docs/PRD.md](../docs/PRD.md) and [docs/TRD.md](../docs/TRD.md).

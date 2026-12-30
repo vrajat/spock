@@ -1,0 +1,315 @@
+{
+  "label": "prelude",
+  "source": ".state/captures/capture.jsonl: lines 1-4",
+  "exchanges": [
+    {
+      "request": {
+        "method": "PUT",
+        "path": "/checkout-logs",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/json",
+          "user-agent": "curl/8.18.0"
+        },
+        "body": {
+          "mappings": {
+            "properties": {
+              "@timestamp": {
+                "type": "date"
+              },
+              "id": {
+                "type": "keyword"
+              },
+              "title": {
+                "type": "keyword"
+              },
+              "body": {
+                "type": "text"
+              }
+            }
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "acknowledged": true,
+          "shards_acknowledged": true,
+          "index": "checkout-logs"
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_bulk",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "content-type": "application/x-ndjson",
+          "user-agent": "curl/8.18.0"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "before-window"
+              }
+            },
+            {
+              "id": "before-window",
+              "@timestamp": 1797767999000,
+              "title": "checkout",
+              "body": "timeout before the window"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "at-start"
+              }
+            },
+            {
+              "id": "at-start",
+              "@timestamp": 1797768000000,
+              "title": "checkout",
+              "body": "timeout contacting inventory"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "retry"
+              }
+            },
+            {
+              "id": "retry",
+              "@timestamp": 1797768042000,
+              "title": "checkout",
+              "body": "timeout retrying inventory"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "other-service"
+              }
+            },
+            {
+              "id": "other-service",
+              "@timestamp": 1797768065000,
+              "title": "payments",
+              "body": "timeout contacting the processor"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "success"
+              }
+            },
+            {
+              "id": "success",
+              "@timestamp": 1797768105000,
+              "title": "checkout",
+              "body": "order completed"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "at-end"
+              }
+            },
+            {
+              "id": "at-end",
+              "@timestamp": 1797768179999,
+              "title": "checkout",
+              "body": "timeout writing confirmation"
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "after-window"
+              }
+            },
+            {
+              "id": "after-window",
+              "@timestamp": 1797768180000,
+              "title": "checkout",
+              "body": "timeout after the window"
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "errors": false,
+          "items": [
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "before-window",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 0,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "at-start",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 1,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "retry",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 2,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "other-service",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 3,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "success",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 4,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "at-end",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 5,
+                "_primary_term": 1,
+                "status": 201
+              }
+            },
+            {
+              "index": {
+                "_index": "checkout-logs",
+                "_id": "after-window",
+                "_version": 1,
+                "result": "created",
+                "_shards": {
+                  "total": 2,
+                  "successful": 1,
+                  "failed": 0
+                },
+                "_seq_no": 6,
+                "_primary_term": 1,
+                "status": 201
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/checkout-logs/_refresh",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "user-agent": "curl/8.18.0"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "_shards": {
+            "total": 2,
+            "successful": 1,
+            "failed": 0
+          }
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/checkout-logs/_count",
+        "query": {},
+        "headers": {
+          "accept": "*/*",
+          "user-agent": "curl/8.18.0"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "count": 7,
+          "_shards": {
+            "total": 1,
+            "successful": 1,
+            "skipped": 0,
+            "failed": 0
+          }
+        }
+      }
+    }
+  ]
+}

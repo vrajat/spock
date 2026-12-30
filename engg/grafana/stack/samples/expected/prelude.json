@@ -1,0 +1,63 @@
+{
+  "label": "prelude",
+  "source": "engg/grafana/stack/samples/capture.sample.jsonl: lines 1-2",
+  "exchanges": [
+    {
+      "request": {
+        "method": "GET",
+        "path": "/_cluster/health",
+        "query": {
+          "timeout": [
+            "5s"
+          ],
+          "wait_for_status": [
+            "yellow"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "authorization": "<redacted>",
+          "user-agent": "Grafana/11.0.0"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "cluster_name": "opensearch",
+          "status": "yellow",
+          "number_of_nodes": 1
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "GET",
+        "path": "/",
+        "query": {},
+        "headers": {
+          "authorization": "<redacted>",
+          "user-agent": "Grafana/11.0.0",
+          "x-forwarded-for": "<redacted>"
+        },
+        "body": null
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "name": "<node>",
+          "cluster_uuid": "<uuid>",
+          "cluster_name": "docker-cluster",
+          "version": {
+            "number": "2.17.1",
+            "distribution": "opensearch",
+            "build_type": "tar"
+          },
+          "tagline": "The OpenSearch Project: https://opensearch.org/"
+        }
+      }
+    }
+  ]
+}
