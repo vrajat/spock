@@ -162,6 +162,23 @@ fn matches(expected: &Value, actual: &Value, at: &str) -> Result<(), String> {
     }
 }
 
+/// `GET /` reports an OpenSearch-compatible version block so Grafana's Get Version detects
+/// the OpenSearch flavor and reads the Spock version.
+#[tokio::test]
+async fn root_reports_an_opensearch_compatible_version() {
+    let (_dir, ns, _) = docs_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(1))).await;
+    let v = server.get("/").await;
+    assert_eq!(v["name"], "spock");
+    assert_eq!(v["cluster_name"], "spock");
+    assert_eq!(v["cluster_uuid"], "spock");
+    assert_eq!(v["version"]["distribution"], "opensearch");
+    assert_eq!(v["version"]["number"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["version"]["build_type"], "spock");
+    assert_eq!(v["version"]["build_snapshot"], false);
+    assert_eq!(v["tagline"], "Tantivy search on object storage");
+}
+
 /// Done when: the fixture requests return the expected shapes and status codes, as JSON.
 #[tokio::test]
 async fn fixture_requests_return_the_expected_shapes_and_statuses() {
@@ -177,6 +194,7 @@ async fn fixture_requests_return_the_expected_shapes_and_statuses() {
     let mut failures = vec![];
     for path in &names {
         let case: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy();
         let req = &case["request"];
         let (status, ctype, body) = server
             .send(
@@ -185,7 +203,6 @@ async fn fixture_requests_return_the_expected_shapes_and_statuses() {
                 req.get("body"),
             )
             .await;
-        let name = path.file_name().unwrap().to_string_lossy();
         if status != case["status"] {
             failures.push(format!("{name}: status {status}: {body}"));
         } else if !ctype.starts_with("application/json") {

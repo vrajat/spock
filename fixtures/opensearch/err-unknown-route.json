@@ -2,7 +2,7 @@
   "description": "err-unknown-route",
   "request": {
     "method": "GET",
-    "path": "/docs/_mapping"
+    "path": "/docs/_unknown"
   },
   "status": 404,
   "expect": {

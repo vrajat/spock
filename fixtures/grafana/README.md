@@ -2,11 +2,13 @@
 
 Sanitized HTTP exchanges between stock Grafana and stock OpenSearch, captured
 through the recording rig in [engg/grafana/stack](../../engg/grafana/stack).
-They pin the exact bytes the Spock plugin (#23) and the Spock query surface
-(#24, #25) must accept and answer, and the response shapes stock Grafana's
-parser consumes.
+Stock OpenSearch 3.10.1 is the compatibility reference: the deployed
+integration is Grafana's stock OpenSearch data source connecting directly to
+`spock serve`, with no plugin and no path prefix. These captures pin the exact
+request bytes `spock serve` (#23) and the Spock query surface (#24, #25) must
+accept and answer, and the response shapes stock Grafana's parser consumes.
 
-## Pinned capture
+## Pinned capture (compatibility reference)
 
 | Component | Version |
 |---|---|
@@ -69,30 +71,38 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `save-test-bad-index` | Save & test against an unknown index: the 404 body Grafana surfaces as the health error |
 | `version-detect` | "Get Version": `GET /` — the root cluster-info with `version.distribution: opensearch` |
 | `field-discovery` | The query editor's field list: index-scoped `_field_caps` |
-| `mapping` | `_mapping`, kept by the plugin for older frontends |
+| `mapping` | `_mapping`, kept by the server for older frontends |
 | `cat-indices` | The index picker: `GET /_cat/indices?format=json&h=index,status,health,docs.count` |
 | `explore-logs` | Explore Lucene logs: `_msearch` NDJSON — `query_string` (`analyze_wildcard: true`), epoch-millisecond `range` on `@timestamp`, `sort` desc with `unmapped_type`, `docvalue_fields`/`fields` echo, a log-volume `date_histogram` (interval auto), `size: 500` |
 | `count-panel` | Count metric, one-minute `date_histogram`: same filter, `size: 0`, buckets `2, 0, 1` including the empty minute |
 | `count-panel-body-timeout` | Same with query `body:timeout`: buckets `2, 1, 1` |
-| `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the plugin must reproduce |
-| `prefix-*` | The prefixed twins of every flow above, with the data source base URL `http://…/spock`: six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`) — the #23 routing answer |
+| `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
+| `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
 
 ## What the capture proves
 
-Stock Grafana 13.4.1 with data source 2.34.9, pointed at a REST prefix,
-sends every request under that prefix — six distinct paths across the
-prefixed twins of every flow, including the two error flows: `GET /spock/`,
-`GET /spock/_cat/indices`, `GET /spock/checkout-logs/_field_caps`, `GET
-/spock/checkout-logs/_mapping`, `GET /spock/checkout-missing/_field_caps`,
-`POST /spock/_msearch` — with the flows passing end-to-end through a
-prefix-aware proxy. So the Spock OpenSearch plugin can register its routes
-under a fixed prefix and have users set that prefix as the data source base
-URL; the source-level reason is `path.Join` on every URL the data source
-builds
-([opensearch.go](https://github.com/grafana/opensearch-datasource/blob/v2.34.9/pkg/opensearch/opensearch.go)),
-and this capture is the behavioral proof on the pinned versions.
+Stock Grafana 13.4.1 with data source 2.34.9 pointed directly at a server
+(base URL without a path prefix) sends the unprefixed requests recorded in
+the unprefixed fixtures; that is the deployed integration, with `spock serve`
+as the server and stock OpenSearch 3.10.1 as the compatibility reference for
+the response shapes.
 
-Not captured here (follow-up scope per the issues): `_settings` shard-count
-lookups (only metric queries with a terms group-by issue them), PPL, SigV4,
-and OpenSearch Security-enabled traffic.
+The historical prefix probe pointed the same data source at
+`http://…/spock` and showed that every path arrived with the prefix intact —
+six distinct paths across the prefixed twins of every flow, including the two
+error flows: `GET /spock/`, `GET /spock/_cat/indices`,
+`GET /spock/checkout-logs/_field_caps`, `GET /spock/checkout-logs/_mapping`,
+`GET /spock/checkout-missing/_field_caps`, `POST /spock/_msearch` — with the
+flows passing end-to-end through a prefix-aware proxy. That was recorded as
+historical capture evidence for the API paths (the source-level reason is
+`path.Join` on every URL the data source builds,
+[opensearch.go](https://github.com/grafana/opensearch-datasource/blob/v2.34.9/pkg/opensearch/opensearch.go)),
+not as a deployed route: #22 comment 777 chose the direct-server integration
+with no OpenSearch plugin and no path prefix.
+
+`_settings` shard-count lookups (only metric queries with a terms group-by
+issue them) are covered by server tests
+(`tests/grafana.rs::settings_serves_the_shard_count_only_with_flat_settings`)
+rather than a capture fixture. PPL, SigV4, and OpenSearch Security-enabled
+traffic are not captured here (follow-up scope per the issues).

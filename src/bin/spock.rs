@@ -197,6 +197,12 @@ enum Command {
         /// Bytes of the first suffix read of a segment file.
         #[arg(long)]
         first_read: Option<u64>,
+        /// Largest accepted request body in bytes; larger requests return a 413 OpenSearch error.
+        #[arg(long, default_value_t = spock::server::DEFAULT_MAX_REQUEST_BYTES)]
+        max_request_bytes: usize,
+        /// Largest accepted `_msearch` item count (header/body pairs); more return a 400 error.
+        #[arg(long, default_value_t = spock::server::DEFAULT_MAX_MSEARCH_ITEMS)]
+        max_msearch_items: usize,
     },
 }
 
@@ -508,6 +514,8 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             cache_metadata_mib,
             cache_metadata_disk_mib,
             first_read,
+            max_request_bytes,
+            max_msearch_items,
         } => {
             let (root, ns, _) = a.parts()?;
             let ns = ns.ok_or_else(|| {
@@ -516,6 +524,8 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let namespace = root.namespace(&ns)?;
             let mut config = spock::server::ServerConfig {
                 refresh: Duration::from_millis(refresh_ms),
+                max_request_bytes,
+                max_msearch_items,
                 ..Default::default()
             };
             let overflow = || Error::Invalid("cache size overflows usize".into());

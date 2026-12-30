@@ -13,10 +13,10 @@ A server is bound to one namespace, and one spock index in it is one OpenSearch 
 spock serve --root s3://my-bucket/indexes --namespace docs
 ```
 
-Flags: `--listen` (default `127.0.0.1:9200`), `--refresh-ms`, `--cache-mib` (memory of the segments cache that every index shares, default 256), `--cache-dir <dir>` (disk tier; without it the caches are memory-only; its `segments/` and `metadata/` subdirectories are wiped at startup if they were written with another block size or capacity, so changing `--cache-disk-mib` or `--cache-metadata-disk-mib` restarts that cache cold) with `--cache-disk-mib` (segments disk, default 1024), `--cache-metadata-mib` (metadata cache memory, default 32) and `--cache-metadata-disk-mib` (default 256), `--first-read <bytes>`.
+Flags: `--listen` (default `127.0.0.1:9200`), `--refresh-ms`, `--cache-mib` (memory of the segments cache that every index shares, default 256), `--cache-dir <dir>` (disk tier; without it the caches are memory-only; its `segments/` and `metadata/` subdirectories are wiped at startup if they were written with another block size or capacity, so changing `--cache-disk-mib` or `--cache-metadata-disk-mib` restarts that cache cold) with `--cache-disk-mib` (segments disk, default 1024), `--cache-metadata-mib` (metadata cache memory, default 32) and `--cache-metadata-disk-mib` (default 256), `--first-read <bytes>`, `--max-request-bytes <n>` (largest accepted request body, default 1048576), `--max-msearch-items <n>` (largest accepted `_msearch` header/body pair count, default 64).
 
-- `/{index}` resolves inside the namespace. An index outside it is 404.
-- Indexes open lazily on first use. The first request after `--refresh-ms` (default 1000; 0 checks on every request) re-reads `root.json` and moves the index to the new head, so a server sees new batches without a restart. A request in flight finishes on the snapshot it started on.
+- `/{index}` resolves inside the namespace. An index outside it, or a wildcard/comma/mixed/invalid name, is 404 `index_not_found_exception`; the server exposes only the bound namespace's indexes.
+- Indexes open lazily on first use. The first request after `--refresh-ms` (default 1000; 0 checks on every request) re-reads `root.json` and moves the index to the new head, so a server sees new batches without a restart. A request in flight finishes on the snapshot it started on, and a `_msearch` batch pins one view per index it opens for the whole batch regardless of `--refresh-ms`.
 - The server never writes. Create indexes with `spock create` and load batches with `spock load`.
 - It is built only with the `server` feature. Without it, the build pulls in no HTTP server.
 
@@ -26,10 +26,15 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 
 | Route | Does |
 |---|---|
-| `GET /` | Cluster-info response with a version block |
+| `GET /` | Cluster-info response with the OpenSearch-compatible version block |
 | `GET`, `POST /{index}/_search` | Run a query |
 | `GET`, `POST /{index}/_count` | Count the matching documents |
 | `GET /{index}/_doc/{id}` | Get a document by id |
+| `POST /_msearch` | Multi-search: NDJSON header/body pairs in order, one response or error per item (see [Multi-search](#multi-search)) |
+| `GET /{index}/_mapping` | Field mapping properties: `title`/`body` as `text`, configured timestamp as `date` |
+| `GET /{index}/_field_caps?fields=...` | Field capabilities for Save & test and field discovery (see [Field discovery and mapping](#field-discovery-and-mapping)) |
+| `GET /_cat/indices?format=json&h=...` | JSON rows for the namespace's indexes (index picker) |
+| `GET /{index}/_settings/{name}?flat_settings=true` | Only `index.number_of_shards` (the shard-count budget lookup) |
 | anything else | 404 no_handler_found_exception; a known route with the wrong method is 405 method_not_allowed_exception with an Allow header |
 
 === "Search"
@@ -62,6 +67,25 @@ The examples below assume the server listens on `localhost:9200` and the namespa
     ```sh
     curl -s localhost:9200/
     ```
+
+The root response carries an OpenSearch-compatible version block so Grafana's
+Get Version detects the OpenSearch flavor and reads the Spock version
+(`version.number` is `CARGO_PKG_VERSION`, currently `0.1.0`):
+
+```json
+{
+  "name": "spock",
+  "cluster_name": "spock",
+  "cluster_uuid": "spock",
+  "version": {
+    "distribution": "opensearch",
+    "number": "0.1.0",
+    "build_type": "spock",
+    "build_snapshot": false
+  },
+  "tagline": "Tantivy search on object storage"
+}
+```
 
 ## Request
 
@@ -226,6 +250,168 @@ The aggregation counts every matching live document (deletes applied) in the exi
 
 Unsupported shapes are explicit 400s before any read: more than one named aggregation, nested aggregations, any other aggregation type, `calendar_interval`/`fixed_interval`, unknown options (including `time_zone`), duplicate `aggs`/`aggregations`, a non-configured or missing `field`, a missing or non-`epoch_millis` `format`, malformed `min_doc_count`/`extended_bounds`, and an aggregation on an index without `spock.timestamp-field`.
 
+## Field discovery and mapping
+
+Discovery routes read the index schema and the `spock.timestamp-field` contract from table metadata, so they answer the same before and after an index has a snapshot. The server is bound to one namespace: `/{index}` resolves only the namespace's indexes, and `_cat/indices` lists only them. An unknown, wildcard, comma-separated, mixed or invalid index name is 404 `index_not_found_exception` (`no such index [<name>]`).
+
+`GET /{index}/_mapping` returns the fixed text fields and the configured timestamp as a date; the timestamp property is absent on an index without the contract:
+
+```sh
+curl -s localhost:9200/checkout-logs/_mapping
+```
+
+```json
+{
+  "checkout-logs": {
+    "mappings": {
+      "properties": {
+        "title": {"type": "text"},
+        "body": {"type": "text"},
+        "@timestamp": {"type": "date"}
+      }
+    }
+  }
+}
+```
+
+`GET /{index}/_field_caps?fields=...` returns the field capabilities that Save & test and the query editor consume. `fields` is required and non-empty: `*` returns every field, and a comma-separated list filters to the requested names (unknown names are omitted). A missing or empty `fields` is 400 `illegal_argument_exception` with reason `specified fields can't be null or empty`.
+
+```sh
+curl -s 'localhost:9200/checkout-logs/_field_caps?fields=*'
+```
+
+```json
+{
+  "indices": ["checkout-logs"],
+  "fields": {
+    "title": {"text": {"type": "text", "searchable": true, "aggregatable": false}},
+    "body": {"text": {"type": "text", "searchable": true, "aggregatable": false}},
+    "_id": {"keyword": {"type": "keyword", "searchable": true, "aggregatable": true}},
+    "@timestamp": {"date": {"type": "date", "searchable": true, "aggregatable": true}}
+  }
+}
+```
+
+On an index without `spock.timestamp-field` the timestamp entry is absent; `title`, `body` and `_id` are always reported, including on an empty index.
+
+`GET /_cat/indices` requires `format=json`. The optional `h` parameter is a comma-separated subset of `index,status,health,docs.count` (the default is all four, duplicates are collapsed; an unknown column is 400 `illegal_argument_exception` naming it and the supported columns). Rows are sorted by index name over the bound namespace. An empty namespace returns `[]`.
+
+Only the strictly `h=index` projection (the `index` column alone) lists rows from the namespace listing without opening readers or reading index metadata:
+
+```sh
+curl -s 'localhost:9200/_cat/indices?format=json&h=index'
+```
+
+```json
+[
+  {"index": "broken-logs"},
+  {"index": "checkout-logs"}
+]
+```
+
+Any projection that includes `status`, `health`, or `docs.count` resolves each index independently with the same availability rule as the full row, so a status or health value never claims health without checking. Healthy rows report `status: "open"`, `health: "green"` (and `docs.count` as the live `View::num_docs()` decimal string when requested; deleted documents do not count). An index whose reader or metadata cannot be opened, or whose metadata refresh fails, reports `status: "unavailable"`, `health: "red"` (and `docs.count: null` when requested). Only requested columns are emitted, so `h=index,docs.count` yields `{"index": "broken-logs", "docs.count": null}`, and `h=index,status,health` reports the broken index as `unavailable`/`red`. Healthy indexes still appear and keep serving their routes; an unavailable row reflects the most recent root check and can persist until the next successful refresh check (it never reports a wrong count).
+
+```sh
+curl -s 'localhost:9200/_cat/indices?format=json&h=index,status,health,docs.count'
+```
+
+```json
+[
+  {"index": "broken-logs", "status": "unavailable", "health": "red", "docs.count": null},
+  {"index": "checkout-logs", "status": "open", "health": "green", "docs.count": "7"}
+]
+```
+
+`GET /{index}/_settings/{name}?flat_settings=true` serves the shard-count lookup for metric queries with a terms group-by. Only `index.number_of_shards` is available, and `flat_settings=true` is required:
+
+```sh
+curl -s 'localhost:9200/checkout-logs/_settings/index.number_of_shards?flat_settings=true'
+```
+
+```json
+{
+  "checkout-logs": {
+    "settings": {
+      "index.number_of_shards": "1"
+    }
+  }
+}
+```
+
+Another setting name or a missing/non-true `flat_settings` is 400 `illegal_argument_exception`; a missing index is 404 `index_not_found_exception`.
+
+## Multi-search
+
+`POST /_msearch` runs NDJSON header/body pairs through the same search path as `_search` and returns one result per item in request order. A single trailing newline is allowed. A header accepts only `index` (required, one valid Spock index name), optional `ignore_unavailable` (boolean), and optional `search_type` (`"query_then_fetch"` only). A success and a missing-index item:
+
+```sh
+curl -s localhost:9200/_msearch -H 'content-type: application/x-ndjson' --data-binary $'{"index":"checkout-logs","ignore_unavailable":true,"search_type":"query_then_fetch"}\n{"query":{"match_all":{}},"size":0}\n{"index":"checkout-missing"}\n{}\n'
+```
+
+returns:
+
+```json
+{
+  "took": 2,
+  "responses": [
+    {
+      "took": 2,
+      "timed_out": false,
+      "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0},
+      "hits": {"total": {"value": 7, "relation": "eq"}, "max_score": null, "hits": []},
+      "status": 200
+    },
+    {
+      "error": {
+        "root_cause": [{"type": "index_not_found_exception", "reason": "no such index [checkout-missing]"}],
+        "type": "index_not_found_exception",
+        "reason": "no such index [checkout-missing]"
+      },
+      "status": 404
+    }
+  ]
+}
+```
+
+- **Envelope**: an empty body, blank line, odd line count, non-UTF-8 body, or a header/body line that is not a JSON object is a whole-request 400 `parsing_exception` before any item runs.
+- **Headers**: an unknown key, a non-string or empty `index`, a wildcard/comma/invalid index name, a non-boolean `ignore_unavailable`, or a `search_type` other than `query_then_fetch` is a per-item 400 `parsing_exception`. A valid header naming an index outside the namespace or an index with no root is a per-item 404 `index_not_found_exception`. A malformed item body is a per-item error with its own status (for example 400 `parsing_exception`); later items still run.
+- **Items**: a success is the existing search `Response` plus `"status": 200`; a failure is the OpenSearch error JSON with its own `"status"`. Order is preserved. The outer response is HTTP 200 `{"took": <sum of successful items' took>, "responses": [...]}` even when some items failed. A batch pins one `View` per successfully opened index for the whole request: the first item that opens an index resolves its current snapshot, every later item naming that index searches the same snapshot regardless of `--refresh-ms`, and a warm same-index batch at `--refresh-ms 0` performs one root check for that index. Header, envelope and body parse, open, and search errors remain item-local (per-item status); a failed open is not cached, so a later item or request can retry it.
+- **Query parameters**: the body parameters (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`) are 400 `illegal_argument_exception`; other query parameters such as `max_concurrent_shard_requests=5` are ignored.
+- **Limits**: a request body larger than `--max-request-bytes` (default 1,048,576, 1 MiB) returns 413 `content_too_large_exception` before any index or storage read; more than `--max-msearch-items` (default 64) header/body pairs returns a whole-request 400 `illegal_argument_exception` naming the count and the limit before any item is parsed or executed. These whole-request rejections do not affect a later allowed query or batch.
+
+## Grafana data source connection
+
+Point Grafana's stock OpenSearch data source directly at `spock serve`; there is no plugin and no path prefix. With the pinned Grafana 13.4.1 and `grafana-opensearch-datasource` 2.34.9:
+
+| Setting | Value |
+|---|---|
+| URL | `http://<spock-host>:<port>` — the `spock serve` base URL with no path prefix (default listen `127.0.0.1:9200`) |
+| Index / database | `checkout-logs` — the named Spock index created with `spock create --index checkout-logs --timestamp-field @timestamp` |
+| Time field | `@timestamp` (reported as type `date` by `_field_caps`) |
+| Flavor | `opensearch` |
+| Version | The value from Get Version / the root `version.number` (currently `0.1.0`, from `CARGO_PKG_VERSION`) |
+| Log message field | `body` (optional) |
+
+Provisioning example:
+
+```yaml
+apiVersion: 1
+datasources:
+  - name: Spock checkout logs
+    uid: spock-checkout
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://spock:9200          # http://<spock-host>:<port>, no path prefix
+    jsonData:
+      database: checkout-logs
+      flavor: opensearch
+      version: "0.1.0"              # from GET / version.number
+      timeField: "@timestamp"
+      logMessageField: body
+```
+
+Save & test flow: Grafana calls `GET <url>/<index>/_field_caps?fields=*` for the configured index and passes when `@timestamp` appears with type `date`. Get Version calls `GET <url>/` and detects OpenSearch from `version.distribution`; field discovery reads `_field_caps` and `_mapping`, and the index picker reads `_cat/indices?format=json&h=index,status,health,docs.count`. Queries use `POST <url>/_msearch?max_concurrent_shard_requests=5` (the query parameter is ignored). An unknown, wildcard, mixed, or invalid index gets the OpenSearch-shaped 404 `index_not_found_exception`, which Save & test surfaces as a health error. The server exposes only its bound namespace, so indexes in other namespaces are not reachable through this data source. `bash engg/grafana/verify/verify.sh` exercises this direct connection with the pinned Grafana and data source versions.
+
 ## Response
 
 ```json
@@ -268,10 +454,11 @@ Errors have the OpenSearch shape:
 |---|---|---|
 | 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, a wrong type, an empty or multi-bound range, or a malformed `minimum_should_match` |
 | 400 | `parsing_exception` | An aggregation shape outside one named `date_histogram` (multiple or nested aggregations, another type, calendar or sub-second or malformed interval, missing or non-`epoch_millis` `format`, another field, malformed `extended_bounds`/`min_doc_count`, unknown option), a `date_histogram` without `extended_bounds` on a query lacking both sides of a timestamp range in guaranteed `must`/`filter` clauses, `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key (including `aggs`) on an index without `spock.timestamp-field` |
-| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, a negative `min_doc_count`, an out-of-range or misordered `extended_bounds`, a non-positive direct-construction `interval_ms`, an aggregation whose requested or match-expanded grid spans more than 10,000 buckets, or a timestamp range bound outside the representable epoch-millisecond range |
-| 501 | `unsupported_operation_exception` | A clause that parses but cannot be executed on cold object storage: `exists`, `fuzziness` on `match`/`multi_match`, `regexp`, `wildcard`, `range` on `attrs.<key>`, `prefix` on `attrs.<key>`, and a timestamp `range` on an index without the timestamp contract (naming `spock.timestamp-field`) |
-| 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`); put it in the body |
-| 404 | `index_not_found_exception` | No such index in the server's namespace, or a name that is not a valid index name |
+| 400 | `parsing_exception` | A malformed `_msearch` envelope (empty body, blank line, odd line count, non-UTF-8 body, or a non-object line) for the whole request; a per-item bad header (unknown key, non-string index, wildcard/comma/invalid index name, non-boolean `ignore_unavailable`, or a `search_type` other than `query_then_fetch`) or a malformed item body |
+| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, a negative `min_doc_count`, an out-of-range or misordered `extended_bounds`, a non-positive direct-construction `interval_ms`, an aggregation whose requested or match-expanded grid spans more than 10,000 buckets, a timestamp range bound outside the representable epoch-millisecond range, `_field_caps` with missing or empty `fields`, `_cat/indices` without `format=json` or with an unknown `h` column, or `_settings` with another setting name or without `flat_settings=true` |
+| 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`) on `_search`, `_count` or `_msearch`; put it in the body. Also `_msearch` with more header/body pairs than `--max-msearch-items` (default 64), rejected before any item is parsed or executed |
+| 404 | `index_not_found_exception` | No such index in the server's namespace, or a missing, wildcard, comma-separated, mixed or invalid index name (on index routes, and per item in `_msearch` for a valid missing index) |
+| 413 | `content_too_large_exception` | A request body larger than `--max-request-bytes` (default 1,048,576), rejected before any index or storage read |
 | 404 | `no_handler_found_exception` | Any route outside the table above |
 | 405 | `method_not_allowed_exception` | A known route with the wrong method; the `Allow` header lists the right ones |
 
@@ -279,4 +466,4 @@ On the CLI, `spock query --dsl <file>` (`-` reads stdin) prints the `_search` re
 
 ## What is not supported
 
-No writes over HTTP (use `spock load`), no `update`, and only the single `date_histogram` aggregation (multiple or nested aggregations and other aggregation types are refused), no highlighting or snippets. The server's routes are the table above; `_msearch` (the batched envelope Grafana uses) and `_field_caps` are not served yet — they are later issues' scope. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer.
+No writes over HTTP (use `spock load`), no `update`, and only the single `date_histogram` aggregation (multiple or nested aggregations and other aggregation types are refused), no highlighting or snippets. The server exposes only its bound namespace, and only the routes in the table above: PPL (`_plugins/_ppl`), alerting, ingestion over the HTTP API, and wildcard or mixed-index queries (including wildcard, comma-separated or mixed index names in `_msearch` headers) are follow-up or unsupported scope and are refused with the errors above rather than approximated. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer. The stock OpenSearch 3.10.1 capture in `fixtures/grafana/` remains the compatibility reference; the deployed integration is Grafana connecting directly to `spock serve` with no plugin or path prefix.

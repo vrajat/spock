@@ -2,8 +2,8 @@
 
 Runs the pinned stack and records every HTTP exchange Grafana's OpenSearch
 data source emits, against real OpenSearch. The sanitized captures become
-`fixtures/grafana/` in the repository root, which pin the exact bytes the
-Spock plugin (#23) and query surface (#24, #25) must answer.
+`fixtures/grafana/` in the repository root, which pin the exact bytes
+`spock serve` (#23) and the query surface (#24, #25) must answer.
 
 This is the capture rig, not the shipped stack of #26; it differs on purpose:
 a recording proxy sits between Grafana and OpenSearch, security is disabled so

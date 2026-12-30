@@ -15,7 +15,7 @@ use crate::server::App;
 type Api<T = Response> = Result<T, OsError>;
 
 /// A JSON response.
-fn json_response(status: StatusCode, body: &impl Serialize) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: &impl Serialize) -> Response {
     let bytes = serde_json::to_vec(body).expect("responses serialize");
     (
         status,
@@ -49,7 +49,7 @@ const BODY_PARAMS: [&str; 9] = [
     "default_operator",
 ];
 
-fn check_params(query: Option<String>) -> Api<()> {
+pub(crate) fn check_params(query: Option<String>) -> Api<()> {
     let Some(query) = query else { return Ok(()) };
     for pair in query.split('&') {
         let name = pair.split('=').next().unwrap_or("");
@@ -62,13 +62,62 @@ fn check_params(query: Option<String>) -> Api<()> {
     Ok(())
 }
 
+/// Query parameters as `(name, value)` pairs, percent-decoded.
+pub(crate) fn query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+    let Some(query) = query else { return vec![] };
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((name, value)) => (percent_decode(name), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub(crate) async fn info() -> Response {
     json_response(
         StatusCode::OK,
         &json!({
             "name": "spock",
             "cluster_name": "spock",
-            "version": {"number": env!("CARGO_PKG_VERSION")},
+            "cluster_uuid": "spock",
+            "version": {
+                "distribution": "opensearch",
+                "number": env!("CARGO_PKG_VERSION"),
+                "build_type": "spock",
+                "build_snapshot": false,
+            },
             "tagline": "Tantivy search on object storage",
         }),
     )
@@ -168,7 +217,7 @@ pub(crate) async fn json_errors(res: Response) -> Response {
             "method_not_allowed_exception",
             "Incorrect HTTP method for this route".to_string(),
         ),
-        StatusCode::PAYLOAD_TOO_LARGE => ("illegal_argument_exception", text),
+        StatusCode::PAYLOAD_TOO_LARGE => ("content_too_large_exception", text),
         _ => ("parsing_exception", text),
     };
     let mut out = OsError::new(status.as_u16(), kind, reason).into_response();

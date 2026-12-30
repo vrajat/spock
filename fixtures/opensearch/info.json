@@ -8,9 +8,13 @@
   "expect": {
     "name": "spock",
     "cluster_name": "spock",
+    "cluster_uuid": "spock",
     "version": {
-      "number": "<string>"
+      "distribution": "opensearch",
+      "number": "<string>",
+      "build_type": "spock",
+      "build_snapshot": false
     },
-    "tagline": "<string>"
+    "tagline": "Tantivy search on object storage"
   }
 }

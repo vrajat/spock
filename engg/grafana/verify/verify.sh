@@ -1,0 +1,855 @@
+#!/usr/bin/env bash
+# Verify stock Grafana 13.4.1 (grafana-opensearch-datasource 2.34.9) pointed
+# directly at a running `spock serve` (#23 task C). No OpenSearch server or
+# OpenSearch plugin is involved.
+#
+#   bash engg/grafana/verify/verify.sh [--keep]
+#
+# Run from anywhere (paths resolve from this file); usually from the repo root.
+# Builds spock with --features server, seeds a fresh file:// root with the
+# seven-event checkout corpus through the CLI, starts `spock serve` on
+# 127.0.0.1, runs Grafana (network host, bound to 127.0.0.1) with the pinned
+# data source plugin mounted read-only, creates the data source through the
+# admin API, and runs the checks below. Every check prints PASS/FAIL and the
+# script exits nonzero if any fails.
+#
+# Isolation:
+# - A non-blocking exclusive flock on .state/run.lock is held for this
+#   checkout's lifetime; a concurrent invocation in the same checkout refuses
+#   to start (nonzero) without touching scratch, containers or processes.
+# - Each invocation gets its own run directory .state/runs/<run-id>/ (root,
+#   logs, dumps, pid/container-id files). The downloaded datasource plugin is
+#   cached once under .state/plugins/ and installed atomically. Successful past
+#   runs are pruned to the newest 10; --keep and failed run directories are
+#   preserved.
+# - Each invocation creates a uniquely named Grafana container
+#   spock-grafana-verify-<repo-hash>-<run-id>; logs and cleanup use the
+#   container ID returned by `docker run -d`, never a shared name. The exit
+#   trap stops only this run's spock serve and removes only this run's
+#   container, unless --keep is passed.
+# - With --keep the lock is released on exit, but the container, spock process
+#   and run directory remain; the unique container name/ID, pid, ports and
+#   paths are printed for manual cleanup, and a later run uses a new run
+#   directory without touching them.
+#
+# Builds into CARGO_TARGET_DIR when set (useful when this checkout shares a
+# Cargo cache with another repo), otherwise <repo>/target. Immediately after
+# the build succeeds, the executable is copied into this invocation's run
+# directory (.state/runs/<run-id>/spock); seeding and serving use that
+# run-private absolute path, so another checkout rebuilding in a shared target
+# cannot replace the binary this run is using.
+#
+# Requires: bash, docker, curl, python3, cargo, flock.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
+
+KEEP=false
+for arg in "$@"; do
+    case "$arg" in
+        --keep) KEEP=true ;;
+        -h|--help)
+            awk 'NR == 1 { next } /^set -euo/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $arg" >&2
+            echo "usage: bash engg/grafana/verify/verify.sh [--keep]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+GRAFANA_IMAGE=grafana/grafana:13.4.1
+DS_VERSION=2.34.9
+DS_ID=grafana-opensearch-datasource
+DS_ZIP_URL="https://grafana.com/api/plugins/$DS_ID/versions/$DS_VERSION/download"
+DS_UID=spock-checkout
+NAMESPACE=verify
+INDEX=checkout-logs
+SEED="$REPO_ROOT/engg/grafana/stack/seed/seed.ndjson"
+
+STATE="$SCRIPT_DIR/.state"
+PLUGIN_DIR="$STATE/plugins/$DS_ID"
+LOCK_FILE="$STATE/run.lock"
+RUNS_DIR="$STATE/runs"
+MAX_PASSED_RUNS=10
+
+SPOCK_PID=""
+SPOCK_PORT=""
+GRAFANA_PORT=""
+CONTAINER_ID=""
+
+command -v flock >/dev/null 2>&1 || {
+    echo "FAIL: flock is required (util-linux)" >&2
+    exit 1
+}
+
+# Acquire the per-checkout lock before creating scratch or touching Docker.
+mkdir -p "$STATE"
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "FAIL: another verify.sh run is active in this checkout (lock held: $LOCK_FILE); refusing to start" >&2
+    exit 1
+fi
+
+REPO_HASH=$(python3 - "$REPO_ROOT" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])
+PY
+)
+RUN_ID="$(date -u +%Y%m%d%H%M%S)-$$-$RANDOM"
+CONTAINER_NAME="spock-grafana-verify-${REPO_HASH}-${RUN_ID}"
+
+RUN_DIR="$RUNS_DIR/$RUN_ID"
+ROOT_DIR="$RUN_DIR/root"
+LOGS="$RUN_DIR/logs"
+DUMPS="$RUN_DIR/dumps"
+SPOCK_PID_FILE="$RUN_DIR/spock.pid"
+CONTAINER_ID_FILE="$RUN_DIR/container-id"
+CONTAINER_NAME_FILE="$RUN_DIR/container-name"
+STATUS_FILE="$RUN_DIR/status"
+
+mkdir -p "$ROOT_DIR" "$LOGS" "$DUMPS" "$STATE/plugins"
+printf '%s\n' "$CONTAINER_NAME" >"$CONTAINER_NAME_FILE"
+
+prune_passed_runs() {
+    python3 - "$RUNS_DIR" "$MAX_PASSED_RUNS" <<'PY'
+import shutil, sys
+from pathlib import Path
+
+runs = Path(sys.argv[1])
+keep = int(sys.argv[2])
+passed = []
+if runs.is_dir():
+    for entry in runs.iterdir():
+        if not entry.is_dir():
+            continue
+        status = entry / "status"
+        try:
+            if status.read_text().strip() == "passed":
+                passed.append(entry)
+        except OSError:
+            continue
+passed.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+for old in passed[keep:]:
+    shutil.rmtree(old, ignore_errors=True)
+PY
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+
+    # Dump Grafana logs from the container ID this invocation created only.
+    if [ -n "$CONTAINER_ID" ] && docker inspect "$CONTAINER_ID" >/dev/null 2>&1; then
+        docker logs "$CONTAINER_ID" >"$LOGS/grafana-docker.log" 2>&1 || true
+    fi
+
+    local status=failed
+    if [ "$rc" -eq 0 ]; then
+        if [ "$KEEP" = true ]; then status=kept; else status=passed; fi
+    fi
+    printf '%s\n' "$status" >"$STATUS_FILE" 2>/dev/null || true
+
+    if [ "$KEEP" = true ]; then
+        local cid="${CONTAINER_ID:-<not-started>}"
+        local cname="${CONTAINER_NAME:-<not-created>}"
+        local spid="${SPOCK_PID:-<not-started>}"
+        echo ">> --keep: leaving this run's resources running (lock released)"
+        echo ">>   container: $cname (id $cid)"
+        echo ">>   spock pid: $spid  http://127.0.0.1:${SPOCK_PORT:-?}  grafana http://127.0.0.1:${GRAFANA_PORT:-?}"
+        echo ">>   run dir:   $RUN_DIR"
+        echo ">>   cleanup:   kill $spid 2>/dev/null || true; docker rm -f $cid; rm -rf '$RUN_DIR'"
+    else
+        # Stop only this invocation's spock process and remove only the
+        # container ID returned by this invocation's `docker run -d`.
+        if [ -n "$SPOCK_PID" ] && kill -0 "$SPOCK_PID" 2>/dev/null; then
+            kill "$SPOCK_PID" 2>/dev/null || true
+            wait "$SPOCK_PID" 2>/dev/null || true
+        fi
+        if [ -n "$CONTAINER_ID" ]; then
+            docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ "$status" = passed ]; then
+        prune_passed_runs || true
+    fi
+    echo ">> run artifacts: $RUN_DIR (status: $status)"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- 1. build Spock, fetch the pinned plugin, find the image ---------------
+echo ">> building spock (--features server)"
+if ! (cd "$REPO_ROOT" && cargo build --features server) >"$LOGS/cargo-build.log" 2>&1; then
+    tail -n 60 "$LOGS/cargo-build.log" >&2
+    echo "FAIL build: cargo build --features server failed (log: $LOGS/cargo-build.log)" >&2
+    exit 1
+fi
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+if [[ "$TARGET_DIR" != /* ]]; then
+    TARGET_DIR="$REPO_ROOT/$TARGET_DIR"
+fi
+BUILT_SPOCK="$TARGET_DIR/debug/spock"
+if [ ! -x "$BUILT_SPOCK" ]; then
+    echo "FAIL build: missing $BUILT_SPOCK" >&2
+    exit 1
+fi
+# Bind this invocation to the binary just built: copy it into the run
+# directory (pruned with the run) before any seed/serve command uses it, so a
+# later rebuild in a shared CARGO_TARGET_DIR cannot swap it under this run.
+SPOCK="$RUN_DIR/spock"
+cp -p -- "$BUILT_SPOCK" "$SPOCK"
+if [ ! -x "$SPOCK" ]; then
+    echo "FAIL build: run-private binary missing or not executable: $SPOCK" >&2
+    exit 1
+fi
+echo ">> using run-private spock binary: $SPOCK (copied from $BUILT_SPOCK)"
+
+ensure_plugin() {
+    if [ -f "$PLUGIN_DIR/plugin.json" ]; then
+        find "$PLUGIN_DIR" -name 'gpx_*' -exec chmod +x {} +
+        return 0
+    fi
+    echo ">> downloading $DS_ID $DS_VERSION"
+    local tmp="$RUN_DIR/plugin-download"
+    rm -rf "$tmp"
+    mkdir -p "$tmp/unzip"
+    curl -fsSL "$DS_ZIP_URL" -o "$tmp/ds.zip"
+    python3 -m zipfile -e "$tmp/ds.zip" "$tmp/unzip"
+    local src
+    if [ -f "$tmp/unzip/plugin.json" ]; then
+        src="$tmp/unzip"
+    else
+        src="$tmp/unzip/$DS_ID"
+    fi
+    if [ ! -f "$src/plugin.json" ]; then
+        echo "FAIL: downloaded $DS_ID archive has no plugin.json" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    # The zip ships backend binaries without the exec bit; Grafana mounts the
+    # plugin directory read-only, so make them executable before installing.
+    find "$src" -name 'gpx_*' -exec chmod +x {} +
+    # Install atomically under a short cache lock; a concurrent run reuses a
+    # complete entry instead of clobbering the download.
+    exec 8>"$STATE/plugins/.lock"
+    flock -x 8
+    if [ ! -f "$PLUGIN_DIR/plugin.json" ]; then
+        if [ -e "$PLUGIN_DIR" ]; then
+            rm -rf "$PLUGIN_DIR"
+        fi
+        if ! mv -T "$src" "$PLUGIN_DIR"; then
+            flock -u 8
+            exec 8>&-
+            rm -rf "$tmp"
+            echo "FAIL: could not install plugin cache at $PLUGIN_DIR" >&2
+            return 1
+        fi
+    fi
+    flock -u 8
+    exec 8>&-
+    find "$PLUGIN_DIR" -name 'gpx_*' -exec chmod +x {} +
+    rm -rf "$tmp"
+    test -f "$PLUGIN_DIR/plugin.json"
+}
+ensure_plugin
+
+if ! docker image inspect "$GRAFANA_IMAGE" >/dev/null 2>&1; then
+    echo ">> pulling $GRAFANA_IMAGE"
+    docker pull "$GRAFANA_IMAGE"
+else
+    echo ">> using cached $GRAFANA_IMAGE"
+fi
+
+# --- 2. seed a fresh file:// root through the CLI ---------------------------
+echo ">> seeding $INDEX (seven-event corpus)"
+ROOT_URL="file://$ROOT_DIR"
+{
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$INDEX" \
+        create --timestamp-field @timestamp
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$INDEX" \
+        load --batch "$SEED" --batch-id 1
+} >"$LOGS/seed.log" 2>&1
+
+# --- 3. start spock serve and Grafana --------------------------------------
+pick_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+port = s.getsockname()[1]
+s.close()
+print(port)
+PY
+}
+
+SPOCK_PORT=$(pick_port)
+GRAFANA_PORT=$(pick_port)
+while [ "$GRAFANA_PORT" = "$SPOCK_PORT" ]; do
+    GRAFANA_PORT=$(pick_port)
+done
+
+echo ">> starting spock serve on 127.0.0.1:$SPOCK_PORT"
+# Close the checkout lock fd (9) in this long-lived child: --keep leaves spock
+# running after the script exits, and it must not keep the lock held.
+"$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" serve \
+    --listen "127.0.0.1:$SPOCK_PORT" >"$LOGS/spock-serve.log" 2>&1 9>&- &
+SPOCK_PID=$!
+echo "$SPOCK_PID" >"$SPOCK_PID_FILE"
+
+wait_url() {
+    local name="$1" url="$2" deadline="$3" pid="${4:-}"
+    local start=$SECONDS
+    while [ $((SECONDS - start)) -lt "$deadline" ]; do
+        if curl -fsS -m 3 "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            echo "FAIL start: $name exited before becoming ready" >&2
+            return 1
+        fi
+        sleep 0.5
+    done
+    echo "FAIL start: $name not ready within ${deadline}s ($url)" >&2
+    return 1
+}
+
+if ! wait_url "spock serve" "http://127.0.0.1:$SPOCK_PORT/" 30 "$SPOCK_PID"; then
+    cat "$LOGS/spock-serve.log" >&2 || true
+    exit 1
+fi
+
+SPOCK_BASE="http://127.0.0.1:$SPOCK_PORT"
+curl -fsS "$SPOCK_BASE/" >"$LOGS/spock-root.json"
+SPOCK_VERSION=$(python3 - "$LOGS/spock-root.json" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1]))["version"]["number"])
+PY
+)
+echo ">> spock version: $SPOCK_VERSION"
+
+echo ">> starting Grafana $GRAFANA_IMAGE on 127.0.0.1:$GRAFANA_PORT (network host, container $CONTAINER_NAME)"
+# --network host shares the loopback namespace with spock serve: Grafana's
+# datasource URL is http://127.0.0.1:<spock port> directly, and Grafana itself
+# binds 127.0.0.1 only through GF_SERVER_HTTP_ADDR.
+CONTAINER_ID=$(docker run -d --name "$CONTAINER_NAME" \
+    --network host \
+    -e GF_SERVER_HTTP_ADDR=127.0.0.1 \
+    -e GF_SERVER_HTTP_PORT="$GRAFANA_PORT" \
+    -e GF_AUTH_ANONYMOUS_ENABLED=true \
+    -e GF_AUTH_ANONYMOUS_ORG_ROLE=Admin \
+    -e GF_SECURITY_ADMIN_PASSWORD=admin \
+    -v "$STATE/plugins:/var/lib/grafana/plugins:ro" \
+    "$GRAFANA_IMAGE")
+echo "$CONTAINER_ID" >"$CONTAINER_ID_FILE"
+echo "$CONTAINER_ID" >"$LOGS/grafana-container-id.txt"
+
+GRAFANA_BASE="http://127.0.0.1:$GRAFANA_PORT"
+if ! wait_url "grafana" "$GRAFANA_BASE/api/health" 300; then
+    docker logs "$CONTAINER_ID" >"$LOGS/grafana-docker.log" 2>&1 || true
+    tail -n 60 "$LOGS/grafana-docker.log" >&2 || true
+    exit 1
+fi
+
+# --- 4/5. create the data source and run every check ------------------------
+export SPOCK_URL="$SPOCK_BASE"
+export GRAFANA_URL="$GRAFANA_BASE"
+export DS_UID
+export SPOCK_VERSION
+export DUMPS
+
+python3 - <<'PY'
+import base64
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SPOCK = os.environ["SPOCK_URL"].rstrip("/")
+GRAFANA = os.environ["GRAFANA_URL"].rstrip("/")
+DS_UID = os.environ["DS_UID"]
+SPOCK_VERSION = os.environ["SPOCK_VERSION"]
+DUMPS = Path(os.environ["DUMPS"])
+DUMPS.mkdir(parents=True, exist_ok=True)
+AUTH = "Basic " + base64.b64encode(b"admin:admin").decode()
+
+FROM_MS = 1797768000000
+TO_MS = 1797768179999
+BUCKET_STARTS = [1797768000000, 1797768060000, 1797768120000]
+LOGS_BODIES_DESC = [
+    "timeout writing confirmation",
+    "timeout retrying inventory",
+    "timeout contacting inventory",
+]
+MAX_REQUEST_BYTES = 1_048_576
+MAX_MSEARCH_ITEMS = 64
+
+
+def http(method, url, data=None, headers=None, timeout=30):
+    req = urllib.request.Request(url, data=data, method=method)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    if url.startswith(GRAFANA + "/") or url == GRAFANA:
+        req.add_header("Authorization", AUTH)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+
+def dump(name, raw):
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        (DUMPS / f"{name}.txt").write_bytes(raw)
+        return None
+    (DUMPS / f"{name}.json").write_text(json.dumps(parsed, indent=2) + "\n")
+    return parsed
+
+
+def jbody(name, raw):
+    body = dump(name, raw)
+    if body is None:
+        raise AssertionError(f"{name}: response is not JSON: {raw[:200]!r}")
+    return body
+
+
+def assert_opensearch_error(body, status, kind, what):
+    assert isinstance(body, dict), f"{what}: body is not an object: {body!r}"
+    assert body.get("status") == status, f"{what}: status={body.get('status')!r}, expected {status}"
+    err = body.get("error")
+    assert isinstance(err, dict), f"{what}: missing error object: {body}"
+    assert err.get("type") == kind, f"{what}: error.type={err.get('type')!r}, expected {kind!r}"
+    roots = err.get("root_cause")
+    assert isinstance(roots, list) and roots, f"{what}: missing error.root_cause: {err}"
+    assert roots[0].get("type") == kind, f"{what}: root_cause type={roots[0].get('type')!r}, expected {kind!r}"
+    assert isinstance(err.get("reason"), str) and err["reason"], f"{what}: missing error.reason"
+
+
+results = []
+
+
+def check(name, fn):
+    try:
+        detail = fn()
+        results.append((name, True, detail))
+        print(f"PASS {name}: {detail}", flush=True)
+    except AssertionError as exc:
+        results.append((name, False, str(exc)))
+        print(f"FAIL {name}: {exc}", flush=True)
+    except Exception as exc:
+        results.append((name, False, f"{type(exc).__name__}: {exc}"))
+        print(f"FAIL {name}: {type(exc).__name__}: {exc}", flush=True)
+
+
+def check_seed_count():
+    status, _, raw = http("GET", f"{SPOCK}/checkout-logs/_count")
+    body = jbody("seed-checkout-count", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    assert body.get("count") == 7, f"expected count 7, got {body.get('count')!r}"
+    return "/checkout-logs/_count count=7"
+
+
+def create_datasource():
+    payload = {
+        "name": "Spock checkout logs",
+        "uid": DS_UID,
+        "type": "grafana-opensearch-datasource",
+        "access": "proxy",
+        "url": SPOCK,
+        "jsonData": {
+            "database": "checkout-logs",
+            "timeField": "@timestamp",
+            "flavor": "opensearch",
+            "version": SPOCK_VERSION,
+            "logMessageField": "body",
+        },
+    }
+    status, _, raw = http(
+        "POST",
+        f"{GRAFANA}/api/datasources",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    body = jbody("datasource-create", raw)
+    assert status in (200, 201), f"HTTP {status}: {body}"
+    ds = body.get("datasource") if isinstance(body, dict) else None
+    if isinstance(ds, dict) and "uid" in ds:
+        assert ds["uid"] == DS_UID, f"created uid={ds.get('uid')!r}"
+    elif isinstance(body, dict) and "uid" in body:
+        assert body["uid"] == DS_UID, f"created uid={body.get('uid')!r}"
+    return f"uid={DS_UID} url={SPOCK} database=checkout-logs timeField=@timestamp version={SPOCK_VERSION}"
+
+
+def check_save_test():
+    status, _, raw = http("GET", f"{GRAFANA}/api/datasources/uid/{DS_UID}/health")
+    body = jbody("a-save-test-health", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    assert body.get("status") == "OK", f"status={body.get('status')!r} body={body}"
+    msg = body.get("message", "")
+    low = msg.lower()
+    assert (
+        "@timestamp" in msg
+        or "time field" in low
+        or ("date" in low and "timestamp" in low)
+    ), f"health message does not mention the time field: {msg!r}"
+    return f"HTTP 200 status=OK message={msg!r}"
+
+
+def check_version_detect():
+    url = f"{GRAFANA}/api/datasources/uid/{DS_UID}/resources/"
+    status, _, raw = http("GET", url)
+    name = "b-version-detect"
+    if status != 200:
+        status, _, raw = http("GET", url.rstrip("/"))
+        name = "b-version-detect-noslash"
+    body = jbody(name, raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    version = body.get("version")
+    assert isinstance(version, dict), f"missing version block: {body}"
+    assert version.get("distribution") == "opensearch", (
+        f"version.distribution={version.get('distribution')!r}"
+    )
+    assert version.get("number") == SPOCK_VERSION, (
+        f"version.number={version.get('number')!r}, expected {SPOCK_VERSION!r}"
+    )
+    return f"distribution=opensearch number={SPOCK_VERSION}"
+
+
+def check_field_caps():
+    url = (
+        f"{GRAFANA}/api/datasources/uid/{DS_UID}"
+        "/resources/checkout-logs/_field_caps?fields=*"
+    )
+    status, _, raw = http("GET", url)
+    body = jbody("c-field-caps", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    assert "checkout-logs" in body.get("indices", []), f"indices={body.get('indices')!r}"
+    fields = body.get("fields", {})
+    assert "@timestamp" in fields, f"missing @timestamp in fields: {list(fields)}"
+    date = fields["@timestamp"].get("date", {})
+    assert date.get("type") == "date", f"@timestamp caps={fields['@timestamp']}"
+    for name in ("body", "title"):
+        assert name in fields, f"missing {name} in fields: {list(fields)}"
+    return "@timestamp.date.type=date, body and title present"
+
+
+def check_mapping():
+    url = f"{GRAFANA}/api/datasources/uid/{DS_UID}/resources/checkout-logs/_mapping"
+    status, _, raw = http("GET", url)
+    body = jbody("c-mapping", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    mapping = body.get("checkout-logs")
+    assert isinstance(mapping, dict), f"missing checkout-logs mapping: {body}"
+    props = mapping.get("mappings", {}).get("properties", {})
+    ts = props.get("@timestamp", {})
+    assert ts.get("type") == "date", f"@timestamp mapping={ts!r}"
+    return "checkout-logs @timestamp type=date"
+
+
+def check_cat_indices():
+    url = (
+        f"{GRAFANA}/api/datasources/uid/{DS_UID}"
+        "/resources/_cat/indices?format=json&h=index,status,health,docs.count"
+    )
+    status, _, raw = http("GET", url)
+    body = jbody("c-cat-indices", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    assert isinstance(body, list), f"expected a JSON array: {body}"
+    row = next((r for r in body if isinstance(r, dict) and r.get("index") == "checkout-logs"), None)
+    assert row is not None, f"checkout-logs missing from {body}"
+    assert row.get("docs.count") == "7", f"docs.count={row.get('docs.count')!r}"
+    return f"checkout-logs docs.count=7 ({row})"
+
+
+def ds_query(name, query, extras):
+    target = {
+        "refId": "A",
+        "datasource": {"type": "grafana-opensearch-datasource", "uid": DS_UID},
+        "query": query,
+        "queryType": "lucene",
+        "intervalMs": 60000,
+        "maxDataPoints": 1000,
+    }
+    target.update(extras)
+    status, _, raw = http(
+        "POST",
+        f"{GRAFANA}/api/ds/query",
+        data=json.dumps({"queries": [target], "from": str(FROM_MS), "to": str(TO_MS)}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    body = jbody(name, raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    assert "results" in body and "A" in body["results"], f"no result A: {body}"
+    res = body["results"]["A"]
+    assert not res.get("error"), f"query error: {res.get('error')}"
+    assert res.get("frames"), f"no data frames: {res}"
+    return res
+
+
+def logs_extras():
+    return {
+        "luceneQueryType": "",
+        "format": "logs",
+        "timeField": "@timestamp",
+        "metrics": [{"id": "1", "type": "logs", "settings": {"size": "500"}}],
+        "bucketAggs": [],
+    }
+
+
+def count_extras():
+    return {
+        "luceneQueryType": "Metric",
+        "format": "time_series",
+        "timeField": "@timestamp",
+        "metrics": [{"id": "1", "type": "count"}],
+        "bucketAggs": [
+            {
+                "id": "2",
+                "type": "date_histogram",
+                "field": "@timestamp",
+                "settings": {"interval": "60s", "min_doc_count": "0", "trimEdges": "0"},
+            }
+        ],
+    }
+
+
+def check_explore_logs():
+    res = ds_query(
+        "d1-explore-logs",
+        "title:checkout AND body:timeout",
+        logs_extras(),
+    )
+    best = None
+    for frame in res["frames"]:
+        schema = frame.get("schema", {}).get("fields", [])
+        for i, field in enumerate(schema):
+            vals = frame["data"]["values"][i]
+            if vals and all(isinstance(v, str) for v in vals if v is not None):
+                score = sum(1 for v in vals if v)
+                if best is None or score > best[1]:
+                    best = (vals, score, field.get("name"))
+    assert best is not None, "no message column in response frames"
+    got = [v for v in best[0] if v]
+    assert got == LOGS_BODIES_DESC, f"log order: got {got}, expected {LOGS_BODIES_DESC}"
+    return f"message column {best[2]!r} = {got} (newest first)"
+
+
+def check_count_panel(name, query, expected):
+    res = ds_query(name, query, count_extras())
+    got_times = None
+    got_counts = None
+    for frame in res["frames"]:
+        schema = frame.get("schema", {}).get("fields", [])
+        time_idx = None
+        number_idx = None
+        for i, field in enumerate(schema):
+            if field.get("type") == "time" and time_idx is None:
+                time_idx = i
+            if field.get("type") == "number" and number_idx is None:
+                number_idx = i
+        if time_idx is not None and number_idx is not None:
+            got_times = frame["data"]["values"][time_idx]
+            got_counts = frame["data"]["values"][number_idx]
+            break
+    assert got_times is not None, "no time series frame in response"
+    got = list(zip(got_times, got_counts))
+    want = list(zip(BUCKET_STARTS, expected))
+    assert got == want, f"per-minute counts: got {got}, expected {want}"
+    return f"times/counts={got}"
+
+
+def check_counts():
+    c1 = check_count_panel(
+        "d2-count-panel",
+        "title:checkout AND body:timeout",
+        [2, 0, 1],
+    )
+    c2 = check_count_panel(
+        "d3-count-panel-body-timeout",
+        "body:timeout",
+        [2, 1, 1],
+    )
+    return f"checkout+timeout -> {c1}; body:timeout -> {c2}"
+
+
+def check_msearch_item_error():
+    ndjson = (
+        '{"index":"checkout-logs"}\n'
+        '{"query":{"match_all":{}}}\n'
+        '{"index":"checkout-missing"}\n'
+        '{"query":{"match_all":{}}}\n'
+    )
+    status, _, raw = http(
+        "POST",
+        f"{GRAFANA}/api/datasources/uid/{DS_UID}/resources/_msearch",
+        data=ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    body = jbody("e-msearch-item-error", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    responses = body.get("responses")
+    assert isinstance(responses, list) and len(responses) == 2, f"responses={responses!r}"
+    assert responses[0].get("status") == 200, f"first status={responses[0].get('status')!r}: {responses[0]}"
+    assert responses[1].get("status") == 404, f"second status={responses[1].get('status')!r}: {responses[1]}"
+    assert responses[0].get("hits", {}).get("total", {}).get("value") == 7, (
+        f"first hits.total={responses[0].get('hits', {}).get('total')!r}"
+    )
+    assert responses[1].get("error", {}).get("type") == "index_not_found_exception", (
+        f"second error={responses[1].get('error')!r}"
+    )
+    assert "hits" not in responses[1], f"error item returned hits: {responses[1]}"
+    return "responses statuses [200, 404]; first hits.total.value=7; second index_not_found_exception"
+
+
+def check_unknown_index_field_caps():
+    status, _, raw = http("GET", f"{SPOCK}/checkout-missing/_field_caps?fields=*")
+    body = jbody("f1-unknown-index-field-caps", raw)
+    assert status == 404, f"HTTP {status}: {body}"
+    assert_opensearch_error(body, 404, "index_not_found_exception", "checkout-missing")
+    assert "fields" not in body and "indices" not in body, f"error response leaked data: {body}"
+    return "HTTP 404 OpenSearch-shaped index_not_found_exception, no data"
+
+
+def check_wildcard_mixed_discovery():
+    notes = []
+    for name in ("checkout-*", "checkout-logs,other"):
+        status, _, raw = http("GET", f"{SPOCK}/{name}/_field_caps?fields=*")
+        tag = f"wildcard-{name}".replace("/", "_").replace(",", "-")
+        body = jbody(f"f2-discovery-{tag}", raw)
+        assert status == 404, f"{name}: HTTP {status}: {body}"
+        assert_opensearch_error(body, 404, "index_not_found_exception", name)
+        assert "fields" not in body and "indices" not in body, f"{name}: leaked data: {body}"
+        notes.append(f"{name} -> 404 index_not_found_exception")
+        # Also record that the returned JSON contains no index data at all.
+        assert "hits" not in body, f"{name}: error leaked hits: {body}"
+    return "; ".join(notes)
+
+
+def check_msearch_wildcard_mixed():
+    ndjson = (
+        '{"index":"checkout-*"}\n'
+        '{"query":{"match_all":{}}}\n'
+        '{"index":"checkout-logs,other"}\n'
+        '{"query":{"match_all":{}}}\n'
+    )
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch",
+        data=ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    body = jbody("f3-msearch-wildcard-mixed", raw)
+    assert status == 200, f"HTTP {status}: {body}"
+    responses = body.get("responses")
+    assert isinstance(responses, list) and len(responses) == 2, f"responses={responses!r}"
+    for i, item in enumerate(responses):
+        assert item.get("status") == 400, f"item {i} status={item.get('status')!r}: {item}"
+        assert item.get("error", {}).get("type") == "parsing_exception", (
+            f"item {i} error={item.get('error')!r}"
+        )
+        assert "hits" not in item, f"item {i} returned hits: {item}"
+    text = raw.decode("utf-8", "replace")
+    assert "_source" not in text and "timeout" not in text, "wildcard/mixed msearch leaked data"
+    return "per-item statuses [400, 400] parsing_exception, no data"
+
+
+def check_oversized_msearch():
+    payload = b" " * (MAX_REQUEST_BYTES + 1)
+    started = time.monotonic()
+    status, ctype, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch",
+        data=payload,
+        headers={"Content-Type": "application/x-ndjson"},
+        timeout=20,
+    )
+    elapsed = time.monotonic() - started
+    body = jbody("f4-oversized-msearch", raw)
+    assert status == 413, f"HTTP {status}: {body}"
+    assert ctype.startswith("application/json"), f"content-type={ctype!r}"
+    assert_opensearch_error(body, 413, "content_too_large_exception", "oversized _msearch")
+    assert "responses" not in body and "hits" not in body, f"oversized response leaked data: {body}"
+    assert elapsed < 10.0, f"oversized response took {elapsed:.2f}s"
+    return f"HTTP 413 content_too_large_exception in {elapsed * 1000:.1f}ms"
+
+
+def check_over_item_cap_msearch():
+    pair = '{"index":"checkout-logs"}\n{}\n'
+    payload = (pair * (MAX_MSEARCH_ITEMS + 1)).encode()
+    started = time.monotonic()
+    status, ctype, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch",
+        data=payload,
+        headers={"Content-Type": "application/x-ndjson"},
+        timeout=20,
+    )
+    elapsed = time.monotonic() - started
+    body = jbody("f5-over-item-cap-msearch", raw)
+    assert status == 400, f"HTTP {status}: {body}"
+    assert ctype.startswith("application/json"), f"content-type={ctype!r}"
+    assert_opensearch_error(body, 400, "illegal_argument_exception", "over-cap _msearch")
+    reason = body["error"]["reason"]
+    assert str(MAX_MSEARCH_ITEMS + 1) in reason and str(MAX_MSEARCH_ITEMS) in reason, (
+        f"reason does not name the limit {MAX_MSEARCH_ITEMS}: {reason!r}"
+    )
+    assert "responses" not in body and "hits" not in body, f"over-cap response leaked data: {body}"
+    return f"HTTP 400 illegal_argument_exception in {elapsed * 1000:.1f}ms ({reason!r})"
+
+
+def check_recovery_after_failures():
+    started = time.monotonic()
+    status, _, raw = http("GET", f"{SPOCK}/checkout-logs/_count", timeout=10)
+    elapsed = time.monotonic() - started
+    body = jbody("f6-recovery-count", raw)
+    assert status == 200, f"count HTTP {status}: {body}"
+    assert body.get("count") == 7, f"count={body.get('count')!r}"
+    assert elapsed < 10.0, f"recovery count took {elapsed:.2f}s"
+    status2, _, raw2 = http(
+        "GET",
+        f"{GRAFANA}/api/datasources/uid/{DS_UID}/health",
+        timeout=20,
+    )
+    body2 = jbody("f6-recovery-health", raw2)
+    assert status2 == 200, f"health HTTP {status2}: {body2}"
+    assert body2.get("status") == "OK", f"health status={body2.get('status')!r}: {body2}"
+    return f"spock /checkout-logs/_count=7 in {elapsed * 1000:.1f}ms; grafana health OK"
+
+
+check("seed-count-7", check_seed_count)
+check("datasource-create", create_datasource)
+check("a.save-and-test", check_save_test)
+check("b.version-detect", check_version_detect)
+check("c.field-caps", check_field_caps)
+check("c.mapping", check_mapping)
+check("c.cat-indices", check_cat_indices)
+check("d.explore-logs", check_explore_logs)
+check("d.count-panel", check_counts)
+check("e.msearch-item-error", check_msearch_item_error)
+check("f.unknown-index-field-caps", check_unknown_index_field_caps)
+check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
+check("f.wildcard-mixed-msearch", check_msearch_wildcard_mixed)
+check("f.oversized-msearch-413", check_oversized_msearch)
+check("f.over-item-cap-400", check_over_item_cap_msearch)
+check("f.recovery-after-failures", check_recovery_after_failures)
+
+passed = sum(1 for _, ok, _ in results if ok)
+failed = len(results) - passed
+print(
+    f"SUMMARY: {passed}/{len(results)} checks passed"
+    + (f", {failed} failed" if failed else ""),
+    flush=True,
+)
+raise SystemExit(0 if failed == 0 else 1)
+PY
+
+echo ">> verify complete"

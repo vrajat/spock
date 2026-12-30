@@ -1,10 +1,12 @@
-//! Issues #24 and #25: the Grafana request surface end to end through the HTTP server.
+//! Issues #23, #24 and #25: the Grafana request surface end to end through the HTTP server.
 //!
-//! The pinned contract is `fixtures/grafana/`: each test reads the captured Grafana request
-//! body from its fixture (never a hand-copied JSON) and drives `POST /{index}/_search` on a
-//! server over a real `file://` namespace seeded with the seven-event #26 checkout corpus.
-//! The `_msearch` envelope is later scope: fixture bodies are sent as the inner `_search`
-//! request, and full bodies (including `aggs`) return the pinned hits and buckets.
+//! The pinned contract is `fixtures/grafana/`: tests read the captured Grafana request body
+//! from its fixture (never a hand-copied JSON) and drive `POST /{index}/_search` and the
+//! NDJSON `_msearch` envelope on a server over a real `file://` namespace seeded with the
+//! seven-event #26 checkout corpus. Full bodies (including `aggs`) return the pinned hits and
+//! buckets. #23's discovery routes (`_mapping`, `_field_caps`, `_cat/indices`, `_settings`),
+//! root version block, namespace index refusal, and request-size/item-count bounds are
+//! pinned here as well.
 
 #![cfg(feature = "server")]
 
@@ -20,6 +22,7 @@ use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::{Doc, TimestampConfig};
 use spock::format::synonyms::SynonymConfig;
 use spock::server::{ServerConfig, serve};
+use spock::storage::Kind;
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
 
@@ -204,14 +207,26 @@ impl Server {
     }
 
     async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, String, Value) {
+        let bytes = match body {
+            Some(Value::String(raw)) => Some(raw.clone().into_bytes()),
+            Some(v) => Some(serde_json::to_vec(v).unwrap()),
+            None => None,
+        };
+        self.send_bytes(method, path, bytes).await
+    }
+
+    async fn send_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> (u16, String, Value) {
         let url = format!("{}{path}", self.base);
         let mut req = self
             .http
             .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), url);
-        match body {
-            Some(Value::String(raw)) => req = req.body(raw.clone()),
-            Some(v) => req = req.body(serde_json::to_vec(v).unwrap()),
-            None => {}
+        if let Some(bytes) = body {
+            req = req.body(bytes);
         }
         let res = req.send().await.unwrap();
         let status = res.status().as_u16();
@@ -790,4 +805,987 @@ async fn empty_indexes_validate_the_timestamp_contract_over_http() {
     assert_eq!(v["hits"]["total"]["value"], 0, "{v}");
     assert_eq!(v["hits"]["hits"], json!([]), "{v}");
     assert_eq!(v["aggregations"], pinned_histogram("2", [0, 0, 0]), "{v}");
+}
+
+/// The fixture's captured NDJSON request lines, joined with newlines and a trailing newline.
+fn fixture_ndjson(name: &str) -> String {
+    let body = fixture(name);
+    let lines = body["exchanges"][0]["request"]["body"]["ndjson"]
+        .as_array()
+        .unwrap();
+    let mut out = lines
+        .iter()
+        .map(|line| serde_json::to_string(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// `_mapping` and `_field_caps` serve the fixed field schema plus the timestamp contract,
+/// present on the contracted indexes (loaded or empty) and absent on an uncontracted index.
+#[tokio::test]
+async fn mapping_and_field_caps_follow_the_timestamp_contract() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let plain = ns.index("plain-empty").unwrap();
+    create_index(&plain, None).await;
+    let timed = ns.index("timed-empty").unwrap();
+    create_index(&timed, Some(TS_FIELD)).await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    assert_eq!(
+        server.get("/checkout-logs/_mapping").await,
+        json!({
+            "checkout-logs": {
+                "mappings": {
+                    "properties": {
+                        "title": {"type": "text"},
+                        "body": {"type": "text"},
+                        "@timestamp": {"type": "date"}
+                    }
+                }
+            }
+        })
+    );
+    assert_eq!(
+        server.get("/plain-empty/_mapping").await,
+        json!({
+            "plain-empty": {
+                "mappings": {
+                    "properties": {
+                        "title": {"type": "text"},
+                        "body": {"type": "text"}
+                    }
+                }
+            }
+        })
+    );
+    assert_eq!(
+        server.get("/timed-empty/_mapping").await,
+        json!({
+            "timed-empty": {
+                "mappings": {
+                    "properties": {
+                        "title": {"type": "text"},
+                        "body": {"type": "text"},
+                        "@timestamp": {"type": "date"}
+                    }
+                }
+            }
+        })
+    );
+
+    let text = json!({"text": {"type": "text", "searchable": true, "aggregatable": false}});
+    let keyword = json!({"keyword": {"type": "keyword", "searchable": true, "aggregatable": true}});
+    let date = json!({"date": {"type": "date", "searchable": true, "aggregatable": true}});
+
+    assert_eq!(
+        server.get("/checkout-logs/_field_caps?fields=*").await,
+        json!({
+            "indices": ["checkout-logs"],
+            "fields": {
+                "title": text,
+                "body": text,
+                "_id": keyword,
+                "@timestamp": date
+            }
+        })
+    );
+    assert_eq!(
+        server.get("/timed-empty/_field_caps?fields=*").await,
+        json!({
+            "indices": ["timed-empty"],
+            "fields": {
+                "title": text,
+                "body": text,
+                "_id": keyword,
+                "@timestamp": date
+            }
+        })
+    );
+    assert_eq!(
+        server.get("/plain-empty/_field_caps?fields=*").await,
+        json!({
+            "indices": ["plain-empty"],
+            "fields": {
+                "title": text,
+                "body": text,
+                "_id": keyword
+            }
+        })
+    );
+
+    // A comma list filters to the requested names; unknown names are omitted.
+    assert_eq!(
+        server
+            .get("/checkout-logs/_field_caps?fields=title,_id,nope")
+            .await,
+        json!({
+            "indices": ["checkout-logs"],
+            "fields": {
+                "title": text,
+                "_id": keyword
+            }
+        })
+    );
+    assert_eq!(
+        server
+            .get("/plain-empty/_field_caps?fields=@timestamp")
+            .await,
+        json!({
+            "indices": ["plain-empty"],
+            "fields": {}
+        })
+    );
+    assert_eq!(
+        server
+            .get("/checkout-logs/_field_caps?fields=@timestamp")
+            .await,
+        json!({
+            "indices": ["checkout-logs"],
+            "fields": {
+                "@timestamp": date
+            }
+        })
+    );
+
+    // Missing or empty `fields` is a 400; a missing index is the existing 404 shape.
+    for path in [
+        "/checkout-logs/_field_caps",
+        "/checkout-logs/_field_caps?fields=",
+        "/plain-empty/_field_caps?fields=",
+    ] {
+        let (status, _, v) = server.send("GET", path, None).await;
+        assert_eq!(status, 400, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "illegal_argument_exception",
+            "{path}: {v}"
+        );
+        assert_eq!(
+            v["error"]["reason"], "specified fields can't be null or empty",
+            "{path}: {v}"
+        );
+    }
+    for index in ["checkout-missing", "checkout-*", "Checkout"] {
+        let path = format!("/{index}/_field_caps?fields=*");
+        let (status, _, v) = server.send("GET", &path, None).await;
+        assert_eq!(status, 404, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "index_not_found_exception",
+            "{path}: {v}"
+        );
+        assert_eq!(
+            v["error"]["reason"],
+            format!("no such index [{index}]"),
+            "{path}: {v}"
+        );
+    }
+}
+
+/// `_cat/indices` requires `format=json`, filters to the requested columns, reports live doc
+/// counts sorted by index name, and returns an empty array for an empty namespace.
+#[tokio::test]
+async fn cat_indices_reports_live_counts_and_filters_columns() {
+    let (_root, batches, ns, index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::ZERO)).await;
+
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,status,health,docs.count")
+            .await,
+        json!([
+            {
+                "index": "checkout-logs",
+                "status": "open",
+                "health": "green",
+                "docs.count": "7"
+            }
+        ])
+    );
+    assert_eq!(
+        server.get("/_cat/indices?format=json").await,
+        json!([
+            {
+                "index": "checkout-logs",
+                "status": "open",
+                "health": "green",
+                "docs.count": "7"
+            }
+        ])
+    );
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,docs.count")
+            .await,
+        json!([
+            {
+                "index": "checkout-logs",
+                "docs.count": "7"
+            }
+        ])
+    );
+
+    for path in [
+        "/_cat/indices",
+        "/_cat/indices?format=yaml",
+        "/_cat/indices?format=",
+    ] {
+        let (status, _, v) = server.send("GET", path, None).await;
+        assert_eq!(status, 400, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "illegal_argument_exception",
+            "{path}: {v}"
+        );
+        let reason = v["error"]["reason"].as_str().unwrap();
+        assert!(reason.contains("format=json"), "{path}: {reason}");
+    }
+    let (status, _, v) = server
+        .send("GET", "/_cat/indices?format=json&h=index,nope", None)
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("nope"), "{reason}");
+    assert!(
+        reason.contains("index,status,health,docs.count"),
+        "{reason}"
+    );
+
+    // Live counts: a delete applied by a second batch drops the count.
+    let change = "{\"delete\":{\"_index\":\"checkout-logs\",\"_id\":\"before-window\"}}\n";
+    load_bulk(&index, batches.path(), "delete.ndjson", change, 2).await;
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,docs.count")
+            .await,
+        json!([{"index": "checkout-logs", "docs.count": "6"}])
+    );
+
+    // No indexes: an empty JSON array.
+    let empty_dir = TempDir::new().unwrap();
+    let empty_ns = root(empty_dir.path()).namespace("ns").unwrap();
+    let empty_server = Server::start(empty_ns, config(Duration::from_secs(3600))).await;
+    assert_eq!(
+        empty_server.get("/_cat/indices?format=json").await,
+        json!([])
+    );
+}
+
+/// `_settings` serves only `index.number_of_shards` with `flat_settings=true`; other settings,
+/// non-flat queries and missing indexes get the corresponding 400/404 shapes.
+#[tokio::test]
+async fn settings_serves_the_shard_count_only_with_flat_settings() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    assert_eq!(
+        server
+            .get("/checkout-logs/_settings/index.number_of_shards?flat_settings=true")
+            .await,
+        json!({
+            "checkout-logs": {
+                "settings": {
+                    "index.number_of_shards": "1"
+                }
+            }
+        })
+    );
+
+    for path in [
+        "/checkout-logs/_settings/index.number_of_shards",
+        "/checkout-logs/_settings/index.number_of_shards?flat_settings=false",
+    ] {
+        let (status, _, v) = server.send("GET", path, None).await;
+        assert_eq!(status, 400, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "illegal_argument_exception",
+            "{path}: {v}"
+        );
+        let reason = v["error"]["reason"].as_str().unwrap();
+        assert!(reason.contains("flat_settings=true"), "{path}: {reason}");
+    }
+    let (status, _, v) = server
+        .send(
+            "GET",
+            "/checkout-logs/_settings/index.refresh_interval?flat_settings=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("index.refresh_interval"), "{reason}");
+    assert!(reason.contains("index.number_of_shards"), "{reason}");
+
+    let (status, _, v) = server
+        .send(
+            "GET",
+            "/checkout-missing/_settings/index.number_of_shards?flat_settings=true",
+            None,
+        )
+        .await;
+    assert_eq!(status, 404, "{v}");
+    assert_eq!(v["error"]["type"], "index_not_found_exception", "{v}");
+    assert_eq!(
+        v["error"]["reason"], "no such index [checkout-missing]",
+        "{v}"
+    );
+}
+
+/// The pinned explore-logs and count-panel NDJSON bodies through `_msearch` return one item
+/// with status 200 and the fixture's hits and aggregation buckets.
+#[tokio::test]
+async fn msearch_returns_the_fixture_items_for_explore_logs_and_count_panel() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    for name in ["explore-logs.json", "count-panel.json"] {
+        let ndjson = fixture_ndjson(name);
+        let (status, ctype, v) = server
+            .send(
+                "POST",
+                "/_msearch?max_concurrent_shard_requests=5",
+                Some(&Value::String(ndjson)),
+            )
+            .await;
+        assert_eq!(status, 200, "{name}: {v}");
+        assert!(ctype.starts_with("application/json"), "{name}: {ctype}");
+        let responses = v["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 1, "{name}: {v}");
+        let item = &responses[0];
+        assert_eq!(item["status"], 200, "{name}: {item}");
+        let expected = &fixture(name)["exchanges"][0]["response"]["body"]["responses"][0];
+        assert_eq!(item["hits"], expected["hits"], "{name}: {item}");
+        assert_eq!(
+            item["aggregations"], expected["aggregations"],
+            "{name}: {item}"
+        );
+        assert_eq!(
+            v["took"].as_u64().unwrap(),
+            responses
+                .iter()
+                .map(|r| r["took"].as_u64().unwrap_or(0))
+                .sum::<u64>(),
+            "{name}: {v}"
+        );
+    }
+
+    // Query parameters that carry body fields stay rejected as for `_search`.
+    let (status, _, v) = server
+        .send(
+            "POST",
+            "/_msearch?size=1",
+            Some(&Value::String(fixture_ndjson("msearch-item-error.json"))),
+        )
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+}
+
+/// The msearch-item-error fixture keeps the success item before the 404 error item; per-item
+/// header and body failures do not abort other items.
+#[tokio::test]
+async fn msearch_preserves_item_order_and_reports_per_item_errors() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    let (status, _, v) = server
+        .send(
+            "POST",
+            "/_msearch",
+            Some(&Value::String(fixture_ndjson("msearch-item-error.json"))),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 2, "{v}");
+    assert_eq!(responses[0]["status"], 200, "{v}");
+    assert_eq!(responses[0]["hits"]["total"]["value"], 7, "{v}");
+    assert_eq!(responses[1]["status"], 404, "{v}");
+    assert_eq!(
+        responses[1]["error"]["type"], "index_not_found_exception",
+        "{v}"
+    );
+    assert_eq!(
+        responses[1]["error"]["reason"], "no such index [checkout-missing]",
+        "{v}"
+    );
+
+    // An unsupported body beside a valid item: both run, in order, in both arrangements.
+    let header = r#"{"index":"checkout-logs"}"#;
+    for (ndjson, statuses) in [
+        (
+            format!("{header}\n{{\"nonsense\":1}}\n{header}\n{{}}\n"),
+            [400u16, 200],
+        ),
+        (
+            format!("{header}\n{{}}\n{header}\n{{\"nonsense\":1}}\n"),
+            [200, 400],
+        ),
+    ] {
+        let (status, _, v) = server
+            .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+            .await;
+        assert_eq!(status, 200, "{v}");
+        let responses = v["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 2, "{v}");
+        for (i, expected_status) in statuses.into_iter().enumerate() {
+            assert_eq!(responses[i]["status"], expected_status, "{v}");
+            if expected_status == 400 {
+                assert_eq!(responses[i]["error"]["type"], "parsing_exception", "{v}");
+            } else {
+                assert_eq!(responses[i]["hits"]["total"]["value"], 7, "{v}");
+            }
+        }
+    }
+
+    // Bad item headers are per-item 400 parsing_exception errors.
+    for header in [
+        json!({"index": "checkout-logs,other"}),
+        json!({"index": "checkout-*"}),
+        json!({"index": ""}),
+        json!({"index": "Checkout-Logs"}),
+        json!({"index": "../checkout-logs"}),
+        json!({"index": "checkout/logs"}),
+        json!({"index": 5}),
+        json!({}),
+        json!({"index": "checkout-logs", "unknown": true}),
+        json!({"index": "checkout-logs", "ignore_unavailable": "yes"}),
+        json!({"index": "checkout-logs", "search_type": "dfs_query_then_fetch"}),
+        json!({"index": "checkout-logs", "search_type": 5}),
+    ] {
+        let ndjson = format!("{header}\n{{}}\n");
+        let (status, _, v) = server
+            .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+            .await;
+        assert_eq!(status, 200, "{header}: {v}");
+        let responses = v["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 1, "{header}: {v}");
+        assert_eq!(responses[0]["status"], 400, "{header}: {v}");
+        assert_eq!(
+            responses[0]["error"]["type"], "parsing_exception",
+            "{header}: {v}"
+        );
+    }
+
+    // A valid header naming an absent index is a per-item 404.
+    let ndjson = "{\"index\":\"checkout-missing\"}\n{}\n".to_string();
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["responses"][0]["status"], 404, "{v}");
+    assert_eq!(
+        v["responses"][0]["error"]["type"], "index_not_found_exception",
+        "{v}"
+    );
+    assert_eq!(
+        v["responses"][0]["error"]["reason"], "no such index [checkout-missing]",
+        "{v}"
+    );
+}
+
+/// Malformed NDJSON envelopes fail the whole request with 400 `parsing_exception`.
+#[tokio::test]
+async fn msearch_rejects_malformed_envelopes() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    for raw in [
+        "",
+        "   \n\t\n ",
+        " \n",
+        "{\"index\":\"checkout-logs\"}\n",
+        "{\"index\":\"checkout-logs\"}\n\n{}\n",
+        "{\"index\":\"checkout-logs\"}\n{}\n\n",
+        "{\"index\":\"checkout-logs\"}\n   \n",
+        "[]\n{}\n",
+        "{\"index\":\"checkout-logs\"}\n[1]\n",
+        "{\"index\":\n{}\n",
+        "not json\n{}\n",
+    ] {
+        let (status, ctype, v) = server
+            .send("POST", "/_msearch", Some(&Value::String(raw.to_string())))
+            .await;
+        assert_eq!(status, 400, "{raw:?}: {v}");
+        assert!(ctype.starts_with("application/json"), "{raw:?}: {ctype}");
+        assert_eq!(v["status"], 400, "{raw:?}: {v}");
+        assert_eq!(v["error"]["type"], "parsing_exception", "{raw:?}: {v}");
+    }
+
+    let (status, ctype, v) = server
+        .send_bytes("POST", "/_msearch", Some(b"\xff\n{}\n".to_vec()))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    assert_eq!(v["status"], 400, "{v}");
+    assert_eq!(v["error"]["type"], "parsing_exception", "{v}");
+}
+
+/// Bodies over `max_request_bytes` get a 413 OpenSearch-shaped
+/// `content_too_large_exception` on every body route without touching the store.
+#[tokio::test]
+async fn oversized_request_is_rejected_413_without_storage_reads() {
+    let (_root, _batches, ns, index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let store = index.store().clone();
+    let limit = ServerConfig::default().max_request_bytes;
+    assert_eq!(limit, 1_048_576);
+    let huge = " ".repeat(limit + 1);
+    let before = store.counters().snapshot();
+    for path in [
+        "/_msearch",
+        "/checkout-logs/_search",
+        "/checkout-logs/_count",
+    ] {
+        let (status, ctype, v) = server
+            .send("POST", path, Some(&Value::String(huge.clone())))
+            .await;
+        assert_eq!(status, 413, "{path}: {v}");
+        assert!(ctype.starts_with("application/json"), "{path}: {ctype}");
+        assert_eq!(v["status"], 413, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "content_too_large_exception",
+            "{path}: {v}"
+        );
+        assert_eq!(
+            v["error"]["root_cause"][0]["type"], "content_too_large_exception",
+            "{path}: {v}"
+        );
+        assert!(
+            !v["error"]["reason"].as_str().unwrap().is_empty(),
+            "{path}: {v}"
+        );
+        assert_eq!(
+            store.counters().snapshot(),
+            before,
+            "{path}: the rejected body read storage"
+        );
+    }
+    let v = server
+        .search("checkout-logs", json!({"query": {"match_all": {}}}))
+        .await;
+    assert_eq!(v["hits"]["total"]["value"], 7);
+}
+
+/// `_msearch` rejects more pairs than `max_msearch_items` with a 400 naming the count and the
+/// limit before parsing or reading anything; exactly the limit succeeds, on a custom limit and
+/// on the default 64.
+#[tokio::test]
+async fn msearch_item_cap_is_enforced_before_any_read() {
+    let (_root, _batches, ns, index) = checkout_root().await;
+    let store = index.store().clone();
+    let header = r#"{"index":"checkout-logs"}"#;
+    let pairs = |n: usize| {
+        let mut out = String::new();
+        for _ in 0..n {
+            out.push_str(header);
+            out.push_str("\n{}\n");
+        }
+        out
+    };
+
+    let server = Server::start(
+        ns.clone(),
+        ServerConfig {
+            refresh: Duration::from_secs(3600),
+            max_request_bytes: 4096,
+            max_msearch_items: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let before = store.counters().snapshot();
+    let (status, ctype, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(pairs(3))))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    assert_eq!(v["status"], 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains('3') && reason.contains('2'), "{reason}");
+    assert_eq!(
+        store.counters().snapshot(),
+        before,
+        "the over-cap request read storage"
+    );
+
+    // Over cap with malformed lines is still the cap error before any parsing.
+    let malformed_over = "not json\n".repeat(6);
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(malformed_over)))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    assert_eq!(store.counters().snapshot(), before);
+
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(pairs(2))))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 2, "{v}");
+    assert!(
+        responses
+            .iter()
+            .all(|r| r["status"] == 200 && r["hits"]["total"]["value"] == 7),
+        "{v}"
+    );
+
+    let default = ServerConfig::default();
+    assert_eq!(default.max_msearch_items, 64);
+    assert_eq!(default.max_request_bytes, 1_048_576);
+    let default_server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let before = store.counters().snapshot();
+    let (status, _, v) = default_server
+        .send("POST", "/_msearch", Some(&Value::String(pairs(65))))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("65") && reason.contains("64"), "{reason}");
+    assert_eq!(
+        store.counters().snapshot(),
+        before,
+        "the over-cap default request read storage"
+    );
+
+    let (status, _, v) = default_server
+        .send("POST", "/_msearch", Some(&Value::String(pairs(64))))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 64, "{v}");
+    assert!(
+        responses
+            .iter()
+            .all(|r| r["status"] == 200 && r["hits"]["total"]["value"] == 7),
+        "{v}"
+    );
+}
+
+/// Malformed, all-whitespace, oversized and over-cap requests do not break the following
+/// allowed query or msearch; a whitespace-only `_search` body is "no body".
+#[tokio::test]
+async fn allowed_queries_succeed_after_malformed_oversized_and_over_cap_requests() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(
+        ns,
+        ServerConfig {
+            refresh: Duration::from_secs(3600),
+            max_request_bytes: 512,
+            max_msearch_items: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let header = r#"{"index":"checkout-logs"}"#;
+
+    for raw in [
+        "   \n\t\n ",
+        " \n",
+        "{\"index\":\"checkout-logs\"}\n",
+        "{\"index\":\"checkout-logs\"}\n{bad\n",
+    ] {
+        let (status, _, v) = server
+            .send("POST", "/_msearch", Some(&Value::String(raw.to_string())))
+            .await;
+        assert_eq!(status, 400, "{raw:?}: {v}");
+        assert_eq!(v["error"]["type"], "parsing_exception", "{raw:?}: {v}");
+    }
+
+    let huge = " ".repeat(600);
+    for path in ["/_msearch", "/checkout-logs/_search"] {
+        let (status, _, v) = server
+            .send("POST", path, Some(&Value::String(huge.clone())))
+            .await;
+        assert_eq!(status, 413, "{path}: {v}");
+        assert_eq!(
+            v["error"]["type"], "content_too_large_exception",
+            "{path}: {v}"
+        );
+    }
+
+    let mut over = String::new();
+    for _ in 0..3 {
+        over.push_str(header);
+        over.push_str("\n{}\n");
+    }
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(over)))
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+
+    let v = server
+        .search("checkout-logs", json!({"query": {"match_all": {}}}))
+        .await;
+    assert_eq!(v["hits"]["total"]["value"], 7);
+    let (status, _, v) = server
+        .send(
+            "POST",
+            "/checkout-logs/_search",
+            Some(&Value::String("  \n\t ".to_string())),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["hits"]["total"]["value"], 7, "{v}");
+
+    let mut ok = String::new();
+    for _ in 0..2 {
+        ok.push_str(header);
+        ok.push_str("\n{\"query\":{\"match_all\":{}}}\n");
+    }
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(ok)))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 2, "{v}");
+    for item in responses {
+        assert_eq!(item["status"], 200, "{v}");
+        assert_eq!(item["hits"]["total"]["value"], 7, "{v}");
+    }
+}
+
+/// A `_msearch` batch pins one view per index: at refresh zero a warm two-item batch to one
+/// index checks its root once, two indexes each check theirs once, and a failed first open is
+/// not cached so a later request retries.
+#[tokio::test]
+async fn msearch_pins_one_view_per_index_for_the_whole_batch() {
+    let (_root, batches, ns, index) = checkout_root().await;
+    let other = ns.index("other-logs").unwrap();
+    create_index(&other, Some(TS_FIELD)).await;
+    let bulk = bulk_lines("other-logs", &CHECKOUT_CORPUS[..2]);
+    load_bulk(&other, batches.path(), "other.ndjson", &bulk, 1).await;
+    let store = index.store().clone();
+    let server = Server::start(ns.clone(), config(Duration::ZERO)).await;
+    let pair = |idx: &str| {
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"index": idx})).unwrap(),
+            r#"{"query":{"match_all":{}}}"#
+        )
+    };
+
+    // Warm both indexes and the query path.
+    for (idx, total) in [(INDEX, 7), ("other-logs", 2)] {
+        let v = server
+            .search(idx, json!({"query": {"match_all": {}}}))
+            .await;
+        assert_eq!(v["hits"]["total"]["value"], total, "{idx}: {v}");
+    }
+
+    let before = store.counters().snapshot();
+    let ndjson = format!("{}{}", pair(INDEX), pair(INDEX));
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 2, "{v}");
+    for item in responses {
+        assert_eq!(item["status"], 200, "{v}");
+        assert_eq!(item["hits"]["total"]["value"], 7, "{v}");
+    }
+    let delta = store.counters().snapshot().since(&before);
+    assert_eq!(
+        delta.requests(Kind::Get),
+        1,
+        "one root check for a two-item same-index batch: {delta:?}"
+    );
+    assert_eq!(
+        delta.requests(Kind::RangeGet),
+        0,
+        "the pinned warm views read no segments: {delta:?}"
+    );
+
+    // Two indexes each pin their own view, keeping their own results in item order.
+    let before = store.counters().snapshot();
+    let ndjson = format!(
+        "{}{}{}{}",
+        pair(INDEX),
+        pair("other-logs"),
+        pair(INDEX),
+        pair("other-logs")
+    );
+    let (status, _, v) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let responses = v["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 4, "{v}");
+    for (item, total) in responses.iter().zip([7, 2, 7, 2]) {
+        assert_eq!(item["status"], 200, "{v}");
+        assert_eq!(item["hits"]["total"]["value"], total, "{v}");
+    }
+    let delta = store.counters().snapshot().since(&before);
+    assert_eq!(
+        delta.requests(Kind::Get),
+        2,
+        "one root check per index in the batch: {delta:?}"
+    );
+
+    // A failed first open is not cached: after the index exists the next batch succeeds.
+    let (status, _, v) = server
+        .send(
+            "POST",
+            "/_msearch",
+            Some(&Value::String(pair("later-logs"))),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["responses"][0]["status"], 404, "{v}");
+    assert_eq!(
+        v["responses"][0]["error"]["type"], "index_not_found_exception",
+        "{v}"
+    );
+    let later = ns.index("later-logs").unwrap();
+    create_index(&later, Some(TS_FIELD)).await;
+    let bulk = bulk_lines("later-logs", &CHECKOUT_CORPUS[..1]);
+    load_bulk(&later, batches.path(), "later.ndjson", &bulk, 1).await;
+    let (status, _, v) = server
+        .send(
+            "POST",
+            "/_msearch",
+            Some(&Value::String(pair("later-logs"))),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["responses"][0]["status"], 200, "{v}");
+    assert_eq!(v["responses"][0]["hits"]["total"]["value"], 1, "{v}");
+}
+
+/// `_cat/indices`: only `h=index` avoids opening readers; status/health/docs.count resolve
+/// availability per index, and an index that cannot be opened keeps its row as unavailable.
+#[tokio::test]
+async fn cat_indices_lists_names_without_opens_and_marks_unopenable_rows_unavailable() {
+    let (root_dir, _batches, ns, index) = checkout_root().await;
+    let broken = root_dir.path().join("ns/broken-logs/metadata");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("root.json"), b"{not json").unwrap();
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    // Only the strictly metadata-free `h=index` projection skips all reader opens.
+    let before = store.counters().snapshot();
+    assert_eq!(
+        server.get("/_cat/indices?format=json&h=index").await,
+        json!([{"index": "broken-logs"}, {"index": "checkout-logs"}])
+    );
+    let delta = store.counters().snapshot().since(&before);
+    assert_eq!(
+        delta.requests(Kind::Get),
+        0,
+        "h=index opened readers: {delta:?}"
+    );
+    assert_eq!(
+        delta.requests(Kind::RangeGet),
+        0,
+        "h=index read segments: {delta:?}"
+    );
+
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,status,health")
+            .await,
+        json!([
+            {"index": "broken-logs", "status": "unavailable", "health": "red"},
+            {"index": "checkout-logs", "status": "open", "health": "green"}
+        ])
+    );
+    assert_eq!(
+        server.get("/_cat/indices?format=json&h=index,status").await,
+        json!([
+            {"index": "broken-logs", "status": "unavailable"},
+            {"index": "checkout-logs", "status": "open"}
+        ])
+    );
+    assert_eq!(
+        server.get("/_cat/indices?format=json&h=index,health").await,
+        json!([
+            {"index": "broken-logs", "health": "red"},
+            {"index": "checkout-logs", "health": "green"}
+        ])
+    );
+
+    let rows = server
+        .get("/_cat/indices?format=json&h=index,status,health,docs.count")
+        .await;
+    assert_eq!(
+        rows,
+        json!([
+            {
+                "index": "broken-logs",
+                "status": "unavailable",
+                "health": "red",
+                "docs.count": null
+            },
+            {
+                "index": "checkout-logs",
+                "status": "open",
+                "health": "green",
+                "docs.count": "7"
+            }
+        ])
+    );
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,docs.count")
+            .await,
+        json!([
+            {"index": "broken-logs", "docs.count": null},
+            {"index": "checkout-logs", "docs.count": "7"}
+        ])
+    );
+    assert_eq!(server.get("/_cat/indices?format=json").await, rows);
+
+    // The healthy index still serves its mapping after the broken listing.
+    let mapping = server.get("/checkout-logs/_mapping").await;
+    assert_eq!(
+        mapping["checkout-logs"]["mappings"]["properties"]["@timestamp"]["type"],
+        "date"
+    );
+}
+
+/// A cached index whose metadata refresh fails is reported as an unavailable row on the next
+/// listing instead of a stale count.
+#[tokio::test]
+async fn cat_indices_marks_a_cached_index_unavailable_after_a_refresh_error() {
+    let (root_dir, _batches, ns, _index) = checkout_root().await;
+    let warming = ns.index("warming-logs").unwrap();
+    create_index(&warming, Some(TS_FIELD)).await;
+    let server = Server::start(ns, config(Duration::ZERO)).await;
+    assert_eq!(
+        server
+            .get("/_cat/indices?format=json&h=index,docs.count")
+            .await,
+        json!([
+            {"index": "checkout-logs", "docs.count": "7"},
+            {"index": "warming-logs", "docs.count": "0"}
+        ])
+    );
+    let root_json = root_dir.path().join("ns/warming-logs/metadata/root.json");
+    std::fs::write(&root_json, b"{not json").unwrap();
+    let rows = server
+        .get("/_cat/indices?format=json&h=index,status,health,docs.count")
+        .await;
+    assert_eq!(
+        rows,
+        json!([
+            {
+                "index": "checkout-logs",
+                "status": "open",
+                "health": "green",
+                "docs.count": "7"
+            },
+            {
+                "index": "warming-logs",
+                "status": "unavailable",
+                "health": "red",
+                "docs.count": null
+            }
+        ])
+    );
 }
