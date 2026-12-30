@@ -29,6 +29,7 @@ fn doc_body(id: &str, body: &str) -> Doc {
         body: body.to_string(),
         url: None,
         fields: BTreeMap::new(),
+        timestamp: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn doc_tb(id: &str, title: &str, body: &str) -> Doc {
         body: body.to_string(),
         url: None,
         fields: BTreeMap::new(),
+        timestamp: None,
     }
 }
 
@@ -137,7 +139,7 @@ fn dsl_scored(r: &Response) -> Vec<(String, f32)> {
     r.hits
         .hits
         .iter()
-        .map(|h| (h.id.clone(), h.score))
+        .map(|h| (h.id.clone(), h.score.expect("unsorted score")))
         .collect()
 }
 
@@ -1143,7 +1145,7 @@ async fn alternatives_under_and_score_as_disjunction_max() {
         .find(|(id, _)| id == "both")
         .unwrap()
         .1;
-    assert!((both.score - explicit_both).abs() <= 1e-5);
+    assert!((both.score.expect("unsorted score") - explicit_both).abs() <= 1e-5);
 
     let native_or = check_native(
         &f,

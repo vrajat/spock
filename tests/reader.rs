@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use common::{
-    Fixture, PROSE_QUERIES, QUERIES, Reference, assert_same_ranking, batch, doc, new_index,
-    new_index_analyzers, new_index_with, prose_docs, scored, stem_config, write_segment,
-    write_segment_with,
+    Fixture, PROSE_QUERIES, QUERIES, Reference, TS_FIELD, assert_same_ranking, batch, doc,
+    new_index, new_index_analyzers, new_index_ts, new_index_with, prose_docs, scored, stem_config,
+    ts_docs, write_segment, write_segment_with, write_segment_with_timestamp,
 };
 use iceberg::ErrorKind;
 use spock::Error;
 use spock::format::analysis::AnalyzerConfig;
-use spock::format::schema::{Attr, Doc};
+use spock::format::schema::{Attr, Doc, TIMESTAMP_PROPERTY, TimestampConfig};
 use spock::query::search::{Filter, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
 use spock::table::snapshot::SnapshotBuilder;
@@ -635,6 +635,7 @@ async fn per_field_analyzers_stem_only_the_selected_field() {
             body: "Running-shoes are made for running".into(),
             url: None,
             fields: Default::default(),
+            timestamp: None,
         },
         Doc {
             id: "other".into(),
@@ -642,6 +643,7 @@ async fn per_field_analyzers_stem_only_the_selected_field() {
             body: "nothing here".into(),
             url: None,
             fields: Default::default(),
+            timestamp: None,
         },
     ];
     let seg = write_segment_with(&index, docs.clone(), &cfg).await;
@@ -718,6 +720,7 @@ async fn incompatible_analyzer_property_and_segments_are_rejected() {
             body: "running".into(),
             url: None,
             fields: Default::default(),
+            timestamp: None,
         }],
         &bad,
     )
@@ -735,5 +738,238 @@ async fn incompatible_analyzer_property_and_segments_are_rejected() {
     assert!(
         matches!(&err, Error::Invalid(m) if m.contains("tokenizer")),
         "{err}"
+    );
+}
+
+/// A reader validates `spock.timestamp-field` like `spock.analyzer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_timestamp_property_is_checked() {
+    let long = "x".repeat(65);
+    for value in ["", "a.b", "url", long.as_str()] {
+        let dir = TempDir::new().unwrap();
+        let (_catalog, index) = new_index_with(
+            &dir,
+            [
+                ("spock.analyzer".to_string(), "default-v1".to_string()),
+                (TIMESTAMP_PROPERTY.to_string(), value.to_string()),
+            ]
+            .into(),
+        )
+        .await;
+        let err = Reader::open(&index, ReaderConfig::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains(TIMESTAMP_PROPERTY)),
+            "{value:?}: {err}"
+        );
+    }
+}
+
+/// The timestamp contract is read at open and refresh, `_source` keeps the integer at the top
+/// level, and a pinned view reconstructs the same schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_property_opens_refreshes_and_pins_views() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index_ts(&dir).await;
+    let timestamp = TimestampConfig::from_property(Some(TS_FIELD)).unwrap();
+    let legacy = AnalyzerConfig::legacy();
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    assert_eq!(reader.view().snapshot_id(), None);
+
+    let docs1 = ts_docs("a", 30);
+    let seg1 = write_segment_with_timestamp(&index, docs1.clone(), &legacy, &timestamp).await;
+    let table = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg1.file.clone()], &batch(1))
+        .await
+        .unwrap();
+    let snap1 = table.metadata().current_snapshot().unwrap().snapshot_id();
+    assert!(reader.refresh().await.unwrap());
+
+    let hit = reader.get("a-0").await.unwrap().unwrap();
+    assert_eq!(hit.source[TS_FIELD], docs1[0].timestamp.unwrap());
+    assert!(
+        hit.source
+            .get("fields")
+            .and_then(|f| f.get(TS_FIELD))
+            .is_none(),
+        "the timestamp must not be duplicated under fields"
+    );
+
+    let docs2 = ts_docs("b", 20);
+    let seg2 = write_segment_with_timestamp(&index, docs2.clone(), &legacy, &timestamp).await;
+    let table = SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg2.file.clone()], &batch(2))
+        .await
+        .unwrap();
+    let snap2 = table.metadata().current_snapshot().unwrap().snapshot_id();
+    assert!(reader.refresh().await.unwrap());
+    assert_eq!(reader.view().num_docs(), 50);
+    let hit = reader.get("b-0").await.unwrap().unwrap();
+    assert_eq!(hit.source[TS_FIELD], docs2[0].timestamp.unwrap());
+
+    let old = reader.view_at(snap1).await.unwrap();
+    assert_eq!(old.num_docs(), 30);
+    let hit = old.get("a-0").await.unwrap().unwrap();
+    assert_eq!(hit.source[TS_FIELD], docs1[0].timestamp.unwrap());
+    let current = reader.view_at(snap2).await.unwrap();
+    assert_eq!(current.num_docs(), 50);
+
+    let refs: Vec<&Doc> = docs1.iter().chain(&docs2).collect();
+    let reference = Reference::with_timestamp(&refs, &HashSet::new(), &timestamp);
+    assert_eq!(reference.schema().timestamp_name(), Some(TS_FIELD));
+    let (want, total) = reference.search("w1", 1_000);
+    let got = reader
+        .search(&SearchRequest::new("w1", 1_000))
+        .await
+        .unwrap();
+    assert_eq!(got.total as usize, total);
+    assert_same_ranking(&scored(&got), &want, 10, "w1 with timestamps");
+}
+
+/// A timestamped index rejects a segment whose schema has no configured date fast field.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_schema_mismatch_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index_ts(&dir).await;
+    let seg = write_segment(&index, ts_docs("x", 5)).await;
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg.file.clone()], &batch(1))
+        .await
+        .unwrap();
+    let err = Reader::open(&index, ReaderConfig::default())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m.contains("timestamp")),
+        "{err}"
+    );
+}
+
+/// Empty indexes validate the timestamp request surface against the metadata contract before
+/// any snapshot exists, identically to a loaded index.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_index_respects_the_timestamp_contract() {
+    use serde_json::json;
+    use spock::query::opensearch::Request;
+
+    // No contract: all three request keys and a timestamp range are rejected by name.
+    let dir = TempDir::new().unwrap();
+    let (_catalog, index) = new_index(&dir).await;
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let view = reader.view();
+    assert_eq!(view.snapshot_id(), None);
+    assert!(!view.timestamp().is_set());
+    let plain = Request::parse(&json!({"query": {"match_all": {}}})).unwrap();
+    let empty = view.search_dsl(&plain).await.unwrap();
+    assert_eq!(empty.hits.total.value, 0);
+    assert!(empty.hits.hits.is_empty());
+
+    for (body, status, kind) in [
+        (
+            json!({"sort": [{"@timestamp": {"order": "desc"}}]}),
+            400,
+            "parsing_exception",
+        ),
+        (
+            json!({"docvalue_fields": ["@timestamp"]}),
+            400,
+            "parsing_exception",
+        ),
+        (
+            json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}]}),
+            400,
+            "parsing_exception",
+        ),
+        (
+            json!({"query": {"range": {"@timestamp": {"gte": 1}}}}),
+            501,
+            "unsupported_operation_exception",
+        ),
+    ] {
+        let req = Request::parse(&body).unwrap();
+        let e = view.search_dsl(&req).await.unwrap_err();
+        assert_eq!(e.status, status, "{body}: {e}");
+        assert_eq!(e.kind, kind, "{body}: {e}");
+        assert!(e.reason.contains("timestamp contract"), "{body}: {e}");
+        assert!(e.reason.contains("spock.timestamp-field"), "{body}: {e}");
+        assert!(e.reason.contains(TS_FIELD), "{body}: {e}");
+    }
+    // Parsing rejects `aggs` and bad timestamp shapes before any view work.
+    assert!(Request::parse(&json!({"aggs": {}})).is_err());
+    assert!(
+        Request::parse(&json!({"query": {"range": {"@timestamp": {"gte": 1, "format": "date"}}}}))
+            .is_err()
+    );
+
+    // With the contract: wrong field names are rejected, valid requests return empty hits.
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index_ts(&dir).await;
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let view = reader.view();
+    assert_eq!(view.snapshot_id(), None);
+    assert_eq!(view.timestamp().field(), Some(TS_FIELD));
+
+    let bad = [
+        json!({"sort": [{"title": {"order": "desc"}}]}),
+        json!({"docvalue_fields": ["title"]}),
+        json!({"fields": [{"field": "title", "format": "strict_date_optional_time_nanos"}]}),
+        json!({"query": {"range": {"nope": {"gte": 1}}}}),
+    ];
+    let bad_reqs: Vec<Request> = bad
+        .iter()
+        .map(|body| Request::parse(body).unwrap_or_else(|e| panic!("{body}: {e}")))
+        .collect();
+    let mut before_errors = vec![];
+    for req in &bad_reqs {
+        let e = view.search_dsl(req).await.unwrap_err();
+        assert_eq!(e.status, 400, "{e}");
+        assert_eq!(e.kind, "parsing_exception", "{e}");
+        assert!(e.reason.contains(TS_FIELD), "{e}");
+        before_errors.push((e.status, e.kind, e.reason));
+    }
+    let good = [
+        json!({"sort": [{"@timestamp": {"order": "desc"}}], "size": 10}),
+        json!({"docvalue_fields": ["@timestamp"]}),
+        json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}]}),
+        json!({"query": {"range": {"@timestamp": {"format": "epoch_millis", "gte": 1}}}, "sort": [{"@timestamp": {"order": "asc"}}]}),
+    ];
+    for body in &good {
+        let req = Request::parse(body).unwrap();
+        let resp = view.search_dsl(&req).await.unwrap();
+        assert_eq!(resp.hits.total.value, 0, "{body}");
+        assert!(resp.hits.hits.is_empty(), "{body}");
+    }
+
+    // After the first load the same bad requests give the identical errors; valid requests
+    // return hits rather than rejecting.
+    let legacy = AnalyzerConfig::legacy();
+    let timestamp = TimestampConfig::from_property(Some(TS_FIELD)).unwrap();
+    let seg = write_segment_with_timestamp(&index, ts_docs("e", 2), &legacy, &timestamp).await;
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg.file.clone()], &batch(1))
+        .await
+        .unwrap();
+    assert!(reader.refresh().await.unwrap());
+    let loaded = reader.view();
+    assert_eq!(loaded.num_docs(), 2);
+    for (req, (status, kind, reason)) in bad_reqs.iter().zip(before_errors) {
+        let e = loaded.search_dsl(req).await.unwrap_err();
+        assert_eq!((e.status, e.kind, e.reason), (status, kind, reason));
+    }
+    let sorted = Request::parse(&good[0]).unwrap();
+    assert_eq!(
+        loaded.search_dsl(&sorted).await.unwrap().hits.total.value,
+        2
     );
 }

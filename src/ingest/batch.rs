@@ -10,7 +10,7 @@ use std::path::Path;
 use flate2::read::MultiGzDecoder;
 use serde_json::{Map, Value};
 
-use crate::format::schema::{Attr, Doc};
+use crate::format::schema::{Attr, Doc, MAX_TIMESTAMP_MS};
 use crate::{Error, Result};
 
 /// One batch operation (FR4, FR6).
@@ -76,6 +76,7 @@ pub struct BatchReader<R> {
     first: Option<String>,
     done: bool,
     options: BatchOptions,
+    timestamp_field: Option<String>,
 }
 
 impl BatchReader<Box<dyn BufRead + Send>> {
@@ -116,11 +117,24 @@ impl<R: BufRead> BatchReader<R> {
             first,
             done: false,
             options,
+            timestamp_field: None,
         })
     }
 
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Sets the index's configured timestamp field name: in JSONL upserts and `_bulk` sources
+    /// that top-level key is accepted as an epoch-millisecond integer and lifted out of `fields`.
+    pub fn with_timestamp_field(mut self, field: Option<&str>) -> Self {
+        self.timestamp_field = field.map(str::to_string);
+        self
+    }
+
+    /// The timestamp field this reader accepts, if any.
+    pub fn timestamp_field(&self) -> Option<&str> {
+        self.timestamp_field.as_deref()
     }
 
     fn next_line(&mut self) -> Result<Option<String>> {
@@ -142,7 +156,7 @@ impl<R: BufRead> BatchReader<R> {
         let fail = |reason: String| Error::Batch { line, reason };
         let value = parse_object(&text).map_err(fail)?;
         let op = match self.format {
-            Format::Jsonl => jsonl_op(value).map_err(fail)?,
+            Format::Jsonl => jsonl_op(value, self.timestamp_field.as_deref()).map_err(fail)?,
             Format::Bulk => {
                 match bulk_action(value, self.options.index.as_deref()).map_err(fail)? {
                     BulkAction::Delete(id) => Op::Delete { id },
@@ -159,7 +173,9 @@ impl<R: BufRead> BatchReader<R> {
                             reason,
                         };
                         let source = parse_object(&source).map_err(fail)?;
-                        Op::Upsert(bulk_doc(id, source).map_err(fail)?)
+                        Op::Upsert(
+                            bulk_doc(id, source, self.timestamp_field.as_deref()).map_err(fail)?,
+                        )
                     }
                 }
             }
@@ -236,7 +252,7 @@ fn parse_object(line: &str) -> Reason<Map<String, Value>> {
     }
 }
 
-fn jsonl_op(mut m: Map<String, Value>) -> Reason<Op> {
+fn jsonl_op(mut m: Map<String, Value>, timestamp_field: Option<&str>) -> Reason<Op> {
     let op = take_string(&mut m, "op")?.ok_or("missing \"op\"")?;
     let id = take_id(&mut m, "id")?;
     match op.as_str() {
@@ -248,12 +264,17 @@ fn jsonl_op(mut m: Map<String, Value>) -> Reason<Op> {
             let title = take_string(&mut m, "title")?.ok_or("missing \"title\"")?;
             let body = take_string(&mut m, "body")?.ok_or("missing \"body\"")?;
             let url = take_string(&mut m, "url")?;
+            let timestamp = take_timestamp(&mut m, timestamp_field)?;
             let fields = match m.remove("fields") {
                 None => BTreeMap::new(),
-                Some(Value::Object(f)) => f
-                    .into_iter()
-                    .map(|(k, v)| Ok((k.clone(), attr(&k, v)?)))
-                    .collect::<Reason<_>>()?,
+                Some(Value::Object(f)) => {
+                    let mut fields = BTreeMap::new();
+                    for (k, v) in f {
+                        reject_nested_timestamp(&k, timestamp_field)?;
+                        fields.insert(k.clone(), attr(&k, v)?);
+                    }
+                    fields
+                }
                 Some(_) => return Err("\"fields\" must be an object".into()),
             };
             no_other_keys(&m)?;
@@ -263,6 +284,7 @@ fn jsonl_op(mut m: Map<String, Value>) -> Reason<Op> {
                 body,
                 url,
                 fields,
+                timestamp,
             }))
         }
         other => Err(format!(
@@ -297,14 +319,25 @@ fn bulk_action(m: Map<String, Value>, target: Option<&str>) -> Reason<BulkAction
     }
 }
 
-/// A `_bulk` source: `title`, `body` and `url` are document fields, other keys are attributes.
-fn bulk_doc(id: String, mut m: Map<String, Value>) -> Reason<Doc> {
+/// A `_bulk` source: `title`, `body` and `url` are document fields, the configured timestamp
+/// key is the timestamp value, and other keys are attributes.
+fn bulk_doc(id: String, mut m: Map<String, Value>, timestamp_field: Option<&str>) -> Reason<Doc> {
     let title = take_string(&mut m, "title")?.ok_or("missing \"title\"")?;
     let body = take_string(&mut m, "body")?.ok_or("missing \"body\"")?;
     let url = take_string(&mut m, "url")?;
+    let timestamp = take_timestamp(&mut m, timestamp_field)?;
     let fields = m
         .into_iter()
-        .map(|(k, v)| Ok((k.clone(), attr(&k, v)?)))
+        .map(|(k, v)| {
+            if k == "fields"
+                && let (Some(ts), Value::Object(nested)) = (timestamp_field, &v)
+            {
+                for name in nested.keys() {
+                    reject_nested_timestamp(name, Some(ts))?;
+                }
+            }
+            Ok((k.clone(), attr(&k, v)?))
+        })
         .collect::<Reason<_>>()?;
     Ok(Doc {
         id,
@@ -312,7 +345,69 @@ fn bulk_doc(id: String, mut m: Map<String, Value>) -> Reason<Doc> {
         body,
         url,
         fields,
+        timestamp,
     })
+}
+
+/// On a contracted index the configured timestamp key may only appear at the top level; a
+/// nested occurrence in `fields` would otherwise impersonate it in `_source` without ever
+/// producing a fast-field value.
+fn reject_nested_timestamp(key: &str, timestamp_field: Option<&str>) -> Reason<()> {
+    if let Some(field) = timestamp_field
+        && key == field
+    {
+        return Err(format!(
+            "timestamp field {field:?} must not appear in nested attributes; the top-level key \
+             is the only timestamp value on a contracted index"
+        ));
+    }
+    Ok(())
+}
+
+/// Takes the configured timestamp field out of `m`: absent is `None`; present must be a JSON
+/// integer (epoch milliseconds), non-negative, and small enough whose nanoseconds fit i64
+/// (`ms <= MAX_TIMESTAMP_MS`), matching the range parser's bound.
+fn take_timestamp(m: &mut Map<String, Value>, field: Option<&str>) -> Reason<Option<i64>> {
+    let Some(name) = field else {
+        return Ok(None);
+    };
+    let bad = |what: String| format!("timestamp field {name:?} {what}");
+    match m.remove(name) {
+        None => Ok(None),
+        Some(Value::Number(n)) => {
+            if let Some(ms) = n.as_i64() {
+                if ms < 0 {
+                    Err(bad(format!(
+                        "must be a non-negative epoch-millisecond integer, got {ms}"
+                    )))
+                } else if ms > MAX_TIMESTAMP_MS {
+                    Err(bad(format!(
+                        "epoch-millisecond integer {ms} is out of range for a Tantivy DateTime: \
+                         the greatest representable integer is {MAX_TIMESTAMP_MS}"
+                    )))
+                } else {
+                    Ok(Some(ms))
+                }
+            } else if n.is_u64() {
+                Err(bad(format!(
+                    "is out of range for a 64-bit epoch-millisecond integer: {n}"
+                )))
+            } else {
+                Err(bad(format!(
+                    "must be an epoch-millisecond integer, got non-integer number {n}"
+                )))
+            }
+        }
+        Some(Value::String(s)) => Err(bad(format!(
+            "must be an epoch-millisecond integer, got string {s:?}"
+        ))),
+        Some(Value::Bool(b)) => Err(bad(format!(
+            "must be an epoch-millisecond integer, got bool {b}"
+        ))),
+        Some(other) => Err(bad(format!(
+            "must be an epoch-millisecond integer, got {other}"
+        ))),
+    }
 }
 
 fn take_string(m: &mut Map<String, Value>, key: &str) -> Reason<Option<String>> {

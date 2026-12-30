@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use spock::format::schema::{self, Attr, Doc, SpockSchema};
+use spock::format::analysis::AnalyzerConfig;
+use spock::format::schema::{self, Attr, Doc, SpockSchema, TimestampConfig};
 use spock::format::segment::{
     self, BuildConfig, BuiltSegment, DEFAULT_FIRST_READ, FILE_BLOB, HOTCACHE_BLOB, MERGE_FANIN,
     META_BLOB, SegmentHead, SegmentMeta,
@@ -24,6 +25,7 @@ use tantivy::directory::{
     Directory, DirectoryLock, FileHandle, Lock, OwnedBytes, WatchCallback, WatchHandle, WritePtr,
 };
 use tantivy::query::QueryParser;
+use tantivy::schema::{DateTimePrecision, FieldType, Value as _};
 use tantivy::{HasLen, Index, ReloadPolicy};
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
@@ -87,6 +89,7 @@ fn docs_with(n: usize, body_words: usize) -> impl Iterator<Item = spock::Result<
             body: body.join(" "),
             url: Some(format!("https://example.org/{i}")),
             fields,
+            timestamp: None,
         })
     })
 }
@@ -580,6 +583,7 @@ fn configured_segment_records_and_reopens_analyzers() {
         &BuildConfig {
             heap_mib: 46,
             analyzers: cfg.clone(),
+            ..BuildConfig::default()
         },
     )
     .unwrap();
@@ -607,5 +611,76 @@ fn configured_segment_records_and_reopens_analyzers() {
     assert_eq!(
         tokens(index.tokenizer_for_field(s.body).unwrap(), "Running-shoes"),
         ["run", "shoe"]
+    );
+}
+
+/// A timestamped segment records the date fast field, keeps epoch milliseconds in the
+/// columnar fast field, and rejects a schema with the wrong timestamp field.
+#[test]
+fn timestamp_segment_builds_a_millisecond_date_fast_field() {
+    let _g = serial();
+    let timestamp = TimestampConfig::from_property(Some("@timestamp")).unwrap();
+    let legacy = AnalyzerConfig::legacy();
+    let docs = [(1_797_768_000_123i64, "a"), (1_797_768_000_456i64, "b")].map(|(ts, id)| {
+        Ok(Doc {
+            id: id.to_string(),
+            title: "title".to_string(),
+            body: "body".to_string(),
+            url: None,
+            fields: Default::default(),
+            timestamp: Some(ts),
+        })
+    });
+    let built = segment::build_segment(
+        docs,
+        &BuildConfig {
+            heap_mib: 46,
+            analyzers: legacy.clone(),
+            timestamp: timestamp.clone(),
+        },
+    )
+    .unwrap();
+    let fields = SpockSchema::with_analyzers_and_timestamp(&legacy, &timestamp);
+    schema::check_schema_json(&built.meta.schema, &fields, &legacy).unwrap();
+    let index = Index::open_in_dir(built.path()).unwrap();
+    let schema = index.schema();
+    let field = schema.get_field("@timestamp").unwrap();
+    match schema.get_field_entry(field).field_type() {
+        FieldType::Date(opts) => {
+            assert!(opts.is_fast());
+            assert!(!opts.is_indexed());
+            assert!(!opts.is_stored());
+            assert_eq!(opts.get_precision(), DateTimePrecision::Milliseconds);
+        }
+        other => panic!("@timestamp is {other:?}"),
+    }
+    let reader = index.reader().unwrap();
+    let searcher = reader.searcher();
+    let seg = searcher.segment_reader(0);
+    let dates = seg.fast_fields().date("@timestamp").unwrap();
+    let stored = seg.get_store_reader(1).unwrap();
+    for doc_id in 0..seg.max_doc() {
+        let doc: tantivy::TantivyDocument = stored.get(doc_id).unwrap();
+        let id = doc.get_first(fields.id).unwrap().as_str().unwrap();
+        let want = if id == "a" {
+            1_797_768_000_123
+        } else {
+            1_797_768_000_456
+        };
+        assert_eq!(
+            dates.first(doc_id).unwrap().into_timestamp_millis(),
+            want,
+            "{id}"
+        );
+    }
+
+    let wrong = SpockSchema::with_analyzers_and_timestamp(
+        &legacy,
+        &TimestampConfig::from_property(Some("other")).unwrap(),
+    );
+    let err = schema::check_schema(&schema, &wrong, &legacy).unwrap_err();
+    assert!(
+        matches!(&err, spock::Error::Invalid(m) if m.contains("timestamp")),
+        "{err}"
     );
 }

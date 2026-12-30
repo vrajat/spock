@@ -58,7 +58,7 @@ impl ParserReference {
         register_analyzer(&index);
         let mut w = index.writer_with_num_threads(1, 50_000_000).unwrap();
         for d in docs {
-            w.add_document(fields.document(d)).unwrap();
+            w.add_document(fields.document(d).unwrap()).unwrap();
         }
         for id in deleted {
             w.delete_term(Term::from_field_text(fields.id, id));
@@ -219,6 +219,7 @@ fn doc_with(id: &str, title: &str, body: &str, group: &str) -> Doc {
         body: body.to_string(),
         url: None,
         fields: BTreeMap::from([("group".to_string(), Attr::Str(group.to_string()))]),
+        timestamp: None,
     }
 }
 

@@ -17,7 +17,9 @@ use tokio::sync::Notify;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
-use crate::format::schema::{ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION};
+use crate::format::schema::{
+    ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION, TIMESTAMP_PROPERTY, TimestampConfig,
+};
 use crate::format::segment::{self, BuildConfig};
 use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
 use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
@@ -230,10 +232,26 @@ impl Writer {
         analyzers: &AnalyzerConfig,
         synonyms: &SynonymConfig,
     ) -> Result<()> {
+        Self::create_index_with_timestamp(index, analyzers, synonyms, &TimestampConfig::none())
+            .await
+    }
+
+    /// [`Writer::create_index_with_synonyms`] with a timestamp-field contract persisted in the
+    /// `spock.timestamp-field` property. The configuration is validated before anything is
+    /// written. An existing index with the same configuration is `AlreadyExists`; a different
+    /// timestamp field is `Invalid` (the contract is immutable per index).
+    pub async fn create_index_with_timestamp(
+        index: &IndexRef,
+        analyzers: &AnalyzerConfig,
+        synonyms: &SynonymConfig,
+        timestamp: &TimestampConfig,
+    ) -> Result<()> {
         analyzers.validate()?;
         synonyms.validate_against(analyzers)?;
+        timestamp.validate()?;
         let property = analyzers.property_value()?;
         let synonyms_property = synonyms.property_value()?;
+        let timestamp_property = timestamp.property_value()?;
         let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
         if index.root_file().read().await?.is_some() {
             let (_, table) = catalog.head(index).await?;
@@ -247,6 +265,21 @@ impl Writer {
                         "{}: {ANALYZER_PROPERTY} is already set to a different analyzer configuration; \
                          index-time analysis is immutable, create a new index to change it",
                         index.url()
+                    )));
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            let existing_timestamp = TimestampConfig::from_property(
+                properties.get(TIMESTAMP_PROPERTY).map(String::as_str),
+            );
+            match existing_timestamp {
+                Ok(existing) if &existing != timestamp => {
+                    return Err(Error::Invalid(format!(
+                        "{}: {TIMESTAMP_PROPERTY} is already set to a different timestamp field \
+                         ({}); the timestamp contract is immutable, create a new index to change it",
+                        index.url(),
+                        existing.field().unwrap_or("none")
                     )));
                 }
                 Ok(_) => {}
@@ -284,6 +317,9 @@ impl Writer {
         ]);
         if let Some(value) = synonyms_property {
             properties.insert(SYNONYMS_PROPERTY.to_string(), value);
+        }
+        if let Some(value) = timestamp_property {
+            properties.insert(TIMESTAMP_PROPERTY.to_string(), value);
         }
         let creation = TableCreation::builder()
             .name(index.name().to_string())
@@ -358,7 +394,8 @@ impl Writer {
                 "heap_mib must be at least {MIN_HEAP_MIB}"
             )));
         }
-        let plan = Arc::new(self.plan(path).await?);
+        let timestamp = self.timestamp_config().await?;
+        let plan = Arc::new(self.plan(path, &timestamp).await?);
         self.hit(Step::Plan).await?;
 
         let mut uploaded: Option<Uploaded> = None;
@@ -386,7 +423,9 @@ impl Writer {
             if !built {
                 if plan.ids(OpKind::Upsert).next().is_some() {
                     let analyzer_config = analyzers.as_ref().expect("set above").clone();
-                    let seg = self.build(path, &plan, &analyzer_config).await?;
+                    let seg = self
+                        .build(path, &plan, &analyzer_config, &timestamp)
+                        .await?;
                     self.hit(Step::Build).await?;
                     uploaded = Some(self.upload(seg).await?);
                     self.hit(Step::Upload).await?;
@@ -448,12 +487,27 @@ impl Writer {
         }
     }
 
+    /// Reads and validates the index's timestamp-field contract from its metadata.
+    async fn timestamp_config(&self) -> Result<TimestampConfig> {
+        let (_, table) = self.catalog.head(&self.index).await?;
+        let properties = table.metadata().properties();
+        TimestampConfig::from_property(properties.get(TIMESTAMP_PROPERTY).map(String::as_str))
+    }
+
     /// Pass 1: validates the whole batch and keeps each id's last op.
-    async fn plan(&self, path: &Path) -> Result<Plan> {
-        let (path, options) = (path.to_path_buf(), self.options());
-        tokio::task::spawn_blocking(move || Plan::build(BatchReader::open_with(&path, options)?))
-            .await
-            .map_err(join_error)?
+    async fn plan(&self, path: &Path, timestamp: &TimestampConfig) -> Result<Plan> {
+        let (path, options, timestamp) = (
+            path.to_path_buf(),
+            self.options(),
+            timestamp.field().map(str::to_string),
+        );
+        tokio::task::spawn_blocking(move || {
+            let reader =
+                BatchReader::open_with(&path, options)?.with_timestamp_field(timestamp.as_deref());
+            Plan::build(reader)
+        })
+        .await
+        .map_err(join_error)?
     }
 
     /// Reads the head, checks the batch id, and opens a view of that same head: the ids are
@@ -502,22 +556,26 @@ impl Writer {
         path: &Path,
         plan: &Arc<Plan>,
         analyzers: &AnalyzerConfig,
+        timestamp: &TimestampConfig,
     ) -> Result<segment::BuiltSegment> {
         let (path, options, plan) = (path.to_path_buf(), self.options(), plan.clone());
         let config = BuildConfig {
             heap_mib: self.config.heap_mib,
             analyzers: analyzers.clone(),
+            timestamp: timestamp.clone(),
         };
+        let timestamp = timestamp.field().map(str::to_string);
         tokio::task::spawn_blocking(move || {
-            let docs =
-                BatchReader::open_with(&path, options)?.filter_map(move |entry| match entry {
-                    Ok(Entry {
-                        line,
-                        op: Op::Upsert(doc),
-                    }) => plan.is_last(&doc.id, line).then_some(Ok::<Doc, Error>(doc)),
-                    Ok(_) => None,
-                    Err(e) => Some(Err(e)),
-                });
+            let reader =
+                BatchReader::open_with(&path, options)?.with_timestamp_field(timestamp.as_deref());
+            let docs = reader.filter_map(move |entry| match entry {
+                Ok(Entry {
+                    line,
+                    op: Op::Upsert(doc),
+                }) => plan.is_last(&doc.id, line).then_some(Ok::<Doc, Error>(doc)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            });
             segment::build_segment(docs, &config)
         })
         .await

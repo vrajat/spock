@@ -17,7 +17,7 @@ Flags: `--listen` (default `127.0.0.1:9200`), `--refresh-ms`, `--cache-mib` (mem
 
 - `/{index}` resolves inside the namespace. An index outside it is 404.
 - Indexes open lazily on first use. The first request after `--refresh-ms` (default 1000; 0 checks on every request) re-reads `root.json` and moves the index to the new head, so a server sees new batches without a restart. A request in flight finishes on the snapshot it started on.
-- The server never writes. Load batches with `spock load`.
+- The server never writes. Create indexes with `spock create` and load batches with `spock load`.
 - It is built only with the `server` feature. Without it, the build pulls in no HTTP server.
 
 The examples below assume the server listens on `localhost:9200` and the namespace has an index named `articles`.
@@ -74,6 +74,9 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 | `query` | One of the clauses below. No `query` means `match_all` |
 | `from`, `size` | Page. `size` defaults to 10. `from + size` must be at most 1,000; a larger or negative value is 400 `illegal_argument_exception` |
 | `_source` | `false` leaves the document out of each hit |
+| `sort` | Timestamp sort: `[{"<configured field>": {"order": "asc"\|"desc", "unmapped_type": "boolean"}}]`. Only the timestamp field and one entry; a sorted search has `_score: null` and `max_score: null` and echoes `sort: [<epoch_ms>]` per hit |
+| `docvalue_fields`, `fields` | Echo the configured timestamp as `fields: {"@timestamp": ["2026-12-20T12:02:59.999Z"]}`. `fields` takes `{"field", "format"}` with `strict_date_optional_time_nanos` or `strict_date_optional_time` |
+| `aggs`, `aggregations` | Not supported yet: 400 `parsing_exception` naming issue #25 (date histograms) |
 
 ### Query clauses
 
@@ -88,6 +91,8 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 | `prefix` | On `title`, `body` or `_id`. A string or `{value, boost}`. On `title`/`body` the value is analyzed and must yield one token; on `_id` it is raw. Score is 1 times `boost` |
 | `terms` | `{field: [values], boost?}` on `title`/`body` (each value analyzed to one token), `_id` (raw strings) or `attrs.<key>` (strings, numbers or bools typed like the stored value). Any value matches, score 1 times `boost`; an empty list matches nothing |
 | `range` | `{field: {gt|gte|lt|lte, boost?}, boost?}` on `title`/`body` or `_id`. At least one bound; `"*"` is open; a bound on text is analyzed to one token. Score 1 times `boost`. An all-open range matches nothing |
+| `range` on the timestamp field | `{gt|gte|lt|lte, format?, boost?}` with integer epoch-millisecond bounds; `format` may be `epoch_millis` or omitted. A string bound, a non-integer number or another format is 400 `parsing_exception`; an index without the timestamp contract is 501 `unsupported_operation_exception` naming `spock.timestamp-field` |
+| `query_string` | `{query, analyze_wildcard?}` through the native query parser: field-scoped terms (`title:`, `body:`, `_id:`, `attrs.<key>:`), default fields `title` and `body`, boolean operators, parentheses, phrases and slop, phrase prefixes, boosts, `IN [...]` term sets, text ranges, `*` and query-time synonyms. `analyze_wildcard` is accepted as true or false and has no effect; wildcard text returns the parser's 400. `default_field` and `fields` are 400 `parsing_exception` |
 | `term` | On `attrs.<key>` (a string, number or bool, typed like the stored value) or on `_id` (a string). Bare or as `{value, boost}` |
 | `match_all` | Every document, score 1 |
 | `bool` | `must`, `should`, `must_not` and `filter`, each an object or an array; optional `boost` and `minimum_should_match` |
@@ -138,6 +143,37 @@ without `--synonyms` when the index has one) is an error directing to `set_synon
   positions for phrase paths), so warming covers every expanded posting and position and the
   synchronous collect step makes no store request.
 
+## Timestamps and Grafana queries
+
+An index may name one timestamp field in its `spock.timestamp-field` property, set when it is created:
+
+```sh
+spock create --index checkout-logs --timestamp-field @timestamp
+```
+
+The field stores epoch milliseconds with millisecond precision in a fast column (not indexed or stored). Batch loading accepts the configured name as a top-level integer epoch-millisecond key in JSONL upserts and `_bulk` sources; the accepted range is `0..=9_223_372_036_854` (the value must fit a Tantivy `DateTime` in nanoseconds, the same bound the range parser and document construction enforce). On a contracted index the configured key is reserved in nested attributes (JSONL `fields` and a nested `fields` object in `_bulk`), with or without a top-level value, so it cannot impersonate the timestamp in `_source`; that and any out-of-range value fail the batch with the field name and line number, while direct library construction through `SpockSchema::document`/`build_segment` fails with `Error::Invalid` naming the field. A document without the key has no timestamp value. `spock info` reports the configured field.
+
+An index created without the property keeps the old five-field schema and behavior unchanged: there is no migration, an existing index cannot gain the property in place, and a new index must be created to use it (the contract is immutable once set).
+
+With the contract set, the Grafana request shape works:
+
+```sh
+curl -s localhost:9200/checkout-logs/_search -H 'content-type: application/json' -d '{
+  "query": {"bool": {"filter": [
+    {"range": {"@timestamp": {"format": "epoch_millis", "gte": 1797768000000, "lte": 1797768179999}}},
+    {"query_string": {"analyze_wildcard": true, "query": "title:checkout AND body:timeout"}}
+  ]}},
+  "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}],
+  "docvalue_fields": ["@timestamp"],
+  "fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}],
+  "size": 500
+}'
+```
+
+The range takes integer epoch-millisecond `gte`/`gt`/`lte`/`lt` bounds on the configured field; `format` may be `"epoch_millis"` or omitted. Bounds outside the representable epoch-millisecond range are rejected (400 `illegal_argument_exception`) at every conversion boundary, including direct library `Request` construction. `sort` accepts one entry on the configured field with `order: asc|desc` and an optional `unmapped_type` string. A sorted search has `_score: null` and `max_score: null`, orders equal timestamps by ascending `DocAddress` (segment order, then doc id) in both directions, and returns each hit with `sort: [<epoch_ms>]`. `docvalue_fields` or `fields` adds `fields: {"@timestamp": ["2026-12-20T12:02:59.999Z"]}`, formatted as RFC3339 UTC with milliseconds. Validation against the contract is also applied to an empty index with no snapshot: wrong fields, uncontracted indexes and malformed requests get the same errors before and after the first load, while valid requests return 200 with empty hits.
+
+`query_string` runs the native query parser and supports its syntax: field-scoped terms, default fields `title` and `body`, boolean operators (`AND`, `OR`, `NOT`, `+`, `-`), parentheses, phrases with slop, phrase prefixes, boosts, `IN [...]` term sets, text ranges, `*`, and query-time synonyms. `analyze_wildcard` is accepted and has no effect because the subset has no wildcard terms; wildcard text gets the parser's 400 `illegal_argument_exception`. `default_field` and `fields` are rejected with 400 `parsing_exception`.
+
 ## Response
 
 ```json
@@ -157,8 +193,8 @@ without `--synonyms` when the index has one) is an error directing to `set_synon
 ```
 
 - `hits.total` is exact (`relation` is always `eq`): the search counts every match while it collects the top hits.
-- `max_score` is the best score of the whole ranking, not of the page. It is `null` with `size: 0`.
-- `_source` is flattened to `{title, body, url?, ...fields}`, which is what a `_bulk` batch accepts. A search result can be loaded back as it is.
+- `max_score` is the best score of the whole ranking, not of the page. It is `null` with `size: 0` and for a sorted search, where every hit's `_score` is also `null` and each hit carries `sort: [<epoch_ms>]`.
+- `_source` is flattened to `{title, body, url?, ...fields, <timestamp>?}`, which is what a `_bulk` batch accepts. A search result can be loaded back as it is. A timestamp-less hit has `sort: [null]` and no timestamp in `_source`; a contracted index never accepts the configured key as a nested attribute.
 - `_count` returns `{"count": N, "_shards": {...}}`. Its body may hold only `query`. `_doc/{id}` returns `_index`, `_id`, `found: true` and `_source`, or 404 `{"_index", "_id", "found": false}` when there is no such document.
 
 ## Errors
@@ -179,8 +215,9 @@ Errors have the OpenSearch shape:
 | Status | Type | When |
 |---|---|---|
 | 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, a wrong type, an empty or multi-bound range, or a malformed `minimum_should_match` |
-| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, or a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound) |
-| 501 | `unsupported_operation_exception` | A clause that parses but cannot be executed on cold object storage: `exists`, `fuzziness` on `match`/`multi_match`, `regexp`, `wildcard`, `range` on `attrs.<key>`, and `prefix` on `attrs.<key>` |
+| 400 | `parsing_exception` | `aggs` or `aggregations` (not supported yet; the error names issue #25), `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key on an index without `spock.timestamp-field` |
+| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, or a timestamp range bound outside the representable epoch-millisecond range |
+| 501 | `unsupported_operation_exception` | A clause that parses but cannot be executed on cold object storage: `exists`, `fuzziness` on `match`/`multi_match`, `regexp`, `wildcard`, `range` on `attrs.<key>`, `prefix` on `attrs.<key>`, and a timestamp `range` on an index without the timestamp contract (naming `spock.timestamp-field`) |
 | 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`); put it in the body |
 | 404 | `index_not_found_exception` | No such index in the server's namespace, or a name that is not a valid index name |
 | 404 | `no_handler_found_exception` | Any route outside the table above |
@@ -190,4 +227,4 @@ On the CLI, `spock query --dsl <file>` (`-` reads stdin) prints the `_search` re
 
 ## What is not supported
 
-No writes over HTTP (use `spock load`), no `update`, no aggregations, highlighting or snippets. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer.
+No writes over HTTP (use `spock load`), no `update`, no aggregations yet (`aggs` and `aggregations` are an explicit 400 naming issue #25), no highlighting or snippets. The server's routes are the table above; `_msearch` and `_field_caps` are not served yet. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer.

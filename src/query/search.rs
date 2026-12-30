@@ -13,6 +13,8 @@ use futures::future::try_join_all;
 use roaring::RoaringTreemap;
 use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
+use tantivy::columnar::Column;
+use tantivy::index::SegmentComponent;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryClone,
     QueryParser, TermQuery,
@@ -21,7 +23,8 @@ use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputBound, User
 use tantivy::schema::{Field, FieldType};
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
 use tantivy::{
-    DocAddress, DocSet, Index, InvertedIndexReader, Score, Searcher, TERMINATED, TantivyDocument,
+    DateTime, DocAddress, DocSet, Index, InvertedIndexReader, Order, Score, Searcher, TERMINATED,
+    TantivyDocument,
 };
 
 use crate::format::schema::{Attr, SpockSchema};
@@ -69,6 +72,21 @@ pub struct ParserOptions {
     pub fuzzy: BTreeMap<String, FuzzySetting>,
 }
 
+/// Ordering of a sorted search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+/// A sort by the typed timestamp date fast field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SortField {
+    pub field: Field,
+    pub name: String,
+    pub order: SortOrder,
+}
+
 /// One term-dictionary range that must be expanded and warmed before the sync step.
 #[derive(Clone, Debug)]
 pub(crate) struct RangeWarm {
@@ -98,13 +116,21 @@ impl RangeWarm {
     }
 }
 
-/// Wraps `inner` with the dictionary expansions `ranges` so [`SnapshotSearcher::warm`] warms
-/// them before the sync step. Shared with the OpenSearch DSL.
-pub(crate) fn planned_query(inner: Box<dyn Query>, ranges: Vec<RangeWarm>) -> Box<dyn Query> {
-    if ranges.is_empty() {
+/// Wraps `inner` with the dictionary expansions `ranges` and the fast fields whose whole
+/// columnar files must be warmed before the sync step. Shared with the OpenSearch DSL.
+pub(crate) fn planned_query(
+    inner: Box<dyn Query>,
+    ranges: Vec<RangeWarm>,
+    fast_fields: Vec<Field>,
+) -> Box<dyn Query> {
+    if ranges.is_empty() && fast_fields.is_empty() {
         inner
     } else {
-        Box::new(SpockQuery { inner, ranges })
+        Box::new(SpockQuery {
+            inner,
+            ranges,
+            fast_fields,
+        })
     }
 }
 
@@ -118,13 +144,15 @@ pub(crate) fn prefix_bounds(field: Field, prefix: &Term) -> (Bound<Term>, Bound<
     (lower, upper)
 }
 
-/// A parsed query together with the dictionary expansions its warm-up needs beyond
-/// [`Query::query_terms`]. `query_terms` reports the exact terms a query names; phrase-prefix
-/// and range queries expand against each segment's term dictionary during collection, so
-/// those expansions are warmed here.
+/// A parsed query together with the dictionary expansions and fast-field reads its warm-up
+/// needs beyond [`Query::query_terms`]. `query_terms` reports the exact terms a query names;
+/// phrase-prefix and text-range queries expand against each segment's term dictionary during
+/// collection, so those expansions are warmed here. A fast-field query (the timestamp range)
+/// reads its columnar column during collection, so that field is listed too.
 struct SpockQuery {
     inner: Box<dyn Query>,
     ranges: Vec<RangeWarm>,
+    fast_fields: Vec<Field>,
 }
 
 impl Clone for SpockQuery {
@@ -132,6 +160,7 @@ impl Clone for SpockQuery {
         SpockQuery {
             inner: self.inner.box_clone(),
             ranges: self.ranges.clone(),
+            fast_fields: self.fast_fields.clone(),
         }
     }
 }
@@ -275,25 +304,47 @@ fn delegate_leaf(q: &str, parser: &QueryParser, leaf: UserInputLeaf) -> Result<B
         .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))
 }
 
+/// One collected hit before its stored document is loaded.
+#[derive(Debug)]
+struct CollectedDoc {
+    score: Score,
+    /// The timestamp fast-field value in epoch milliseconds when the search is sorted.
+    sort_value: Option<i64>,
+    addr: DocAddress,
+}
+
 /// The result of the sync step: the match count and the top hits, not yet loaded.
 #[derive(Debug)]
 pub struct Collected {
     total: u64,
-    top: Vec<(Score, DocAddress)>,
+    /// Whether the hits are ordered by the timestamp fast field rather than by score.
+    sorted: bool,
+    top: Vec<CollectedDoc>,
 }
 
 impl Collected {
-    /// The score of the best match, if any.
+    /// The score of the best match, if any. A sorted search has no score.
     pub fn max_score(&self) -> Option<Score> {
-        self.top.first().map(|(score, _)| *score)
+        if self.sorted {
+            return None;
+        }
+        self.top.first().map(|doc| doc.score)
     }
 }
 
-/// A query whose terms are warmed: its synchronous step reads nothing.
+/// A query whose terms and fast fields are warmed: its synchronous step reads nothing.
 pub struct Warmed {
     searcher: SnapshotSearcher,
     query: Arc<dyn Query>,
     k: usize,
+    sort: Option<SortField>,
+}
+
+/// One loaded hit with the optional sort key and its document address.
+pub(crate) struct LoadedHit {
+    pub(crate) hit: Hit,
+    pub(crate) sort: Option<i64>,
+    pub(crate) addr: DocAddress,
 }
 
 impl SnapshotSearcher {
@@ -360,22 +411,8 @@ impl SnapshotSearcher {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
         let mut ranges = vec![];
         if let Some(q) = req.q.as_deref().filter(|q| !q.trim().is_empty()) {
-            let parser = self.query_parser(options)?;
-            let parsed = parser.parse_query(q);
-            // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
-            // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
-            // succeeds there, but both should surface as the clearer errors below.
-            let ast = query_grammar::parse_query(q).ok();
-            if let Some(ast) = &ast {
-                self.collect_warm_ranges(ast, options, &mut ranges)?;
-            }
-            let parsed = parsed.map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
-            let query = match ast {
-                Some(ast) if self.ast_expands(&ast, options)? => {
-                    self.build_synonym_query(q, ast, &parser, options)?
-                }
-                _ => parsed,
-            };
+            let (query, string_ranges) = self.parse_query_string(q, options)?;
+            ranges.extend(string_ranges);
             clauses.push((Occur::Must, query));
         }
         for f in &req.filters {
@@ -391,14 +428,39 @@ impl SnapshotSearcher {
             1 => clauses.pop().expect("one clause").1,
             _ => Box::new(BooleanQuery::new(clauses)),
         };
-        Ok(if ranges.is_empty() {
-            query
-        } else {
-            Box::new(SpockQuery {
-                inner: query,
-                ranges,
-            })
-        })
+        Ok(planned_query(query, ranges, vec![]))
+    }
+
+    /// Parses `q` with the native `QueryParser` and the snapshot's synonyms, returning the
+    /// query and the term-dictionary ranges its warm-up needs. This is the shared core of
+    /// [`SnapshotSearcher::query_with`] and the OpenSearch `query_string` clause, so grammar,
+    /// synonym expansion, parser options and warm-range collection compose identically.
+    pub(crate) fn parse_query_string(
+        &self,
+        q: &str,
+        options: &ParserOptions,
+    ) -> Result<(Box<dyn Query>, Vec<RangeWarm>)> {
+        if q.trim().is_empty() {
+            return Ok((Box::new(AllQuery), vec![]));
+        }
+        let mut ranges = vec![];
+        let parser = self.query_parser(options)?;
+        let parsed = parser.parse_query(q);
+        // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
+        // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
+        // succeeds there, but both should surface as the clearer errors below.
+        let ast = query_grammar::parse_query(q).ok();
+        if let Some(ast) = &ast {
+            self.collect_warm_ranges(ast, options, &mut ranges)?;
+        }
+        let parsed = parsed.map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
+        let query = match ast {
+            Some(ast) if self.ast_expands(&ast, options)? => {
+                self.build_synonym_query(q, ast, &parser, options)?
+            }
+            _ => parsed,
+        };
+        Ok((query, ranges))
     }
 
     /// Whether any text literal in `ast` would be expanded by the snapshot's dictionary.
@@ -904,93 +966,156 @@ impl SnapshotSearcher {
         })
     }
 
-    /// Rounds 1 and 2: loads the term blocks and postings that `query` needs.
+    /// Rounds 1 and 2: loads the term blocks, postings and fast-field columnar files that
+    /// `query` needs.
     ///
     /// Exact terms come from [`Query::query_terms`]. A query built by [`SnapshotSearcher::query`]
     /// or [`SnapshotSearcher::query_with`] also carries its phrase-prefix and range expansions;
     /// those stream their matching terms from each segment's term dictionary asynchronously and
     /// warm the postings (and positions for phrase prefixes) before the sync step.
+    ///
+    /// A date fast-field range query, a sort or a docvalue echo reads the `.fast` columnar
+    /// file during the sync step (or the stored-doc fetch). We warm the whole `.fast` file per
+    /// segment first: its column dictionary and column bytes are one small immutable file, the
+    /// same whole-region policy as fieldnorms in the hotcache, and the async read fills every
+    /// block the synchronous columnar reader will later open.
     pub async fn warm(&self, query: Box<dyn Query>, k: usize) -> Result<Warmed> {
+        self.warm_with(query, k, None, &[]).await
+    }
+
+    /// [`SnapshotSearcher::warm`] for a search with an explicit sort and extra fast fields
+    /// (the docvalue echo) that must be warmed before hits are built.
+    pub(crate) async fn warm_with(
+        &self,
+        query: Box<dyn Query>,
+        k: usize,
+        sort: Option<SortField>,
+        extra_fast_fields: &[Field],
+    ) -> Result<Warmed> {
         let mut wanted: BTreeMap<Term, bool> = BTreeMap::new();
         query.query_terms(&mut |term, positions| {
             *wanted.entry(term.clone()).or_default() |= positions;
         });
-        let ranges: Vec<RangeWarm> = query
+        let (ranges, mut fast_fields): (Vec<RangeWarm>, Vec<Field>) = query
             .downcast_ref::<SpockQuery>()
-            .map(|q| q.ranges.clone())
+            .map(|q| (q.ranges.clone(), q.fast_fields.clone()))
             .unwrap_or_default();
+        fast_fields.extend_from_slice(extra_fast_fields);
+        if let Some(sort) = &sort {
+            fast_fields.push(sort.field);
+        }
+        let fast_fields: Vec<Field> = fast_fields
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let terms: Vec<_> = wanted.into_iter().collect();
         let counters = self.store.counters();
-        if !terms.is_empty() || !ranges.is_empty() {
-            let mut fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
-            fields.extend(ranges.iter().map(|r| r.field));
+        let need_inverted = !terms.is_empty() || !ranges.is_empty();
+        let need_fast = !fast_fields.is_empty();
+        if need_inverted || need_fast {
             let segments = self.searcher.segment_readers().len();
-            let mut wanted = vec![];
-            for n in 0..segments {
-                wanted.extend(fields.iter().map(|f| (n, *f)));
-            }
-            let opened = self.open_inverted(wanted).await?;
-            let mut lookups = vec![];
-            for n in 0..segments {
-                for (term, positions) in &terms {
-                    let inverted = opened[&(n, term.field())].clone();
-                    lookups.push(async move {
-                        let found = inverted
-                            .terms()
-                            .get_async(term.serialized_value_bytes())
-                            .await?
-                            .is_some();
-                        Ok::<_, Error>(found.then_some((inverted, term, *positions)))
+            let opened = if need_inverted {
+                let mut fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
+                fields.extend(ranges.iter().map(|r| r.field));
+                let mut wanted = vec![];
+                for n in 0..segments {
+                    wanted.extend(fields.iter().map(|f| (n, *f)));
+                }
+                self.open_inverted(wanted).await?
+            } else {
+                HashMap::new()
+            };
+            let fast_searcher = self.searcher.clone();
+            let fast_warm = async move {
+                if fast_fields.is_empty() {
+                    return Ok::<(), Error>(());
+                }
+                let mut reads = vec![];
+                for n in 0..segments {
+                    let seg = &fast_searcher.segment_readers()[n];
+                    let slice = seg
+                        .open_read(SegmentComponent::FastFields)
+                        .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+                    reads.push(async move {
+                        slice
+                            .read_bytes_async()
+                            .await
+                            .map(|_| ())
+                            .map_err(Error::Io)
                     });
                 }
-            }
-            let found: Vec<_> = if lookups.is_empty() {
-                vec![]
-            } else {
-                counters
-                    .count_rounds(1, try_join_all(lookups))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .collect()
+                try_join_all(reads).await?;
+                Ok(())
             };
-            let postings = found
-                .iter()
-                .map(|(inv, term, positions)| inv.warm_postings(term, *positions));
-            let opened_ref = &opened;
-            let range_ops: Vec<_> = ranges
-                .iter()
-                .flat_map(|r| {
-                    let r = r.clone();
-                    (0..segments).map(move |n| {
-                        let inverted = opened_ref[&(n, r.field)].clone();
+            if !need_inverted {
+                counters.count_rounds(1, fast_warm).await?;
+            } else {
+                let mut lookups = vec![];
+                for n in 0..segments {
+                    for (term, positions) in &terms {
+                        let inverted = opened[&(n, term.field())].clone();
+                        lookups.push(async move {
+                            let found = inverted
+                                .terms()
+                                .get_async(term.serialized_value_bytes())
+                                .await?
+                                .is_some();
+                            Ok::<_, Error>(found.then_some((inverted, term, *positions)))
+                        });
+                    }
+                }
+                let found: Vec<_> = if lookups.is_empty() {
+                    vec![]
+                } else {
+                    counters
+                        .count_rounds(1, try_join_all(lookups))
+                        .await?
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                };
+                let postings = found
+                    .iter()
+                    .map(|(inv, term, positions)| inv.warm_postings(term, *positions));
+                let opened_ref = &opened;
+                let range_ops: Vec<_> = ranges
+                    .iter()
+                    .flat_map(|r| {
                         let r = r.clone();
-                        async move {
-                            inverted
-                                .warm_postings_range((r.lower, r.upper), r.limit, r.positions)
-                                .await
-                        }
+                        (0..segments).map(move |n| {
+                            let inverted = opened_ref[&(n, r.field)].clone();
+                            let r = r.clone();
+                            async move {
+                                inverted
+                                    .warm_postings_range((r.lower, r.upper), r.limit, r.positions)
+                                    .await
+                            }
+                        })
                     })
-                })
-                .collect();
-            let postings_fut = try_join_all(postings);
-            let ranges_fut = try_join_all(range_ops);
-            // Each expansion reads its term dictionary and then its postings/positions, so it
-            // adds a second round to the postings phase; plain exact-term queries keep the
-            // original two rounds.
-            let rounds = if ranges.is_empty() { 1 } else { 2 };
-            counters
-                .count_rounds(rounds, async {
-                    let (_postings, _ranges) =
-                        futures::future::try_join(postings_fut, ranges_fut).await?;
-                    Ok::<(), Error>(())
-                })
-                .await?;
+                    .collect();
+                let postings_fut = try_join_all(postings);
+                let ranges_fut = try_join_all(range_ops);
+                // Each expansion reads its term dictionary and then its postings/positions, so
+                // it adds a second round to the postings phase; plain exact-term queries keep
+                // the original two rounds. The fast-field file reads are independent of both
+                // and ride in the same final round.
+                let rounds = if ranges.is_empty() { 1 } else { 2 };
+                counters
+                    .count_rounds(rounds, async {
+                        let (_postings, _ranges) =
+                            futures::future::try_join(postings_fut, ranges_fut).await?;
+                        fast_warm.await?;
+                        Ok::<(), Error>(())
+                    })
+                    .await?;
+            }
         }
         Ok(Warmed {
             searcher: self.clone(),
             query: Arc::from(query),
             k,
+            sort,
         })
     }
 
@@ -1159,37 +1284,152 @@ impl SnapshotSearcher {
             source: serde_json::from_str(source)?,
         })
     }
+
+    /// The timestamp fast-field value in epoch milliseconds for each document address.
+    /// The fast-field column must be warmed (see [`SnapshotSearcher::warm_with`]).
+    pub(crate) fn timestamp_values(&self, addrs: &[DocAddress]) -> Result<Vec<Option<i64>>> {
+        let Some(name) = self.fields.timestamp_name() else {
+            return Ok(vec![None; addrs.len()]);
+        };
+        let mut cols: Vec<Option<Column<DateTime>>> =
+            vec![None; self.searcher.segment_readers().len()];
+        let mut out = Vec::with_capacity(addrs.len());
+        for addr in addrs {
+            let ord = addr.segment_ord as usize;
+            if cols[ord].is_none() {
+                let seg = &self.searcher.segment_readers()[ord];
+                cols[ord] = Some(seg.fast_fields().date(name)?);
+            }
+            let col = cols[ord].as_ref().expect("column opened above");
+            out.push(col.first(addr.doc_id).map(DateTime::into_timestamp_millis));
+        }
+        Ok(out)
+    }
 }
 
 impl Warmed {
     /// The sync step: top `k` and the exact match count. It runs on a blocking thread and
     /// reads only what the warm-up loaded.
+    ///
+    /// The collector choice:
+    /// - Score ordering uses `TopDocs::order_by_score()` (BM25 with block-max WAND pruning).
+    /// - Timestamp ordering uses `TopDocs::order_by_fast_field::<DateTime>(name, order)`, which
+    ///   is Tantivy's `SortByStaticFastValue` over the date fast column. [`FastFieldRangeQuery`]
+    ///   and this collector both read the column header and values through `FastFieldReaders`
+    ///   during this synchronous step, which is why the whole `.fast` file is warmed first.
+    ///
+    /// Ties: Tantivy's `TopNComputer` always breaks equal sort keys by ascending `DocAddress`
+    /// (`segment_ord`, then local `doc_id`), regardless of whether the order is asc or desc.
+    /// The match count still comes from `Count` in the same pass, so a sorted `size: 0` query
+    /// remains exact.
+    ///
+    /// [`FastFieldRangeQuery`]: tantivy::query::FastFieldRangeQuery
     pub async fn collect(&self) -> Result<Collected> {
         let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
-        let (total, top) = crate::storage::spawn_blocking(move || {
-            searcher.search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))
+        let sort = self.sort.clone();
+        let collected = crate::storage::spawn_blocking(move || -> Result<Collected> {
+            match sort {
+                Some(sort) => {
+                    let order = match sort.order {
+                        SortOrder::Asc => Order::Asc,
+                        SortOrder::Desc => Order::Desc,
+                    };
+                    let top_collector = TopDocs::with_limit(k)
+                        .order_by_fast_field::<DateTime>(sort.name.clone(), order);
+                    let (total, top): (usize, Vec<(Option<DateTime>, DocAddress)>) =
+                        searcher.search(&*query, &(Count, top_collector))?;
+                    let top = top
+                        .into_iter()
+                        .map(|(value, addr)| CollectedDoc {
+                            score: 0.0,
+                            sort_value: value.map(DateTime::into_timestamp_millis),
+                            addr,
+                        })
+                        .collect();
+                    Ok(Collected {
+                        total: total as u64,
+                        sorted: true,
+                        top,
+                    })
+                }
+                None => {
+                    let (total, top): (usize, Vec<(Score, DocAddress)>) = searcher
+                        .search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))?;
+                    let top = top
+                        .into_iter()
+                        .map(|(score, addr)| CollectedDoc {
+                            score,
+                            sort_value: None,
+                            addr,
+                        })
+                        .collect();
+                    Ok(Collected {
+                        total: total as u64,
+                        sorted: false,
+                        top,
+                    })
+                }
+            }
         })
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))??;
-        Ok(Collected {
-            total: total as u64,
-            top,
-        })
+        Ok(collected)
     }
 
     /// Like [`Warmed::collect`] without the exact count, which lets Tantivy skip blocks whose
     /// best possible score cannot reach the top `k`. `total` is the number of top hits.
     pub async fn collect_top(&self) -> Result<Collected> {
         let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
-        let top = crate::storage::spawn_blocking(move || {
-            searcher.search(&*query, &TopDocs::with_limit(k).order_by_score())
+        let sort = self.sort.clone();
+        let collected = crate::storage::spawn_blocking(move || -> Result<Collected> {
+            match sort {
+                Some(sort) => {
+                    let order = match sort.order {
+                        SortOrder::Asc => Order::Asc,
+                        SortOrder::Desc => Order::Desc,
+                    };
+                    let top_collector = TopDocs::with_limit(k)
+                        .order_by_fast_field::<DateTime>(sort.name.clone(), order);
+                    let top: Vec<(Option<DateTime>, DocAddress)> =
+                        searcher.search(&*query, &top_collector)?;
+                    let total = top.len() as u64;
+                    let top = top
+                        .into_iter()
+                        .map(|(value, addr)| CollectedDoc {
+                            score: 0.0,
+                            sort_value: value.map(DateTime::into_timestamp_millis),
+                            addr,
+                        })
+                        .collect();
+                    Ok(Collected {
+                        total,
+                        sorted: true,
+                        top,
+                    })
+                }
+                None => {
+                    let top: Vec<(Score, DocAddress)> =
+                        searcher.search(&*query, &TopDocs::with_limit(k).order_by_score())?;
+                    let total = top.len() as u64;
+                    let top = top
+                        .into_iter()
+                        .map(|(score, addr)| CollectedDoc {
+                            score,
+                            sort_value: None,
+                            addr,
+                        })
+                        .collect();
+                    Ok(Collected {
+                        total,
+                        sorted: false,
+                        top,
+                    })
+                }
+            }
         })
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))??;
-        Ok(Collected {
-            total: top.len() as u64,
-            top,
-        })
+        Ok(collected)
     }
 
     /// Round 3: loads the stored documents of the top hits.
@@ -1204,22 +1444,49 @@ impl Warmed {
         from: usize,
         size: usize,
     ) -> Result<SearchResult> {
+        let (total, loaded) = self.hits_page_detailed(collected, from, size).await?;
+        Ok(SearchResult {
+            total,
+            hits: loaded.into_iter().map(|l| l.hit).collect(),
+        })
+    }
+
+    /// [`Warmed::hits_page`] keeping each hit's sort value and document address for the
+    /// OpenSearch response (sort echo and docvalue fields).
+    pub(crate) async fn hits_page_detailed(
+        &self,
+        collected: Collected,
+        from: usize,
+        size: usize,
+    ) -> Result<(u64, Vec<LoadedHit>)> {
         let s = &self.searcher;
-        let fetch = try_join_all(collected.top.iter().skip(from).take(size).map(
-            |(score, addr)| async move {
-                let doc: TantivyDocument = s.searcher.doc_async(*addr).await?;
-                Ok::<_, Error>((*score, doc))
-            },
-        ));
+        let entries: Vec<_> = collected
+            .top
+            .iter()
+            .skip(from)
+            .take(size)
+            .map(|entry| (entry.score, entry.sort_value, entry.addr))
+            .collect();
+        let fetch = try_join_all(
+            entries
+                .into_iter()
+                .map(|(score, sort_value, addr)| async move {
+                    let doc: TantivyDocument = s.searcher.doc_async(addr).await?;
+                    Ok::<_, Error>((score, sort_value, addr, doc))
+                }),
+        );
         let docs = s.store.counters().count_rounds(1, fetch).await?;
         let hits = docs
             .into_iter()
-            .map(|(score, doc)| s.hit(score, &doc))
+            .map(|(score, sort_value, addr, doc)| {
+                Ok(LoadedHit {
+                    hit: s.hit(score, &doc)?,
+                    sort: sort_value,
+                    addr,
+                })
+            })
             .collect::<Result<_>>()?;
-        Ok(SearchResult {
-            total: collected.total,
-            hits,
-        })
+        Ok((collected.total, hits))
     }
 }
 

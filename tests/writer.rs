@@ -10,12 +10,18 @@ use serde_json::{Value, json};
 use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::AnalyzerConfig;
-use spock::format::schema::{ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, FORMAT_PROPERTY};
+use spock::format::schema::{
+    ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, FORMAT_PROPERTY, SpockSchema,
+    TIMESTAMP_PROPERTY, TimestampConfig,
+};
+use spock::format::segment::{self, BuildConfig};
 use spock::ingest::batch::{BatchOptions, BatchReader};
+use spock::query::opensearch::Request;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::table::snapshot::LAST_BATCH_ID;
 use spock::writer::{Failpoint, LoadReport, Pause, Step, Writer, WriterConfig};
+use tantivy::schema::Value as _;
 use tempfile::TempDir;
 
 /// A fresh index `ns/idx` in a temp root, created like `spock create` does.
@@ -711,4 +717,457 @@ async fn legacy_default_v1_keeps_40_byte_tokens_and_is_unchanged() {
         table.metadata().properties()[ANALYZER_PROPERTY],
         ANALYZER_VERSION
     );
+}
+
+async fn create_ts_index(index: &IndexRef, field: &str) -> Result<(), Error> {
+    Writer::create_index_with_timestamp(
+        index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::new(field),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_with_timestamp_persists_and_is_immutable() {
+    let (_dir, index) = fresh();
+    create_ts_index(&index, "@timestamp").await.unwrap();
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(&index).await.unwrap();
+    assert_eq!(
+        table.metadata().properties()[TIMESTAMP_PROPERTY],
+        "@timestamp"
+    );
+    let info = spock::maintainer::info(&index).await.unwrap();
+    assert_eq!(info.timestamp_field.as_deref(), Some("@timestamp"));
+
+    // The same config on create is still AlreadyExists; a different field is Invalid naming
+    // the property, including removing the contract.
+    let again = create_ts_index(&index, "@timestamp").await.unwrap_err();
+    assert!(matches!(again, Error::AlreadyExists(_)), "{again}");
+    for changed in [TimestampConfig::new("ts"), TimestampConfig::none()] {
+        let err = Writer::create_index_with_timestamp(
+            &index,
+            &AnalyzerConfig::legacy(),
+            &Default::default(),
+            &changed,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains(TIMESTAMP_PROPERTY)),
+            "{changed:?}: {err}"
+        );
+    }
+
+    // Invalid names fail at create before writing the root.
+    let (bad_dir, bad_index) = fresh();
+    for bad in ["", "a.b", "url", "title", "op", &"x".repeat(65)] {
+        let err = create_ts_index(&bad_index, bad).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains(TIMESTAMP_PROPERTY)),
+            "{bad:?}: {err}"
+        );
+        assert!(bad_index.root_file().read().await.unwrap().is_none());
+    }
+    let err = create_ts_index(&bad_index, "op").await.unwrap_err();
+    match &err {
+        Error::Invalid(m) => {
+            assert!(m.contains("reserved"), "{m}");
+            assert!(
+                m.contains("op") && m.contains("_id") && m.contains("url"),
+                "{m}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(bad_dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_load_roundtrips_jsonl_and_bulk() {
+    let (dir, index) = fresh();
+    create_ts_index(&index, "@timestamp").await.unwrap();
+    let lines = vec![
+        json!({
+            "op": "upsert", "id": "a",
+            "title": "checkout", "body": "started",
+            "@timestamp": 1_797_768_000_123i64,
+            "fields": {"group": "g0"},
+        })
+        .to_string(),
+        json!({"op": "upsert", "id": "b", "title": "no ts", "body": "missing"}).to_string(),
+    ];
+    let file = batch_file(dir.path(), "jsonl", &lines);
+    Writer::new(&index, config()).load(&file, 1).await.unwrap();
+    let docs = state(&index).await;
+    assert_eq!(docs["a"]["@timestamp"], 1_797_768_000_123i64);
+    assert_eq!(docs["a"]["fields"]["group"], "g0");
+    assert!(docs["a"]["fields"].get("@timestamp").is_none());
+    assert!(docs["b"].get("@timestamp").is_none());
+
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"c\"}}\n",
+        "{\"title\":\"checkout\",\"body\":\"bulk\",\"@timestamp\":1797768000456,\"tag\":\"t\"}\n",
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"d\"}}\n",
+        "{\"title\":\"no ts\",\"body\":\"bulk missing\"}\n"
+    );
+    let file = batch_file(dir.path(), "bulk", &[bulk.trim_end().to_string()]);
+    Writer::new(&index, config()).load(&file, 2).await.unwrap();
+    let docs = state(&index).await;
+    assert_eq!(docs["c"]["@timestamp"], 1_797_768_000_456i64);
+    assert_eq!(docs["c"]["fields"]["tag"], "t");
+    assert!(docs["c"]["fields"].get("@timestamp").is_none());
+    assert!(docs["d"].get("@timestamp").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_timestamp_values_fail_the_load_with_the_line_number() {
+    let (dir, index) = fresh();
+    create_ts_index(&index, "@timestamp").await.unwrap();
+    for (raw, problem) in [
+        ("\"x\"", "string"),
+        ("1.5", "non-integer"),
+        ("-5", "non-negative"),
+        ("9223372036855", "out of range"),
+        ("9223372036854775807", "out of range"),
+    ] {
+        let lines = vec![
+            json!({"op": "upsert", "id": "ok", "title": "t", "body": "b"}).to_string(),
+            format!(
+                "{{\"op\":\"upsert\",\"id\":\"bad\",\"title\":\"t\",\"body\":\"b\",\"@timestamp\":{raw}}}"
+            ),
+        ];
+        let file = batch_file(dir.path(), "bad", &lines);
+        let err = Writer::new(&index, config())
+            .load(&file, 1)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 2, "{raw}");
+                assert!(reason.contains("@timestamp"), "{raw}: {reason}");
+                assert!(reason.contains(problem), "{raw}: {reason}");
+            }
+            other => panic!("{raw}: {other:?}"),
+        }
+        assert!(state(&index).await.is_empty());
+    }
+
+    for (raw, problem) in [
+        ("-5", "non-negative"),
+        ("9223372036855", "out of range"),
+        ("9223372036854775807", "out of range"),
+    ] {
+        let bulk = format!(
+            concat!(
+                "{{\"index\":{{\"_index\":\"idx\",\"_id\":\"ok\"}}}}\n",
+                "{{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1}}\n",
+                "{{\"index\":{{\"_index\":\"idx\",\"_id\":\"bad\"}}}}\n",
+                "{{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":{raw}}}\n"
+            ),
+            raw = raw
+        );
+        let file = batch_file(dir.path(), "badbulk", &[bulk.trim_end().to_string()]);
+        let err = Writer::new(&index, config())
+            .load(&file, 1)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 4, "{raw}");
+                assert!(
+                    reason.contains("@timestamp") && reason.contains(problem),
+                    "{raw}: {reason}"
+                );
+            }
+            other => panic!("{raw}: {other:?}"),
+        }
+    }
+    assert!(state(&index).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_without_timestamp_property_keeps_five_fields_and_bulk_attributes() {
+    let (dir, index) = fresh();
+    Writer::create_index(&index).await.unwrap();
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(&index).await.unwrap();
+    assert!(
+        !table
+            .metadata()
+            .properties()
+            .contains_key(TIMESTAMP_PROPERTY)
+    );
+    assert_eq!(
+        spock::maintainer::info(&index)
+            .await
+            .unwrap()
+            .timestamp_field,
+        None
+    );
+
+    let bad = json!({
+        "op": "upsert", "id": "a", "title": "t", "body": "b",
+        "@timestamp": 1_797_768_000_123i64,
+    })
+    .to_string();
+    let file = batch_file(dir.path(), "bad", &[bad]);
+    let err = Writer::new(&index, config())
+        .load(&file, 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Batch { line: 1, .. }), "{err}");
+    assert!(err.to_string().contains("unknown key"), "{err}");
+
+    // A `_bulk` source keeps treating an unconfigured `@timestamp` as a `fields` attribute.
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"a\"}}\n",
+        "{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000123}\n"
+    );
+    let file = batch_file(dir.path(), "bulk", &[bulk.trim_end().to_string()]);
+    Writer::new(&index, config()).load(&file, 1).await.unwrap();
+    let docs = state(&index).await;
+    assert_eq!(docs["a"]["fields"]["@timestamp"], 1_797_768_000_123i64);
+    assert!(docs["a"].get("@timestamp").is_none());
+}
+
+/// Direct document construction and `build_segment` reject epoch milliseconds whose
+/// nanosecond product overflows `i64`, with the same error shape as ingest.
+#[test]
+fn out_of_range_timestamp_is_rejected_by_document_and_build_segment() {
+    let config = TimestampConfig::new("@timestamp");
+    let schema = SpockSchema::with_analyzers_and_timestamp(&AnalyzerConfig::legacy(), &config);
+    for ms in [9_223_372_036_855i64, i64::MAX] {
+        let doc = Doc {
+            id: "bad".into(),
+            title: "t".into(),
+            body: "b".into(),
+            url: None,
+            fields: BTreeMap::new(),
+            timestamp: Some(ms),
+        };
+        let err = schema.document(&doc).unwrap_err();
+        match &err {
+            Error::Invalid(m) => {
+                assert!(m.contains("@timestamp"), "{ms}: {m}");
+                assert!(m.contains("out of range"), "{ms}: {m}");
+                assert!(m.contains("9223372036854"), "{ms}: {m}");
+            }
+            other => panic!("{ms}: {other:?}"),
+        }
+        let built = segment::build_segment(
+            std::iter::once(Ok(doc)),
+            &BuildConfig {
+                heap_mib: 46,
+                analyzers: AnalyzerConfig::legacy(),
+                timestamp: config.clone(),
+            },
+        );
+        let err = built.expect_err("out-of-range timestamp must fail the build");
+        match &err {
+            Error::Invalid(m) => {
+                assert!(m.contains("@timestamp"), "{ms}: {m}");
+                assert!(m.contains("out of range"), "{ms}: {m}");
+            }
+            other => panic!("{ms}: {other:?}"),
+        }
+    }
+    let ok = Doc {
+        id: "max".into(),
+        title: "t".into(),
+        body: "b".into(),
+        url: None,
+        fields: BTreeMap::new(),
+        timestamp: Some(9_223_372_036_854),
+    };
+    assert!(schema.document(&ok).is_ok());
+}
+
+/// Nested timestamp attributes are rejected on a contracted index; valid loads keep the
+/// invariant that a hit with `sort: [null]` has no populated `_source` timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_timestamp_attributes_are_rejected_on_contracted_indexes() {
+    let (dir, index) = fresh();
+    create_ts_index(&index, "@timestamp").await.unwrap();
+
+    let lines = vec![
+        json!({"op": "upsert", "id": "timed", "title": "t", "body": "b", "@timestamp": 1_797_768_000_000i64}).to_string(),
+        json!({"op": "upsert", "id": "untimed", "title": "t", "body": "b"}).to_string(),
+    ];
+    let file = batch_file(dir.path(), "ok", &lines);
+    Writer::new(&index, config()).load(&file, 1).await.unwrap();
+
+    let bad_jsonl = [
+        json!({"op": "upsert", "id": "bad1", "title": "t", "body": "b", "fields": {"@timestamp": "2026-12-20T12:00:00Z"}}).to_string(),
+        json!({"op": "upsert", "id": "bad2", "title": "t", "body": "b", "@timestamp": 1_797_768_000_000i64, "fields": {"@timestamp": 1_797_768_000_000i64}}).to_string(),
+    ];
+    for bad in bad_jsonl {
+        let file = batch_file(dir.path(), "bad-jsonl", &[lines[0].clone(), bad]);
+        let err = Writer::new(&index, config())
+            .load(&file, 2)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 2);
+                assert!(
+                    reason.contains("@timestamp") && reason.contains("nested"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let bad_sources = [
+        json!({"title": "t", "body": "b", "fields": {"@timestamp": "2026-12-20T12:00:00Z"}}).to_string(),
+        json!({"title": "t", "body": "b", "@timestamp": 1_797_768_000_000i64, "fields": {"@timestamp": 1_797_768_000_000i64}}).to_string(),
+    ];
+    for bad in bad_sources {
+        let bulk = format!("{{\"index\":{{\"_index\":\"idx\",\"_id\":\"bad\"}}}}\n{bad}\n");
+        let file = batch_file(dir.path(), "bad-bulk", &[bulk.trim_end().to_string()]);
+        let err = Writer::new(&index, config())
+            .load(&file, 2)
+            .await
+            .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 2);
+                assert!(
+                    reason.contains("@timestamp") && reason.contains("nested"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(state(&index).await.len(), 2);
+
+    // End to end: the timed hit has its sort value, the untimed one has sort [null] and no
+    // `_source` timestamp. No rejected nested attribute left a populated timestamp behind.
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let req = Request::parse(&json!({
+        "query": {"match_all": {}},
+        "sort": [{"@timestamp": {"order": "desc"}}],
+        "size": 10
+    }))
+    .unwrap();
+    let resp = reader.search_dsl(&req).await.unwrap();
+    assert_eq!(resp.hits.total.value, 2);
+    assert_eq!(resp.hits.hits[0].id, "timed");
+    assert_eq!(resp.hits.hits[0].sort, Some(vec![Some(1_797_768_000_000)]));
+    assert_eq!(
+        resp.hits.hits[0].source.as_ref().unwrap()["@timestamp"],
+        1_797_768_000_000i64
+    );
+    let untimed = &resp.hits.hits[1];
+    assert_eq!(untimed.id, "untimed");
+    assert_eq!(untimed.sort, Some(vec![None]));
+    assert!(untimed.source.as_ref().unwrap().get("@timestamp").is_none());
+    for hit in &resp.hits.hits {
+        if hit.sort == Some(vec![None]) {
+            assert!(
+                hit.source
+                    .as_ref()
+                    .is_none_or(|s| s.get("@timestamp").is_none()),
+                "{hit:?}"
+            );
+        }
+    }
+}
+
+/// Without the contract the same nested key remains an ordinary attribute.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_index_keeps_nested_timestamp_as_an_attribute() {
+    let (dir, index) = fresh();
+    Writer::create_index(&index).await.unwrap();
+    let line = json!({
+        "op": "upsert", "id": "a", "title": "t", "body": "b",
+        "fields": {"@timestamp": "2026-12-20T12:00:00Z"}
+    })
+    .to_string();
+    let file = batch_file(dir.path(), "legacy", &[line]);
+    Writer::new(&index, config()).load(&file, 1).await.unwrap();
+    let docs = state(&index).await;
+    assert_eq!(docs["a"]["fields"]["@timestamp"], "2026-12-20T12:00:00Z");
+    assert!(docs["a"].get("@timestamp").is_none());
+
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let req = Request::parse(&json!({"query": {"match_all": {}}})).unwrap();
+    let resp = reader.search_dsl(&req).await.unwrap();
+    assert_eq!(resp.hits.total.value, 1);
+    let hit = &resp.hits.hits[0];
+    assert_eq!(
+        hit.source.as_ref().unwrap()["@timestamp"],
+        "2026-12-20T12:00:00Z"
+    );
+    assert_eq!(hit.sort, None);
+}
+
+/// The nested timestamp reservation is enforced at the document conversion boundary too, so
+/// direct `SpockSchema::document` and `build_segment` callers cannot impersonate the timestamp.
+#[test]
+fn document_conversion_rejects_reserved_nested_timestamp_key() {
+    let config = TimestampConfig::new("@timestamp");
+    let schema = SpockSchema::with_analyzers_and_timestamp(&AnalyzerConfig::legacy(), &config);
+    let doc = |timestamp: Option<i64>| Doc {
+        id: "doc".into(),
+        title: "t".into(),
+        body: "b".into(),
+        url: None,
+        fields: BTreeMap::from([(
+            "@timestamp".to_string(),
+            Attr::Str("2026-12-20T12:00:00Z".to_string()),
+        )]),
+        timestamp,
+    };
+    let build = |doc: Doc| {
+        segment::build_segment(
+            std::iter::once(Ok(doc)),
+            &BuildConfig {
+                heap_mib: 46,
+                analyzers: AnalyzerConfig::legacy(),
+                timestamp: config.clone(),
+            },
+        )
+    };
+
+    // Nested-only and nested-plus-top-level both fail direct document conversion and build.
+    for timestamp in [None, Some(1_797_768_000_000i64)] {
+        let bad = doc(timestamp);
+        for err in [
+            schema.document(&bad).unwrap_err(),
+            build(bad).expect_err("nested timestamp key must fail the build"),
+        ] {
+            match &err {
+                Error::Invalid(m) => {
+                    assert!(m.contains("@timestamp"), "{timestamp:?}: {m}");
+                    assert!(m.contains("nested"), "{timestamp:?}: {m}");
+                    assert!(m.contains("top-level"), "{timestamp:?}: {m}");
+                }
+                other => panic!("{timestamp:?}: {other:?}"),
+            }
+        }
+    }
+
+    // Legacy schema (no contract) keeps the key as an ordinary attribute.
+    let legacy = SpockSchema::new();
+    let stored = legacy.document(&doc(None)).unwrap();
+    let source = stored.get_first(legacy.source).unwrap().as_str().unwrap();
+    let value: serde_json::Value = serde_json::from_str(source).unwrap();
+    assert_eq!(value["fields"]["@timestamp"], "2026-12-20T12:00:00Z");
+    assert!(value.get("@timestamp").is_none());
+
+    // A contracted document with the timestamp only at the top level still builds.
+    let ok = Doc {
+        id: "ok".into(),
+        title: "t".into(),
+        body: "b".into(),
+        url: None,
+        fields: BTreeMap::new(),
+        timestamp: Some(1_797_768_000_000i64),
+    };
+    assert!(schema.document(&ok).is_ok());
+    assert!(build(ok).is_ok());
 }

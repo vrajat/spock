@@ -5,9 +5,11 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{Fixture, batch, doc, scored, write_segment};
+use common::{Fixture, TS_BASE_MS, TsFixture, batch, doc, scored, write_segment};
+use serde_json::json;
 use spock::format::schema::Doc;
 use spock::index::CacheConfig;
+use spock::query::opensearch::Request;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind, Store};
@@ -41,6 +43,7 @@ fn wide_docs(prefix: &str, n: usize) -> Vec<Doc> {
                 body: words.join(" "),
                 url: None,
                 fields: Default::default(),
+                timestamp: None,
             }
         })
         .collect()
@@ -794,4 +797,103 @@ async fn suffix_read_time() {
             drop(blocks);
         }
     }
+}
+
+/// The timestamp fast column is loaded in the warm phase: a range query over it (and a
+/// sorted/docvalue request that shares the column) makes zero store requests in the sync
+/// collect step, counts its warm rounds, and a repeat makes no request at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_fast_column_warms_before_sync_and_repeats_read_nothing() {
+    let make = |prefix: &str, n: usize| -> Vec<Doc> {
+        let base: usize = if prefix == "s0" { 0 } else { 100_000 };
+        (0..n)
+            .map(|i| {
+                let words: Vec<String> =
+                    (0..20).map(|j| format!("u{}", base + i * 20 + j)).collect();
+                Doc {
+                    id: format!("{prefix}-{i}"),
+                    title: words[..3].join(" "),
+                    body: words.join(" "),
+                    url: None,
+                    fields: Default::default(),
+                    timestamp: Some(TS_BASE_MS + (i as i64) * 1_000 + (i as i64 * 37) % 1_000),
+                }
+            })
+            .collect()
+    };
+    let f = TsFixture::build_with(&[1_200, 900], Some(29), make).await;
+
+    // Direct warm/collect over a timestamp range: range-only warm is one fast-file round.
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let view = reader.view();
+    let s = view.searcher().unwrap();
+    let req = Request::parse(&json!({
+        "query": {"range": {"@timestamp": {
+            "format": "epoch_millis",
+            "gte": TS_BASE_MS,
+            "lte": TS_BASE_MS + 2_000_000
+        }}},
+        "size": 10
+    }))
+    .unwrap();
+    let before = counts(f.index.store());
+    let warmed = s.warm(req.query.translate(s).unwrap(), 10).await.unwrap();
+    let warm = counts(f.index.store()).since(&before);
+    assert_eq!(warm.rounds(), 1, "{}", describe(&warm));
+    assert!(warm.total_requests() > 0, "{}", describe(&warm));
+    let before_sync = counts(f.index.store());
+    let collected = warmed.collect().await.unwrap();
+    let sync = counts(f.index.store()).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe(&sync)
+    );
+    assert_eq!(sync.rounds(), 0);
+    let result = warmed.hits_page(collected, 0, 10).await.unwrap();
+    assert_eq!(result.hits.len(), 10);
+
+    // The full Grafana-shaped path on a fresh reader: term lookups, postings+fast file, docs.
+    let full = Request::parse(&json!({
+        "query": {"bool": {"filter": [
+            {"range": {"@timestamp": {
+                "format": "epoch_millis",
+                "gte": TS_BASE_MS,
+                "lte": TS_BASE_MS + 2_000_000
+            }}},
+            {"query_string": {
+                "analyze_wildcard": true,
+                "query": "title:u117960 AND body:u117979"
+            }}
+        ]}},
+        "sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}],
+        "docvalue_fields": ["@timestamp"],
+        "fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}],
+        "size": 10
+    }))
+    .unwrap();
+    let cold = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let (resp, c) = cold.search_dsl_with_counts(&full).await.unwrap();
+    assert_eq!(resp.hits.total.value, 1);
+    assert_eq!(ids_cold(&resp), ["s1-898"]);
+    assert!(resp.hits.hits[0].fields.is_some());
+    assert!(resp.hits.hits[0].sort.is_some());
+    assert_eq!(resp.hits.max_score, None);
+    assert!(c.total_requests() > 0, "{}", describe(&c));
+    // The cold path takes at most the three search rounds: warm term lookup, the
+    // postings/fast-column round, and the stored-doc round (some may be coalesced).
+    assert!((2..=3).contains(&c.rounds()), "{}", describe(&c));
+    let (again, repeat) = cold.search_dsl_with_counts(&full).await.unwrap();
+    assert_eq!(again.hits, resp.hits);
+    assert_eq!(repeat.total_requests(), 0, "{}", describe(&repeat));
+    assert_eq!(repeat.rounds(), 0);
+}
+
+fn ids_cold(r: &spock::query::opensearch::Response) -> Vec<String> {
+    r.hits.hits.iter().map(|h| h.id.clone()).collect()
 }

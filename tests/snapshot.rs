@@ -39,6 +39,7 @@ fn docs(prefix: &str, n: usize) -> impl Iterator<Item = spock::Result<Doc>> {
             body: format!("body of {prefix} number {i} with a few words"),
             url: None,
             fields: BTreeMap::new(),
+            timestamp: None,
         })
     })
 }

@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use spock::Error;
-use spock::format::schema::{self, Attr, SpockSchema};
-use spock::ingest::batch::{BatchReader, Format, Op};
+use spock::format::analysis::AnalyzerConfig;
+use spock::format::schema::{self, Attr, SpockSchema, TIMESTAMP_PROPERTY, TimestampConfig};
+use spock::ingest::batch::{BatchOptions, BatchReader, Entry, Format, Op};
 use spock::ingest::plan::{OpKind, Plan};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{PhraseQuery, QueryParser, TermQuery};
-use tantivy::schema::{IndexRecordOption, Value};
+use tantivy::schema::{DateTimePrecision, FieldType, IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
 use tantivy::{Index, TantivyDocument, Term};
 
@@ -199,7 +200,7 @@ fn schema_indexes_text_attrs_and_source() {
     let (_, ops) = ops(&fixtures("valid/load.jsonl"));
     for op in &ops {
         let Op::Upsert(doc) = op else { unreachable!() };
-        writer.add_document(s.document(doc)).unwrap();
+        writer.add_document(s.document(doc).unwrap()).unwrap();
     }
     writer.commit().unwrap();
     let searcher = index.reader().unwrap().searcher();
@@ -238,5 +239,302 @@ fn schema_indexes_text_attrs_and_source() {
             "body": "La recherche plein texte sur le stockage objet.",
             "fields": {"lang": "fr"}
         })
+    );
+}
+
+fn parse_entries(input: &str, field: Option<&str>) -> Vec<spock::Result<Entry>> {
+    BatchReader::new_with(
+        std::io::Cursor::new(input.as_bytes().to_vec()),
+        BatchOptions::default(),
+    )
+    .unwrap()
+    .with_timestamp_field(field)
+    .collect()
+}
+
+fn upsert_doc(entries: &[spock::Result<Entry>], i: usize) -> &spock::format::schema::Doc {
+    match &entries[i].as_ref().unwrap().op {
+        Op::Upsert(doc) => doc,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn timestamp_config_validates_names_and_names_the_property() {
+    assert_eq!(
+        TimestampConfig::from_property(None).unwrap(),
+        TimestampConfig::none()
+    );
+    for good in ["@timestamp", "ts", "created_at", "event-time"] {
+        let config = TimestampConfig::from_property(Some(good)).unwrap();
+        assert_eq!(config.field(), Some(good));
+        assert_eq!(config.property_value().unwrap().as_deref(), Some(good));
+    }
+    let long = "x".repeat(65);
+    for bad in [
+        "",
+        "a.b",
+        ".",
+        "url",
+        "title",
+        "body",
+        "fields",
+        "op",
+        long.as_str(),
+    ] {
+        let err = TimestampConfig::from_property(Some(bad)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains(TIMESTAMP_PROPERTY)),
+            "{bad:?}: {err}"
+        );
+    }
+    let err = TimestampConfig::from_property(Some("op")).unwrap_err();
+    match &err {
+        Error::Invalid(m) => {
+            assert!(m.contains("reserved"), "{m}");
+            for name in ["_id", "attrs", "op", "title", "url"] {
+                assert!(m.contains(name), "{name}: {m}");
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn timestamp_schema_adds_a_sixth_date_fast_field_after_source() {
+    let legacy = AnalyzerConfig::legacy();
+    let plain = SpockSchema::with_analyzers(&legacy);
+    assert_eq!(plain.schema.num_fields(), 5);
+    assert!(plain.timestamp_field().is_none());
+    assert!(plain.timestamp_name().is_none());
+    assert!(plain.schema.get_field("@timestamp").is_err());
+
+    let config = TimestampConfig::from_property(Some("@timestamp")).unwrap();
+    let ts = SpockSchema::with_analyzers_and_timestamp(&legacy, &config);
+    assert_eq!(ts.schema.num_fields(), 6);
+    assert_eq!(ts.timestamp_name(), Some("@timestamp"));
+    let field = ts.timestamp_field().unwrap();
+    assert_eq!(field.field_id(), 5);
+    assert_eq!(ts.schema.get_field("@timestamp").unwrap(), field);
+    for (name, expected) in [
+        ("_id", ts.id),
+        ("title", ts.title),
+        ("body", ts.body),
+        ("attrs", ts.attrs),
+        ("_source", ts.source),
+    ] {
+        assert_eq!(ts.schema.get_field(name).unwrap(), expected, "{name}");
+    }
+    match ts.schema.get_field_entry(field).field_type() {
+        FieldType::Date(opts) => {
+            assert!(opts.is_fast());
+            assert!(!opts.is_indexed());
+            assert!(!opts.is_stored());
+            assert_eq!(opts.get_precision(), DateTimePrecision::Milliseconds);
+        }
+        other => panic!("timestamp field is {other:?}"),
+    }
+}
+
+#[test]
+fn jsonl_and_bulk_lift_the_configured_timestamp_and_keep_it_out_of_fields() {
+    let jsonl = concat!(
+        "{\"op\":\"upsert\",\"id\":\"a\",\"title\":\"t\",\"body\":\"b\",",
+        "\"@timestamp\":1797768000123,\"fields\":{\"group\":\"g\"}}\n",
+        "{\"op\":\"upsert\",\"id\":\"b\",\"title\":\"t\",\"body\":\"b\"}\n"
+    );
+    let entries = parse_entries(jsonl, Some("@timestamp"));
+    let a = upsert_doc(&entries, 0);
+    assert_eq!(a.timestamp, Some(1_797_768_000_123));
+    assert_eq!(a.fields.keys().collect::<Vec<_>>(), ["group"]);
+    assert!(!a.fields.contains_key("@timestamp"));
+    let b = upsert_doc(&entries, 1);
+    assert_eq!(b.timestamp, None);
+    assert!(b.fields.is_empty());
+
+    // Stored `_source` carries the configured name at the top level, not under `fields`.
+    let config = TimestampConfig::from_property(Some("@timestamp")).unwrap();
+    let schema = SpockSchema::with_analyzers_and_timestamp(&AnalyzerConfig::legacy(), &config);
+    let stored = schema.document(a).unwrap();
+    let source = stored.get_first(schema.source).unwrap().as_str().unwrap();
+    let value: serde_json::Value = serde_json::from_str(source).unwrap();
+    assert_eq!(value["@timestamp"], 1_797_768_000_123i64);
+    assert!(value["fields"].get("@timestamp").is_none());
+    let date = stored.get_first(schema.timestamp_field().unwrap()).unwrap();
+    let dt = date
+        .as_datetime()
+        .unwrap_or_else(|| panic!("timestamp value is {date:?}"));
+    assert_eq!(dt.into_timestamp_millis(), 1_797_768_000_123);
+
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"a\"}}\n",
+        "{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000456,\"group\":\"g\"}\n",
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"b\"}}\n",
+        "{\"title\":\"t\",\"body\":\"b\"}\n"
+    );
+    let entries = parse_entries(bulk, Some("@timestamp"));
+    let a = upsert_doc(&entries, 0);
+    assert_eq!(a.timestamp, Some(1_797_768_000_456));
+    assert_eq!(a.fields.keys().collect::<Vec<_>>(), ["group"]);
+    let b = upsert_doc(&entries, 1);
+    assert_eq!(b.timestamp, None);
+    assert!(b.fields.is_empty());
+}
+
+#[test]
+fn invalid_timestamp_values_fail_with_their_line_number() {
+    let bad_values = [
+        ("\"2026-12-20T12:00:00Z\"", "string"),
+        ("1.5", "non-integer"),
+        ("-1", "non-negative"),
+        ("true", "bool"),
+        ("9223372036855", "out of range"),
+        ("9223372036854775807", "out of range"),
+    ];
+    for (raw, problem) in bad_values {
+        let bad_line = format!(
+            "{{\"op\":\"upsert\",\"id\":\"c\",\"title\":\"t\",\"body\":\"b\",\"@timestamp\":{raw}}}"
+        );
+        let jsonl = format!(
+            "{}\n{}\n{bad_line}\n",
+            "{\"op\":\"upsert\",\"id\":\"a\",\"title\":\"t\",\"body\":\"b\"}",
+            "{\"op\":\"upsert\",\"id\":\"b\",\"title\":\"t\",\"body\":\"b\"}"
+        );
+        let err = Plan::build(
+            BatchReader::new_with(
+                std::io::Cursor::new(jsonl.into_bytes()),
+                BatchOptions::default(),
+            )
+            .unwrap()
+            .with_timestamp_field(Some("@timestamp")),
+        )
+        .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 3, "{raw}");
+                assert!(reason.contains("@timestamp"), "{raw}: {reason}");
+                assert!(reason.contains(problem), "{raw}: {reason}");
+                assert!(reason.contains("integer"), "{raw}: {reason}");
+            }
+            other => panic!("{raw}: {other:?}"),
+        }
+
+        let bad_source = format!("{{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":{raw}}}");
+        let bulk = format!(
+            "{}\n{}\n{}\n{bad_source}\n",
+            "{\"index\":{\"_index\":\"idx\",\"_id\":\"a\"}}",
+            "{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1}",
+            "{\"index\":{\"_index\":\"idx\",\"_id\":\"b\"}}"
+        );
+        let err = Plan::build(
+            BatchReader::new_with(
+                std::io::Cursor::new(bulk.into_bytes()),
+                BatchOptions::default(),
+            )
+            .unwrap()
+            .with_timestamp_field(Some("@timestamp")),
+        )
+        .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 4, "{raw}");
+                assert!(reason.contains("@timestamp"), "{raw}: {reason}");
+                assert!(reason.contains(problem), "{raw}: {reason}");
+            }
+            other => panic!("{raw}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn without_the_property_timestamp_keys_keep_today_behavior() {
+    let jsonl = "{\"op\":\"upsert\",\"id\":\"a\",\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000000}\n";
+    let err = Plan::build(
+        BatchReader::new_with(
+            std::io::Cursor::new(jsonl.as_bytes().to_vec()),
+            BatchOptions::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Batch { line: 1, .. }), "{err}");
+    assert!(err.to_string().contains("unknown key"), "{err}");
+
+    let bulk = concat!(
+        "{\"index\":{\"_index\":\"idx\",\"_id\":\"a\"}}\n",
+        "{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000000}\n"
+    );
+    let entries = parse_entries(bulk, None);
+    let a = upsert_doc(&entries, 0);
+    assert_eq!(a.timestamp, None);
+    assert_eq!(
+        a.fields.get("@timestamp"),
+        Some(&Attr::Num(1_797_768_000_000u64.into()))
+    );
+}
+
+#[test]
+fn nested_timestamp_key_is_reserved_on_contracted_indexes() {
+    let jsonl_cases = [
+        "{\"op\":\"upsert\",\"id\":\"bad\",\"title\":\"t\",\"body\":\"b\",\"fields\":{\"@timestamp\":\"2026-12-20T12:00:00Z\"}}",
+        "{\"op\":\"upsert\",\"id\":\"bad\",\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000000,\"fields\":{\"@timestamp\":1797768000000}}",
+    ];
+    for bad_line in jsonl_cases {
+        let jsonl = format!(
+            "{}\n{bad_line}\n",
+            "{\"op\":\"upsert\",\"id\":\"ok\",\"title\":\"t\",\"body\":\"b\"}"
+        );
+        let err = Plan::build(
+            BatchReader::new_with(
+                std::io::Cursor::new(jsonl.into_bytes()),
+                BatchOptions::default(),
+            )
+            .unwrap()
+            .with_timestamp_field(Some("@timestamp")),
+        )
+        .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 2, "{bad_line}");
+                assert!(reason.contains("@timestamp"), "{bad_line}: {reason}");
+                assert!(reason.contains("nested"), "{bad_line}: {reason}");
+            }
+            other => panic!("{bad_line}: {other:?}"),
+        }
+    }
+
+    let bulk_cases = [
+        "{\"title\":\"t\",\"body\":\"b\",\"fields\":{\"@timestamp\":\"2026-12-20T12:00:00Z\"}}",
+        "{\"title\":\"t\",\"body\":\"b\",\"@timestamp\":1797768000000,\"fields\":{\"@timestamp\":1797768000000}}",
+    ];
+    for bad_source in bulk_cases {
+        let bulk = format!("{{\"index\":{{\"_index\":\"idx\",\"_id\":\"bad\"}}}}\n{bad_source}\n");
+        let err = Plan::build(
+            BatchReader::new_with(
+                std::io::Cursor::new(bulk.into_bytes()),
+                BatchOptions::default(),
+            )
+            .unwrap()
+            .with_timestamp_field(Some("@timestamp")),
+        )
+        .unwrap_err();
+        match err {
+            Error::Batch { line, reason } => {
+                assert_eq!(line, 2, "{bad_source}");
+                assert!(reason.contains("@timestamp"), "{bad_source}: {reason}");
+                assert!(reason.contains("nested"), "{bad_source}: {reason}");
+            }
+            other => panic!("{bad_source}: {other:?}"),
+        }
+    }
+
+    // Without the contract a nested `@timestamp` stays an ordinary field attribute.
+    let legacy = "{\"op\":\"upsert\",\"id\":\"a\",\"title\":\"t\",\"body\":\"b\",\"fields\":{\"@timestamp\":\"2026-12-20T12:00:00Z\"}}\n";
+    let entries = parse_entries(legacy, None);
+    let a = upsert_doc(&entries, 0);
+    assert_eq!(a.timestamp, None);
+    assert_eq!(
+        a.fields.get("@timestamp"),
+        Some(&Attr::Str("2026-12-20T12:00:00Z".to_string()))
     );
 }

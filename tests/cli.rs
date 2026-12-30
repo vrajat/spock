@@ -514,3 +514,20 @@ fn synonyms_create_flag_and_query_expansion() {
     let err = stderr(&out);
     assert!(err.contains("spock.synonyms"), "{err}");
 }
+
+/// The timestamp contract's CLI surface: `create --timestamp-field` persists it and `info`
+/// reports it in JSON and text; a reserved name is refused at create.
+#[test]
+fn timestamp_field_create_and_info() {
+    let cli = Cli::new();
+    cli.ok("logs", &["create", "--timestamp-field", "@timestamp"]);
+    let info = cli.json("logs", &["info"]);
+    assert_eq!(info["timestamp_field"], "@timestamp");
+    let text = cli.ok("logs", &["info"]);
+    assert!(text.contains("timestamp  @timestamp"), "{text}");
+
+    let bad = cli.output("bad", &["create", "--timestamp-field", "op"]);
+    assert_eq!(exit_code(&bad), 1);
+    let err = stderr(&bad);
+    assert!(err.contains("reserved") && err.contains("op"), "{err}");
+}

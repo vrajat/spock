@@ -66,7 +66,7 @@ impl Reference {
                 if live.is_some_and(|l| l.get(&doc.id) != Some(&(n, e.line))) {
                     continue;
                 }
-                w.add_document(fields.document(doc))?;
+                w.add_document(fields.document(doc)?)?;
             }
         }
         w.commit()?;

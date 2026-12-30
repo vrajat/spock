@@ -17,16 +17,17 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tantivy::DocAddress;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur,
-    PhrasePrefixQuery, Query, RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
+    FastFieldRangeQuery, Occur, PhrasePrefixQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Term};
 
-use crate::format::schema::Attr;
+use crate::format::schema::{Attr, MAX_TIMESTAMP_MS, TimestampConfig, date_time_from_millis};
 use crate::query::search::{
-    Filter, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS, RangeWarm, SnapshotSearcher, filter_term,
-    planned_query, prefix_bounds,
+    Filter, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS, ParserOptions, RangeWarm, SnapshotSearcher,
+    SortField, SortOrder, filter_term, planned_query, prefix_bounds,
 };
 
 /// Default `size` of a `_search`.
@@ -171,13 +172,16 @@ pub enum TermsField {
     Attr(String),
 }
 
-/// A field a `range` clause may name. `attrs.<key>` parses but is rejected at translation.
+/// A field a `range` clause may name. `attrs.<key>` parses but is rejected at translation;
+/// any other name is a timestamp-field candidate, checked against the index's timestamp
+/// contract during translation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RangeField {
     Title,
     Body,
     Id,
     Attr(String),
+    Timestamp(String),
 }
 
 /// One value of a `terms` clause: text/id values or a typed attribute value.
@@ -337,6 +341,24 @@ pub enum Clause {
         id: String,
         boost: Option<f32>,
     },
+    /// A Lucene query string mapped onto the native parser
+    /// ([`SnapshotSearcher::parse_query_string`]).
+    ///
+    /// The supported subset is the native syntax documented in `docs/QUERY-SYNTAX.md`:
+    /// field-scoped terms (`title:`, `body:`, `_id:`, `attrs.<key>:`), default-field terms
+    /// on `title` and `body`, boolean `AND`/`OR`/`NOT`/`+`/`-`, parentheses, phrases with
+    /// slop, phrase prefixes (`"two words"*`), boosts (`term^2`), `IN [..]` term sets, text
+    /// ranges, match-all `*`, and query-time synonym expansion. Wildcards in query text,
+    /// `field:*` exists, regex and fuzzy literals surface the native path's errors; JSON
+    /// ranges and phrase/phrase-prefix on `attrs` fail as unsupported. `default_field` and
+    /// `fields` are rejected: the shared parser's default fields are fixed to `title` and
+    /// `body`, and naming fields in the query text is supported. `analyze_wildcard` is
+    /// accepted as true/false and is a no-op because the supported subset has no wildcard
+    /// terms.
+    QueryString {
+        query: String,
+        analyze_wildcard: bool,
+    },
     Bool(BoolClause),
     /// Parses, but translation rejects it as unsupported before any read.
     Exists {
@@ -361,7 +383,24 @@ pub struct BoolClause {
     pub minimum_should_match: Option<MinShouldMatch>,
 }
 
-/// A `_search` request: `{"query", "from", "size", "_source"}`.
+/// One entry of a `sort` array: `{"<field>": {"order": "asc"|"desc", "unmapped_type": s}}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortSpec {
+    pub field: String,
+    pub order: SortOrder,
+    pub unmapped_type: Option<String>,
+}
+
+/// One entry of a `fields` array: `{"field": "<name>", "format": "<format>"}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSpec {
+    pub field: String,
+    pub format: String,
+}
+
+/// A `_search` request: `{"query", "from", "size", "_source", "sort", "docvalue_fields",
+/// "fields"}`. The three timestamp-contract keys are optional; `None` means absent (an empty
+/// array is present and is validated against the contract too).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub query: Clause,
@@ -369,6 +408,9 @@ pub struct Request {
     pub size: usize,
     /// Whether hits carry `_source`.
     pub source: bool,
+    pub sort: Option<Vec<SortSpec>>,
+    pub docvalue_fields: Option<Vec<String>>,
+    pub fields: Option<Vec<FieldSpec>>,
 }
 
 impl Default for Request {
@@ -378,6 +420,9 @@ impl Default for Request {
             from: 0,
             size: DEFAULT_SIZE,
             source: true,
+            sort: None,
+            docvalue_fields: None,
+            fields: None,
         }
     }
 }
@@ -406,6 +451,14 @@ impl Request {
                     req.source = val.as_bool().ok_or_else(|| {
                         OsError::parsing("[_source] must be true or false in this subset")
                     })?;
+                }
+                "sort" => req.sort = Some(parse_sort(val)?),
+                "docvalue_fields" => req.docvalue_fields = Some(parse_docvalue_fields(val)?),
+                "fields" => req.fields = Some(parse_fields(val)?),
+                "aggs" | "aggregations" => {
+                    return Err(OsError::parsing(format!(
+                        "[{key}] aggregations are not supported yet: date histograms arrive with issue #25"
+                    )));
                 }
                 other => {
                     return Err(OsError::parsing(format!(
@@ -443,8 +496,115 @@ impl Request {
             from: 0,
             size: 0,
             source: false,
+            sort: None,
+            docvalue_fields: None,
+            fields: None,
         }
     }
+}
+
+fn parse_sort(val: &Value) -> Parsed<Vec<SortSpec>> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| OsError::parsing("[sort] must be an array"))?;
+    let mut out = vec![];
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| OsError::parsing("[sort] entries must be objects"))?;
+        let mut it = obj.iter();
+        let (name, val) = match (it.next(), it.next()) {
+            (Some((name, val)), None) => (name, val),
+            (None, _) => return Err(OsError::parsing("[sort] entry must not be empty")),
+            _ => {
+                return Err(OsError::parsing("[sort] entry must name exactly one field"));
+            }
+        };
+        let opts = val
+            .as_object()
+            .ok_or_else(|| OsError::parsing(format!("[sort] on [{name}] must be an object")))?;
+        if let Some(bad) = opts
+            .keys()
+            .find(|k| !matches!(k.as_str(), "order" | "unmapped_type"))
+        {
+            return Err(OsError::parsing(format!(
+                "[sort] on [{name}] does not support [{bad}]"
+            )));
+        }
+        let order = match opts.get("order") {
+            None => SortOrder::Asc,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("asc") => SortOrder::Asc,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("desc") => SortOrder::Desc,
+            Some(_) => {
+                return Err(OsError::parsing(format!(
+                    "[sort] on [{name}] order must be \"asc\" or \"desc\""
+                )));
+            }
+        };
+        let unmapped_type = match opts.get("unmapped_type") {
+            None => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(OsError::parsing(format!(
+                    "[sort] on [{name}] unmapped_type must be a string"
+                )));
+            }
+        };
+        out.push(SortSpec {
+            field: name.clone(),
+            order,
+            unmapped_type,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_docvalue_fields(val: &Value) -> Parsed<Vec<String>> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| OsError::parsing("[docvalue_fields] must be an array of field names"))?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str().map(str::to_string).ok_or_else(|| {
+                OsError::parsing("[docvalue_fields] must contain field name strings")
+            })
+        })
+        .collect()
+}
+
+fn parse_fields(val: &Value) -> Parsed<Vec<FieldSpec>> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| OsError::parsing("[fields] must be an array"))?;
+    let mut out = vec![];
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| OsError::parsing("[fields] entries must be objects"))?;
+        check_keys("fields", obj, &["field", "format"])?;
+        let field = obj
+            .get("field")
+            .and_then(Value::as_str)
+            .ok_or_else(|| OsError::parsing("[fields] needs a string [field]"))?;
+        let format = obj
+            .get("format")
+            .and_then(Value::as_str)
+            .ok_or_else(|| OsError::parsing("[fields] needs a string [format]"))?;
+        if !matches!(
+            format,
+            "strict_date_optional_time_nanos" | "strict_date_optional_time"
+        ) {
+            return Err(OsError::parsing(format!(
+                "[fields] format [{format}] is not supported; spock returns dates as RFC3339                  UTC with millisecond fraction (strict_date_optional_time_nanos)"
+            )));
+        }
+        out.push(FieldSpec {
+            field: field.to_string(),
+            format: format.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 fn non_negative(key: &str, v: &Value) -> Parsed<usize> {
@@ -569,13 +729,15 @@ fn parse_clause(v: &Value) -> Parsed<Clause> {
         "terms" => parse_terms(body),
         "range" => parse_range(body),
         "term" => parse_term(body),
+        "query_string" => parse_query_string(body),
         "bool" => parse_bool(body).map(Clause::Bool),
         "exists" => parse_exists(body),
         "regexp" => parse_regexp(body),
         "wildcard" => parse_wildcard(body),
         other => Err(OsError::parsing(format!(
             "unknown query [{other}]; supported: match, match_phrase, match_phrase_prefix, \
-             multi_match, match_all, term, terms, range, prefix, bool, exists, regexp, wildcard"
+             multi_match, match_all, term, terms, range, prefix, query_string, bool, exists, \
+             regexp, wildcard"
         ))),
     }
 }
@@ -800,6 +962,39 @@ fn parse_multi_match(body: &Value) -> Parsed<Clause> {
     })
 }
 
+fn parse_query_string(body: &Value) -> Parsed<Clause> {
+    let (query, opts) = query_options(
+        "query_string",
+        body,
+        &["query", "analyze_wildcard", "default_field", "fields"],
+    )?;
+    if opts.contains_key("default_field") {
+        return Err(OsError::parsing(
+            "[query_string] does not support [default_field]; the shared native parser's \
+             default fields are title and body (name fields in the query text instead)",
+        ));
+    }
+    if opts.contains_key("fields") {
+        return Err(OsError::parsing(
+            "[query_string] does not support [fields]; the shared native parser's default \
+             fields are title and body (name fields in the query text instead)",
+        ));
+    }
+    let analyze_wildcard = match opts.get("analyze_wildcard") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(OsError::parsing(
+                "[query_string] analyze_wildcard must be true or false",
+            ));
+        }
+    };
+    Ok(Clause::QueryString {
+        query,
+        analyze_wildcard,
+    })
+}
+
 fn parse_prefix(body: &Value) -> Parsed<Clause> {
     let (name, val) = single(body, "prefix")?;
     let field = match name {
@@ -921,25 +1116,45 @@ fn parse_range(body: &Value) -> Parsed<Clause> {
         }
     }
     let (name, val) = field_entry.ok_or_else(|| OsError::parsing("[range] needs a field"))?;
-    let is_attr = attr_key("range", name)?.is_some();
     let field = match name {
         "title" => RangeField::Title,
         "body" => RangeField::Body,
         "_id" => RangeField::Id,
         other => match attr_key("range", other)? {
             Some(key) => RangeField::Attr(key),
-            None => {
-                return Err(OsError::parsing(format!(
-                    "[range] on field [{other}] is not supported; use title, body, _id or \
-                     attrs.<key>"
-                )));
-            }
+            // Any other name can only be the configured timestamp field; translation checks
+            // it against the index's timestamp contract.
+            None => RangeField::Timestamp(other.to_string()),
         },
     };
+    let is_attr = matches!(field, RangeField::Attr(_));
+    let is_timestamp = matches!(field, RangeField::Timestamp(_));
     let opts = val
         .as_object()
         .ok_or_else(|| OsError::parsing(format!("[range] on [{name}] must be an object")))?;
-    check_keys("range", opts, &["gt", "gte", "lt", "lte", "boost"])?;
+    let allowed: &[&str] = if is_timestamp {
+        &["gt", "gte", "lt", "lte", "format", "boost"]
+    } else {
+        &["gt", "gte", "lt", "lte", "boost"]
+    };
+    check_keys("range", opts, allowed)?;
+    if is_timestamp {
+        match opts.get("format") {
+            None => {}
+            Some(Value::String(f)) if f == "epoch_millis" => {}
+            Some(Value::String(f)) => {
+                return Err(OsError::parsing(format!(
+                    "[range] format [{f}] on field [{name}] is not supported; spock supports \
+                     [epoch_millis] with integer epoch-millisecond bounds"
+                )));
+            }
+            Some(_) => {
+                return Err(OsError::parsing(format!(
+                    "[range] format on field [{name}] must be the string [epoch_millis]"
+                )));
+            }
+        }
+    }
     let inner_boost = boost_option("range", opts)?;
     if sibling_boost.is_some() && inner_boost.is_some() {
         return Err(OsError::parsing(
@@ -950,7 +1165,47 @@ fn parse_range(body: &Value) -> Parsed<Clause> {
     let mut lower: Option<RangeBound> = None;
     let mut upper: Option<RangeBound> = None;
     for (key, value) in opts {
+        if key == "format" {
+            continue;
+        }
         let parse_bound = || -> Parsed<RangeBound> {
+            if is_timestamp {
+                let ms = match value {
+                    Value::Number(n) => match n.as_i64() {
+                        Some(ms) => ms,
+                        None if n.is_u64() => {
+                            return Err(OsError::illegal(format!(
+                                "[range] {key} bound on field [{name}] is out of range for a \
+                                 64-bit epoch-millisecond integer"
+                            )));
+                        }
+                        None => {
+                            return Err(OsError::parsing(format!(
+                                "[range] {key} bound on field [{name}] must be an integer \
+                                 epoch-millisecond value"
+                            )));
+                        }
+                    },
+                    _ => {
+                        return Err(OsError::parsing(format!(
+                            "[range] {key} bound on field [{name}] must be an integer \
+                             epoch-millisecond value; string bounds are not supported, use \
+                             format [epoch_millis] with integer gte/gt/lte/lt"
+                        )));
+                    }
+                };
+                if date_time_from_millis(ms).is_none() {
+                    return Err(OsError::illegal(format!(
+                        "[range] {key} bound on field [{name}] is out of range for a Tantivy \
+                         DateTime (epoch-millisecond integer must be between -{MAX_TIMESTAMP_MS} \
+                         and {MAX_TIMESTAMP_MS})"
+                    )));
+                }
+                return Ok(RangeBound {
+                    value: value.clone(),
+                    inclusive: matches!(key.as_str(), "gte" | "lte"),
+                });
+            }
             let ok = if is_attr {
                 value.is_string() || value.is_number() || value.is_boolean()
             } else {
@@ -1154,22 +1409,116 @@ fn parse_wildcard(body: &Value) -> Parsed<Clause> {
     })
 }
 
+/// Validates a timestamp-range field name against the index's timestamp contract.
+fn check_timestamp_range_field(name: &str, configured: Option<&str>) -> Parsed<()> {
+    let Some(configured) = configured else {
+        return Err(OsError::unsupported(format!(
+            "range query on field [{name}] is unsupported: this index has no timestamp contract \
+             (spock.timestamp-field); configure a timestamp field to use epoch-millisecond ranges"
+        )));
+    };
+    if name != configured {
+        return Err(OsError::parsing(format!(
+            "[range] on field [{name}] is not supported: this index's timestamp contract names \
+             [{configured}]; only that field accepts timestamp ranges (alongside title, body, \
+             _id and attrs.<key>)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates one timestamp range bound and returns its epoch milliseconds. The checked
+/// conversion rejects values whose nanosecond product overflows `i64`, in both parse-time and
+/// direct-`Request` translation paths.
+fn timestamp_bound_millis(name: &str, bound: &RangeBound, label: &str) -> Parsed<i64> {
+    let ms = bound.value.as_i64().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[range] {label} bound on field [{name}] must be an integer epoch-millisecond value"
+        ))
+    })?;
+    if date_time_from_millis(ms).is_none() {
+        return Err(OsError::illegal(format!(
+            "[range] {label} bound on field [{name}] is out of range for a Tantivy DateTime: \
+             epoch-millisecond integer {ms} must be between -{MAX_TIMESTAMP_MS} and \
+             {MAX_TIMESTAMP_MS}"
+        )));
+    }
+    Ok(ms)
+}
+
+fn timestamp_bound_term(
+    field_id: Field,
+    name: &str,
+    bound: &RangeBound,
+    label: &str,
+) -> Parsed<Bound<Term>> {
+    let ms = timestamp_bound_millis(name, bound, label)?;
+    let dt = date_time_from_millis(ms).expect("bound checked above");
+    let term = Term::from_field_date(field_id, dt);
+    Ok(if bound.inclusive {
+        Bound::Included(term)
+    } else {
+        Bound::Excluded(term)
+    })
+}
+
+fn validate_timestamp_range(
+    name: &str,
+    lower: Option<&RangeBound>,
+    upper: Option<&RangeBound>,
+    configured: Option<&str>,
+) -> Parsed<()> {
+    check_timestamp_range_field(name, configured)?;
+    if let Some(b) = lower {
+        timestamp_bound_millis(name, b, "lower")?;
+    }
+    if let Some(b) = upper {
+        timestamp_bound_millis(name, b, "upper")?;
+    }
+    Ok(())
+}
+
+/// Walks a query tree for timestamp `range` clauses so an index with no snapshot still
+/// rejects the same wrong fields, missing contracts and out-of-range bounds as a loaded one.
+fn validate_timestamp_clauses(clause: &Clause, configured: Option<&str>) -> Parsed<()> {
+    match clause {
+        Clause::Bool(b) => {
+            for list in [&b.must, &b.should, &b.must_not, &b.filter] {
+                for c in list {
+                    validate_timestamp_clauses(c, configured)?;
+                }
+            }
+            Ok(())
+        }
+        Clause::Range {
+            field: RangeField::Timestamp(name),
+            lower,
+            upper,
+            ..
+        } => validate_timestamp_range(name, lower.as_ref(), upper.as_ref(), configured),
+        _ => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Translation
 
 impl Clause {
     /// The Tantivy query of this clause over one snapshot. The result carries any
-    /// term-dictionary expansions (ranges, prefixes, phrase prefixes) in a warm plan.
+    /// term-dictionary expansions (ranges, prefixes, phrase prefixes) and fast-field columns
+    /// (the timestamp range) in a warm plan.
     pub fn translate(&self, s: &SnapshotSearcher) -> Parsed<Box<dyn Query>> {
         let mut ranges = vec![];
-        let query = self.translate_into(s, &mut ranges)?;
-        Ok(planned_query(query, ranges))
+        let mut fast_fields = vec![];
+        let query = self.translate_into(s, &mut ranges, &mut fast_fields)?;
+        Ok(planned_query(query, ranges, fast_fields))
     }
 
     fn translate_into(
         &self,
         s: &SnapshotSearcher,
         ranges: &mut Vec<RangeWarm>,
+        fast_fields: &mut Vec<Field>,
     ) -> Parsed<Box<dyn Query>> {
         match self {
             Clause::MatchAll => Ok(Box::new(AllQuery)),
@@ -1405,18 +1754,53 @@ impl Clause {
                 upper,
                 boost,
             } => {
-                let field = match field {
+                let (field_id, name) = match field {
                     RangeField::Attr(_) => {
                         return Err(OsError::unsupported(
                             "range query on JSON field \"attrs\" is unsupported: JSON ranges \
                              need a fast field and `attrs` is not fast",
                         ));
                     }
+                    RangeField::Timestamp(name) => {
+                        validate_timestamp_range(
+                            name,
+                            lower.as_ref(),
+                            upper.as_ref(),
+                            s.fields().timestamp_name(),
+                        )?;
+                        let field_id = s
+                            .fields()
+                            .timestamp_field()
+                            .expect("validated timestamp contract has a field");
+                        let lower_bound = match lower {
+                            None => Bound::Unbounded,
+                            Some(b) => timestamp_bound_term(field_id, name, b, "lower")?,
+                        };
+                        let upper_bound = match upper {
+                            None => Bound::Unbounded,
+                            Some(b) => timestamp_bound_term(field_id, name, b, "upper")?,
+                        };
+                        if matches!(
+                            (&lower_bound, &upper_bound),
+                            (Bound::Unbounded, Bound::Unbounded)
+                        ) {
+                            return Ok(Box::new(EmptyQuery));
+                        }
+                        // The timestamp field is a fast-only date column, not an indexed
+                        // text field. Use `FastFieldRangeQuery` directly rather than the
+                        // generic `RangeQuery`: it guarantees collection scans the date fast
+                        // column (the same weight `RangeQuery` would pick for a fast field)
+                        // and never touches a term dictionary. `warm_with` therefore loads
+                        // the `.fast` file before the sync collect step.
+                        fast_fields.push(field_id);
+                        let q: Box<dyn Query> =
+                            Box::new(FastFieldRangeQuery::new(lower_bound, upper_bound));
+                        return Ok(apply_boost(q, *boost));
+                    }
                     RangeField::Title => (s.fields().title, "title"),
                     RangeField::Body => (s.fields().body, "body"),
                     RangeField::Id => (s.fields().id, "_id"),
                 };
-                let (field_id, name) = field;
                 let lower = match lower {
                     None => Bound::Unbounded,
                     Some(b) => range_bound(s, field_id, name, b, "lower")?,
@@ -1449,6 +1833,15 @@ impl Clause {
                 );
                 Ok(apply_boost(q, *boost))
             }
+            Clause::QueryString {
+                query,
+                analyze_wildcard,
+            } => {
+                let _ = analyze_wildcard;
+                let (q, string_ranges) = s.parse_query_string(query, &ParserOptions::default())?;
+                ranges.extend(string_ranges);
+                Ok(q)
+            }
             Clause::Bool(b) => {
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
                 for (occur, list) in [
@@ -1457,13 +1850,16 @@ impl Clause {
                     (Occur::MustNot, &b.must_not),
                 ] {
                     for c in list {
-                        clauses.push((occur, c.translate_into(s, ranges)?));
+                        clauses.push((occur, c.translate_into(s, ranges, fast_fields)?));
                     }
                 }
                 for c in &b.filter {
                     clauses.push((
                         Occur::Must,
-                        Box::new(ConstScoreQuery::new(c.translate_into(s, ranges)?, 0.0)),
+                        Box::new(ConstScoreQuery::new(
+                            c.translate_into(s, ranges, fast_fields)?,
+                            0.0,
+                        )),
                     ));
                 }
                 // Tantivy matches nothing with only `must_not` clauses; OpenSearch matches
@@ -1702,10 +2098,17 @@ pub struct HitJson {
     pub index: String,
     #[serde(rename = "_id")]
     pub id: String,
+    /// `null` when a sorted search has no relevance score.
     #[serde(rename = "_score")]
-    pub score: f32,
+    pub score: Option<f32>,
     #[serde(rename = "_source", default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Value>,
+    /// Docvalue/field echo, e.g. `{"@timestamp": ["2026-12-20T12:02:59.999Z"]}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Map<String, Value>>,
+    /// The timestamp sort key as epoch milliseconds, when the request sorted by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Vec<Option<i64>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1743,8 +2146,11 @@ impl Response {
     }
 }
 
-/// The stored document `{id, title, body, url?, fields}` as `{title, body, url?, ...fields}`,
-/// which `_bulk` accepts as a source line.
+/// The stored document `{id, title, body, url?, fields, <timestamp>?}` as `{title, body,
+/// url?, ...fields, <timestamp>?}`, which `_bulk` accepts as a source line. The configured
+/// timestamp is a top-level source key (issue #24 task A) and is echoed top-level; the
+/// document's internal `id` remains represented by `_id`, while a source `id` attribute
+/// arrives through `fields` like any other attribute.
 pub fn flatten_source(stored: &Value) -> Value {
     let mut out = Map::new();
     if let Some(obj) = stored.as_object() {
@@ -1758,6 +2164,11 @@ pub fn flatten_source(stored: &Value) -> Value {
                 out.insert(k.clone(), v.clone());
             }
         }
+        for (k, v) in obj {
+            if !matches!(k.as_str(), "id" | "title" | "body" | "url" | "fields") {
+                out.insert(k.clone(), v.clone());
+            }
+        }
     }
     Value::Object(out)
 }
@@ -1765,41 +2176,190 @@ pub fn flatten_source(stored: &Value) -> Value {
 // ---------------------------------------------------------------------------------------
 // Execution
 
+/// A request resolved against one snapshot's timestamp contract.
+struct Resolved {
+    /// The configured timestamp fast field and its sort order, when sorting.
+    sort: Option<SortField>,
+    /// Names to echo in each hit's `fields` object (docvalue/field semantics).
+    echo: Vec<String>,
+}
+
+/// Validates the timestamp-contract keys against the index's contract before any store read.
+/// A key on an index without a contract is rejected outright; a field other than the
+/// configured timestamp field is rejected naming the field and the configured contract.
+/// `timestamp_field` is `None` for a view with no snapshot yet (name validation still runs).
+fn resolve_request(
+    req: &Request,
+    timestamp_name: Option<&str>,
+    timestamp_field: Option<Field>,
+) -> Parsed<Resolved> {
+    let check_contract = |key: &str, field: Option<&str>| -> Parsed<()> {
+        if timestamp_name.is_none() {
+            let on = field
+                .map(|f| format!(" on field [{f}]"))
+                .unwrap_or_default();
+            return Err(OsError::parsing(format!(
+                "[{key}]{on} requires the timestamp contract (spock.timestamp-field), but \
+                 this index has none"
+            )));
+        }
+        Ok(())
+    };
+    let check_field = |key: &str, field: &str| -> Parsed<()> {
+        let configured = timestamp_name.expect("contract checked");
+        if field != configured {
+            return Err(OsError::parsing(format!(
+                "[{key}] on field [{field}] is not supported: this index's timestamp contract \
+                 names [{configured}]; only the configured timestamp field is valid here"
+            )));
+        }
+        Ok(())
+    };
+
+    let mut sort = None;
+    if let Some(specs) = &req.sort {
+        check_contract("sort", specs.first().map(|s| s.field.as_str()))?;
+        if specs.len() > 1 {
+            let configured = timestamp_name.expect("contract checked");
+            return Err(OsError::parsing(format!(
+                "[sort] supports a single field; this index's timestamp contract names \
+                 [{configured}]"
+            )));
+        }
+        if let Some(spec) = specs.first() {
+            check_field("sort", &spec.field)?;
+            if let Some(field) = timestamp_field {
+                sort = Some(SortField {
+                    field,
+                    name: spec.field.clone(),
+                    order: spec.order,
+                });
+            }
+        }
+    }
+
+    let mut echo = vec![];
+    let mut add_echo = |key: &str, field: &str| -> Parsed<()> {
+        check_field(key, field)?;
+        if !echo.iter().any(|name| name == field) {
+            echo.push(field.to_string());
+        }
+        Ok(())
+    };
+    if let Some(names) = &req.docvalue_fields {
+        check_contract("docvalue_fields", names.first().map(String::as_str))?;
+        for name in names {
+            add_echo("docvalue_fields", name)?;
+        }
+    }
+    if let Some(specs) = &req.fields {
+        check_contract("fields", specs.first().map(|s| s.field.as_str()))?;
+        for spec in specs {
+            add_echo("fields", &spec.field)?;
+        }
+    }
+    Ok(Resolved { sort, echo })
+}
+
+/// Formats epoch milliseconds as RFC3339 UTC with a millisecond fraction, e.g.
+/// `2026-12-20T12:02:59.999Z`. Hand-rolled from the civil-from-days algorithm so no date
+/// crate is needed.
+fn format_rfc3339_millis(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let millis = ms.rem_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let minute = (sod % 3_600) / 60;
+    let second = sod % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 /// Runs `req` on one snapshot. The total is exact: the sync step counts every match while it
 /// collects the top `from + size`, so there is no separate count pass to run.
 pub(crate) async fn search(
     index: &str,
     searcher: Option<&SnapshotSearcher>,
+    timestamp: &TimestampConfig,
     req: &Request,
 ) -> Result<Response, OsError> {
     let start = Instant::now();
-    let (total, max_score, found) = match searcher {
+    let (configured_name, configured_field) = match searcher {
+        Some(s) => (s.fields().timestamp_name(), s.fields().timestamp_field()),
+        None => (timestamp.field(), None),
+    };
+    let resolved = resolve_request(req, configured_name, configured_field)?;
+    validate_timestamp_clauses(&req.query, configured_name)?;
+    let (total, max_score, hits) = match searcher {
         None => (0, None, vec![]),
         Some(s) => {
             let query = req.query.translate(s)?;
+            let sorted = resolved.sort.is_some();
+            let extra_fast: Vec<Field> = if resolved.echo.is_empty() {
+                vec![]
+            } else {
+                s.fields().timestamp_field().into_iter().collect()
+            };
+            let k = req.from.saturating_add(req.size).max(1);
             let warmed = s
-                .warm(query, req.from.saturating_add(req.size).max(1))
+                .warm_with(query, k, resolved.sort.clone(), &extra_fast)
                 .await?;
             let collected = warmed.collect().await?;
-            // OpenSearch returns a null max_score when no hits are asked for.
+            // OpenSearch returns a null max_score when no hits are asked for, and a sorted
+            // search has no score at all.
             let max = if req.size == 0 {
                 None
             } else {
                 collected.max_score()
             };
-            let page = warmed.hits_page(collected, req.from, req.size).await?;
-            (page.total, max, page.hits)
+            let (total, loaded) = warmed
+                .hits_page_detailed(collected, req.from, req.size)
+                .await?;
+            let stamps = if resolved.echo.is_empty() {
+                vec![]
+            } else {
+                let addrs: Vec<DocAddress> = loaded.iter().map(|l| l.addr).collect();
+                s.timestamp_values(&addrs)?
+            };
+            let hits = loaded
+                .into_iter()
+                .enumerate()
+                .map(|(i, loaded)| {
+                    let fields = if resolved.echo.is_empty() {
+                        None
+                    } else {
+                        let mut map = Map::new();
+                        if let Some(ms) = stamps.get(i).copied().flatten() {
+                            let formatted = format_rfc3339_millis(ms);
+                            for name in &resolved.echo {
+                                map.insert(name.clone(), json!([formatted]));
+                            }
+                        }
+                        Some(map)
+                    };
+                    HitJson {
+                        index: index.to_string(),
+                        id: loaded.hit.id,
+                        score: if sorted { None } else { Some(loaded.hit.score) },
+                        source: req.source.then(|| flatten_source(&loaded.hit.source)),
+                        fields,
+                        sort: sorted.then(|| vec![loaded.sort]),
+                    }
+                })
+                .collect();
+            (total, max, hits)
         }
     };
-    let hits = found
-        .into_iter()
-        .map(|h| HitJson {
-            index: index.to_string(),
-            id: h.id,
-            score: h.score,
-            source: req.source.then(|| flatten_source(&h.source)),
-        })
-        .collect();
     Ok(Response {
         took: start.elapsed().as_millis() as u64,
         timed_out: false,

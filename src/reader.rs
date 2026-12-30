@@ -20,7 +20,8 @@ use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes::{self, DeleteData};
 use crate::format::schema::{
-    self, ANALYZER_PROPERTY, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema,
+    self, ANALYZER_PROPERTY, FORMAT_PROPERTY, FORMAT_VERSION, SpockSchema, TIMESTAMP_PROPERTY,
+    TimestampConfig,
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
@@ -85,6 +86,7 @@ pub struct View {
     segments: Vec<SegmentInput>,
     searcher: Option<SnapshotSearcher>,
     synonyms: SynonymConfig,
+    timestamp: TimestampConfig,
 }
 
 impl View {
@@ -116,6 +118,12 @@ impl View {
     /// configuration) when this view opened.
     pub fn synonyms(&self) -> &SynonymConfig {
         &self.synonyms
+    }
+
+    /// The timestamp-field contract read from table metadata; populated even when the view
+    /// has no snapshot or segments yet.
+    pub fn timestamp(&self) -> &TimestampConfig {
+        &self.timestamp
     }
 
     /// Searches the view: warm-up rounds, then the sync step, then the docs.
@@ -155,7 +163,13 @@ impl View {
 
     /// Runs an OpenSearch `_search` request (see [`crate::query::opensearch`]) on this view.
     pub async fn search_dsl(&self, req: &Request) -> Result<Response, OsError> {
-        opensearch::search(&self.index_name, self.searcher.as_ref(), req).await
+        opensearch::search(
+            &self.index_name,
+            self.searcher.as_ref(),
+            &self.timestamp,
+            req,
+        )
+        .await
     }
 
     /// [`View::search_dsl`] with the rounds, requests and bytes of this call alone.
@@ -398,6 +412,13 @@ impl Shared {
             Error::Invalid(message) => Error::Invalid(format!("{}: {message}", self.index.url())),
             other => other,
         })?;
+        let timestamp = TimestampConfig::from_property(
+            md.properties().get(TIMESTAMP_PROPERTY).map(String::as_str),
+        )
+        .map_err(|e| match e {
+            Error::Invalid(message) => Error::Invalid(format!("{}: {message}", self.index.url())),
+            other => other,
+        })?;
         match md.properties().get(FORMAT_PROPERTY) {
             None => {}
             Some(v) if v == FORMAT_VERSION => {}
@@ -423,6 +444,7 @@ impl Shared {
                 segments: vec![],
                 searcher: None,
                 synonyms: synonyms.clone(),
+                timestamp: timestamp.clone(),
             });
         };
         let snapshot_id = snapshot.snapshot_id();
@@ -505,7 +527,9 @@ impl Shared {
             inputs.push(SegmentInput { segment, delete });
         }
         inputs.sort_by(|a, b| a.segment.url.cmp(&b.segment.url));
-        let searcher = self.build_searcher(&inputs, &analyzers, &synonyms).await?;
+        let searcher = self
+            .build_searcher(&inputs, &analyzers, &synonyms, &timestamp)
+            .await?;
         Ok(View {
             index_name: self.index.name().to_string(),
             snapshot_id: Some(snapshot_id),
@@ -513,6 +537,7 @@ impl Shared {
             segments: inputs,
             searcher,
             synonyms,
+            timestamp,
         })
     }
 
@@ -574,11 +599,12 @@ impl Shared {
         inputs: &[SegmentInput],
         analyzers: &AnalyzerConfig,
         synonyms: &SynonymConfig,
+        timestamp: &TimestampConfig,
     ) -> Result<Option<SnapshotSearcher>> {
         if inputs.is_empty() {
             return Ok(None);
         }
-        let fields = SpockSchema::with_analyzers(analyzers);
+        let fields = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
         for input in inputs {
             schema::check_schema_json(&input.segment.head.meta.schema, &fields, analyzers)
                 .map_err(|e| Error::Invalid(format!("{}: {e}", input.segment.url)))?;
@@ -591,11 +617,12 @@ impl Shared {
         let inputs = inputs.to_vec();
         let analyzers = analyzers.clone();
         let synonyms = synonyms.clone();
+        let timestamp = timestamp.clone();
         let searcher = crate::storage::spawn_blocking(move || -> Result<SnapshotSearcher> {
             let dir = SnapshotDirectory::new(&store, &cache, rt, &inputs)?;
             let index = Index::open(dir)?;
             analyzers.register(&index)?;
-            let fields = SpockSchema::with_analyzers(&analyzers);
+            let fields = SpockSchema::with_analyzers_and_timestamp(&analyzers, &timestamp);
             schema::check_schema(&index.schema(), &fields, &analyzers)?;
             let reader = index
                 .reader_builder()

@@ -24,7 +24,7 @@ use tantivy::{HasLen, Index, ReloadPolicy, Searcher};
 
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::puffin::{BlobMeta, PuffinWriter, Tail};
-use crate::format::schema::{Doc, SpockSchema};
+use crate::format::schema::{Doc, SpockSchema, TimestampConfig};
 use crate::storage::Store;
 use crate::{Error, Result};
 
@@ -47,11 +47,13 @@ const OVERHEAD: usize = 16 << 20;
 pub const MERGE_FANIN: usize = 10;
 
 /// Segment build settings. `heap_mib` is the Tantivy indexing heap (one thread);
-/// `analyzers` is the index's durable analysis, which sets each text field's analyzer.
+/// `analyzers` is the index's durable analysis, which sets each text field's analyzer;
+/// `timestamp` is the index's durable timestamp-field contract.
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
     pub heap_mib: usize,
     pub analyzers: AnalyzerConfig,
+    pub timestamp: TimestampConfig,
 }
 
 impl Default for BuildConfig {
@@ -59,6 +61,7 @@ impl Default for BuildConfig {
         BuildConfig {
             heap_mib: 256,
             analyzers: AnalyzerConfig::legacy(),
+            timestamp: TimestampConfig::none(),
         }
     }
 }
@@ -216,7 +219,7 @@ where
 {
     let half = arena_bytes(config.heap_mib)?;
     let dir = tempfile::TempDir::new()?;
-    let s = SpockSchema::with_analyzers(&config.analyzers);
+    let s = SpockSchema::with_analyzers_and_timestamp(&config.analyzers, &config.timestamp);
     let index = Index::create_in_dir(dir.path(), s.schema.clone())?;
     config.analyzers.register(&index)?;
     // Tantivy's budget counts its arena but not its queue of up to 10,000 pending documents,
@@ -227,7 +230,7 @@ where
     for doc in docs {
         let doc = doc?;
         queued += doc_bytes(&doc);
-        writer.add_document(s.document(&doc))?;
+        writer.add_document(s.document(&doc)?)?;
         if queued >= half {
             writer.commit()?;
             queued = 0;

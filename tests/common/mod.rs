@@ -11,7 +11,10 @@ use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use roaring::RoaringTreemap;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::{AnalyzerConfig, AnalyzerDef, FilterDef, Language, TokenizerDef};
-use spock::format::schema::{ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, SpockSchema};
+use spock::format::schema::{
+    ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, SpockSchema, TIMESTAMP_PROPERTY,
+    TimestampConfig,
+};
 use spock::format::segment::{self, BuildConfig};
 use spock::query::search::SearchResult;
 use spock::table::snapshot::{Batch, SnapshotBuilder};
@@ -72,6 +75,25 @@ pub async fn new_index_analyzers(
     new_index_with(dir, props).await
 }
 
+/// The timestamp field the Grafana corpus uses.
+pub const TS_FIELD: &str = "@timestamp";
+/// 2026-12-20T12:00:00.000Z, the start of the Grafana capture's range.
+pub const TS_BASE_MS: i64 = 1_797_768_000_000;
+
+/// Creates an index with the legacy analyzer and [`TS_FIELD`] as its timestamp field.
+pub async fn new_index_ts(dir: &TempDir) -> (SpockCatalog, IndexRef) {
+    new_index_ts_field(dir, TS_FIELD).await
+}
+
+/// Creates an index with the legacy analyzer and `field` as its timestamp field.
+pub async fn new_index_ts_field(dir: &TempDir, field: &str) -> (SpockCatalog, IndexRef) {
+    let props = HashMap::from([
+        (ANALYZER_PROPERTY.to_string(), ANALYZER_VERSION.to_string()),
+        (TIMESTAMP_PROPERTY.to_string(), field.to_string()),
+    ]);
+    new_index_with(dir, props).await
+}
+
 fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -119,7 +141,19 @@ pub fn doc(prefix: &str, i: usize) -> Doc {
         body: words(body_len),
         url: Some(format!("https://example.org/{prefix}/{i}")),
         fields,
+        timestamp: None,
     }
+}
+
+/// [`doc`] with a realistic UTC epoch-millisecond timestamp, increasing with `i`.
+pub fn ts_docs(prefix: &str, n: usize) -> Vec<Doc> {
+    (0..n)
+        .map(|i| {
+            let mut d = doc(prefix, i);
+            d.timestamp = Some(TS_BASE_MS + (i as i64) * 1_000 + ((i * 37) % 1_000) as i64);
+            d
+        })
+        .collect()
 }
 
 pub fn docs(prefix: &str, n: usize) -> Vec<Doc> {
@@ -230,6 +264,7 @@ pub fn prose_docs(prefix: &str, n: usize) -> Vec<Doc> {
                 body,
                 url: Some(format!("https://example.org/{prefix}/{i}")),
                 fields,
+                timestamp: None,
             }
         })
         .collect()
@@ -253,11 +288,22 @@ pub async fn write_segment_with(
     docs: Vec<Doc>,
     analyzers: &AnalyzerConfig,
 ) -> Seg {
+    write_segment_with_timestamp(index, docs, analyzers, &TimestampConfig::none()).await
+}
+
+/// Builds and writes a real segment of `docs` with `analyzers` and `timestamp`.
+pub async fn write_segment_with_timestamp(
+    index: &IndexRef,
+    docs: Vec<Doc>,
+    analyzers: &AnalyzerConfig,
+    timestamp: &TimestampConfig,
+) -> Seg {
     let built = segment::build_segment(
         docs.iter().cloned().map(Ok),
         &BuildConfig {
             heap_mib: 46,
             analyzers: analyzers.clone(),
+            timestamp: timestamp.clone(),
         },
     )
     .unwrap();
@@ -269,7 +315,7 @@ pub async fn write_segment_with(
 
     // Tantivy doc ids are not insertion order, so read each doc's id back from the built index.
     let local = Index::open_in_dir(built.path()).unwrap();
-    let s = SpockSchema::with_analyzers(analyzers);
+    let s = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
     let searcher = local.reader().unwrap().searcher();
     let mut doc_ids = HashMap::new();
     for reader in searcher.segment_readers() {
@@ -410,7 +456,26 @@ impl Reference {
         deleted: &HashSet<String>,
         analyzers: &AnalyzerConfig,
     ) -> Reference {
-        let fields = SpockSchema::with_analyzers(analyzers);
+        Self::with_analyzers_and_timestamp(docs, deleted, analyzers, &TimestampConfig::none())
+    }
+
+    /// The reference index with the legacy analyzer and `timestamp`'s date fast field.
+    pub fn with_timestamp(
+        docs: &[&Doc],
+        deleted: &HashSet<String>,
+        timestamp: &TimestampConfig,
+    ) -> Reference {
+        Self::with_analyzers_and_timestamp(docs, deleted, &AnalyzerConfig::legacy(), timestamp)
+    }
+
+    /// The reference index with `analyzers` and `timestamp`'s date fast field.
+    pub fn with_analyzers_and_timestamp(
+        docs: &[&Doc],
+        deleted: &HashSet<String>,
+        analyzers: &AnalyzerConfig,
+        timestamp: &TimestampConfig,
+    ) -> Reference {
+        let fields = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
         let index = Index::create(
             RamDirectory::create(),
             fields.schema.clone(),
@@ -420,7 +485,7 @@ impl Reference {
         analyzers.register(&index).unwrap();
         let mut w = index.writer_with_num_threads(1, 50_000_000).unwrap();
         for d in docs {
-            w.add_document(fields.document(d)).unwrap();
+            w.add_document(fields.document(d).unwrap()).unwrap();
         }
         for id in deleted {
             w.delete_term(Term::from_field_text(fields.id, id));
@@ -520,5 +585,126 @@ impl Reference {
             })
             .collect();
         (hits, total)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Timestamp-contract fixtures (appended by task B; task A's helpers above are unchanged)
+
+/// A written segment with the legacy analyzer and [`TS_FIELD`] as its timestamp field.
+pub async fn write_ts_segment(index: &IndexRef, docs: Vec<Doc>) -> Seg {
+    write_segment_with_timestamp(
+        index,
+        docs,
+        &AnalyzerConfig::legacy(),
+        &TimestampConfig::new(TS_FIELD),
+    )
+    .await
+}
+
+/// A fixture whose index has the [`TS_FIELD`] timestamp contract and whose segments'
+/// documents carry timestamps.
+pub struct TsFixture {
+    pub dir: TempDir,
+    pub catalog: SpockCatalog,
+    pub index: IndexRef,
+    pub segs: Vec<Seg>,
+    pub deleted: HashSet<String>,
+    pub snapshots: Vec<i64>,
+    pub analyzers: AnalyzerConfig,
+    pub timestamp: TimestampConfig,
+}
+
+impl TsFixture {
+    /// `sizes` docs per segment from `make`, with every `delete_every`-th doc deleted.
+    pub async fn build_with<F>(sizes: &[usize], delete_every: Option<usize>, make: F) -> TsFixture
+    where
+        F: Fn(&str, usize) -> Vec<Doc>,
+    {
+        let segments: Vec<Vec<Doc>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, size)| make(&format!("s{n}"), *size))
+            .collect();
+        let delete_ids: Vec<String> = match delete_every {
+            None => vec![],
+            Some(k) => segments
+                .iter()
+                .flat_map(|docs| docs.iter().step_by(k).map(|d| d.id.clone()))
+                .collect(),
+        };
+        Self::build_segments(segments, &delete_ids).await
+    }
+
+    /// [`TsFixture::build_with`] using [`ts_docs`].
+    pub async fn build_sizes(sizes: &[usize], delete_every: Option<usize>) -> TsFixture {
+        Self::build_with(sizes, delete_every, ts_docs).await
+    }
+
+    /// One segment per inner vec, then one Overwrite deleting `delete_ids`.
+    pub async fn build_segments(segments: Vec<Vec<Doc>>, delete_ids: &[String]) -> TsFixture {
+        let dir = TempDir::new().unwrap();
+        let (catalog, index) = new_index_ts(&dir).await;
+        let analyzers = AnalyzerConfig::legacy();
+        let timestamp = TimestampConfig::new(TS_FIELD);
+        let mut segs = vec![];
+        let mut snapshots = vec![];
+        for (n, docs) in segments.into_iter().enumerate() {
+            let seg = write_segment_with_timestamp(&index, docs, &analyzers, &timestamp).await;
+            let table = SnapshotBuilder::new(&catalog, &index)
+                .await
+                .unwrap()
+                .append(vec![seg.file.clone()], &batch(n as u64 + 1))
+                .await
+                .unwrap();
+            snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());
+            segs.push(seg);
+        }
+        let mut deleted = HashSet::new();
+        if !delete_ids.is_empty() {
+            let wanted: HashSet<&str> = delete_ids.iter().map(String::as_str).collect();
+            let mut deletes = BTreeMap::new();
+            for seg in &segs {
+                let mut bits = RoaringTreemap::new();
+                for d in &seg.docs {
+                    if wanted.contains(d.id.as_str()) {
+                        bits.insert(u64::from(seg.doc_ids[&d.id]));
+                        deleted.insert(d.id.clone());
+                    }
+                }
+                if !bits.is_empty() {
+                    deletes.insert(seg.file.file_path().to_string(), bits);
+                }
+            }
+            if !deletes.is_empty() {
+                let table = SnapshotBuilder::new(&catalog, &index)
+                    .await
+                    .unwrap()
+                    .overwrite(vec![], deletes, &batch(segs.len() as u64 + 1))
+                    .await
+                    .unwrap();
+                snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());
+            }
+        }
+        TsFixture {
+            dir,
+            catalog,
+            index,
+            segs,
+            deleted,
+            snapshots,
+            analyzers,
+            timestamp,
+        }
+    }
+
+    pub fn all_docs(&self) -> Vec<&Doc> {
+        self.segs.iter().flat_map(|s| &s.docs).collect()
+    }
+
+    pub fn live_docs(&self) -> Vec<&Doc> {
+        let mut docs = self.all_docs();
+        docs.retain(|d| !self.deleted.contains(&d.id));
+        docs
     }
 }

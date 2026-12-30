@@ -14,7 +14,9 @@ use tokio::io::AsyncWriteExt;
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes;
-use crate::format::schema::{self, ANALYZER_PROPERTY, SpockSchema};
+use crate::format::schema::{
+    self, ANALYZER_PROPERTY, SpockSchema, TIMESTAMP_PROPERTY, TimestampConfig,
+};
 use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
@@ -110,13 +112,12 @@ impl Merger {
         arena_bytes(self.config.heap_mib)?;
         for attempt in 1..=self.config.max_attempts {
             let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+            let properties = builder.table().metadata().properties();
             let analyzers = AnalyzerConfig::from_property(
-                builder
-                    .table()
-                    .metadata()
-                    .properties()
-                    .get(ANALYZER_PROPERTY)
-                    .map(String::as_str),
+                properties.get(ANALYZER_PROPERTY).map(String::as_str),
+            )?;
+            let timestamp = TimestampConfig::from_property(
+                properties.get(TIMESTAMP_PROPERTY).map(String::as_str),
             )?;
             let Some(picked) = self.pick(&builder).await? else {
                 return Ok(MergeReport {
@@ -139,7 +140,7 @@ impl Merger {
                     Err(e) => return Err(e),
                 }
             }
-            let (built, dropped) = self.build(&picked, &analyzers).await?;
+            let (built, dropped) = self.build(&picked, &analyzers, &timestamp).await?;
             let store = self.index.store();
             let key = format!(
                 "{}data/{}.seg.puffin",
@@ -267,8 +268,9 @@ impl Merger {
         &self,
         picked: &Picked,
         analyzers: &AnalyzerConfig,
+        timestamp: &TimestampConfig,
     ) -> Result<(segment::BuiltSegment, u64)> {
-        let fields = SpockSchema::with_analyzers(analyzers);
+        let fields = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
         for head in &picked.heads {
             schema::check_schema_json(&head.meta.schema, &fields, analyzers)?;
         }
@@ -321,12 +323,13 @@ impl Merger {
 
         let heap_mib = self.config.heap_mib;
         let analyzers = analyzers.clone();
+        let timestamp = timestamp.clone();
         let expected = listed
             .iter()
             .map(|(m, c)| u64::from(m.max_doc) - u64::from(*c))
             .sum::<u64>();
         let built = tokio::task::spawn_blocking(move || {
-            merge_dir(dir, &with_deletes, heap_mib, &analyzers)
+            merge_dir(dir, &with_deletes, heap_mib, &analyzers, &timestamp)
         })
         .await
         .map_err(join_error)??;
@@ -357,10 +360,11 @@ fn merge_dir(
     with_deletes: &BTreeSet<String>,
     heap_mib: usize,
     analyzers: &AnalyzerConfig,
+    timestamp: &TimestampConfig,
 ) -> Result<segment::BuiltSegment> {
     let index = Index::open_in_dir(dir.path())?;
     analyzers.register(&index)?;
-    let fields = SpockSchema::with_analyzers(analyzers);
+    let fields = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
     schema::check_schema(&index.schema(), &fields, analyzers)?;
     let mut writer =
         index.writer_with_num_threads::<tantivy::TantivyDocument>(1, arena_bytes(heap_mib)?)?;

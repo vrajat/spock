@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Root};
+use spock::format::TimestampConfig;
 use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig};
 use spock::format::schema::Attr;
 use spock::format::synonyms::SynonymConfig;
@@ -73,6 +74,9 @@ enum Command {
         /// {"rules":{"from":["to",...]},"groups":[["a","b",...]]}.
         #[arg(long)]
         synonyms: Option<PathBuf>,
+        /// Document timestamp field name (epoch-millisecond integer), e.g. @timestamp.
+        #[arg(long)]
+        timestamp_field: Option<String>,
     },
     /// Load a batch file (`.jsonl`, `_bulk` NDJSON, `.gz`, or `-` for stdin).
     Load {
@@ -244,6 +248,7 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             body_analyzer,
             analyzer_config,
             synonyms,
+            timestamp_field,
         } => {
             let index = a.index()?;
             let mut analyzers = match analyzer_config {
@@ -266,7 +271,11 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 }
                 None => SynonymConfig::default(),
             };
-            Writer::create_index_with_synonyms(&index, &analyzers, &synonyms).await?;
+            let timestamp = match timestamp_field {
+                Some(field) => TimestampConfig::new(field),
+                None => TimestampConfig::none(),
+            };
+            Writer::create_index_with_timestamp(&index, &analyzers, &synonyms, &timestamp).await?;
             print_value(json, &json!({"created": index.url()}), |_| {
                 format!("created {}", index.url())
             });
@@ -718,6 +727,10 @@ fn info_text(i: &IndexInfo) -> String {
     out += &format!(
         "analyzer   title {}, body {}\n",
         i.analyzer.title, i.analyzer.body
+    );
+    out += &format!(
+        "timestamp  {}\n",
+        i.timestamp_field.as_deref().unwrap_or("none")
     );
     out += "snapshots:";
     for s in &i.snapshots {

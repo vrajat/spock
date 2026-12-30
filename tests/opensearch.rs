@@ -9,12 +9,14 @@ use std::ops::Bound;
 
 use common::cli::{Cli, exit_code, fixture, stderr};
 use common::{
-    Fixture, QUERIES, Reference, assert_same_ranking, batch, prose_docs, scored as native_scored,
-    stem_config, write_segment,
+    Fixture, QUERIES, Reference, TS_BASE_MS, TS_FIELD, TsFixture, assert_same_ranking, batch,
+    prose_docs, scored as native_scored, stem_config, write_segment,
 };
 use serde_json::{Value, json};
-use spock::format::schema::{Doc, SpockSchema};
-use spock::query::opensearch::{CountResponse, OsError, Request, Response};
+use spock::format::schema::{Attr, Doc, SpockSchema};
+use spock::query::opensearch::{
+    Clause, CountResponse, OsError, RangeBound, RangeField, Request, Response,
+};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind};
@@ -48,7 +50,7 @@ fn scored(r: &Response) -> Vec<(String, f32)> {
     r.hits
         .hits
         .iter()
-        .map(|h| (h.id.clone(), h.score))
+        .map(|h| (h.id.clone(), h.score.expect("unsorted score")))
         .collect()
 }
 
@@ -144,7 +146,7 @@ async fn match_all_term_and_id() {
     let all = run(&r, json!({"query": {"match_all": {}}, "size": 5})).await;
     assert_eq!(all.hits.total.value, 70);
     assert_eq!(all.hits.total.relation, "eq");
-    assert!(all.hits.hits.iter().all(|h| h.score == 1.0));
+    assert!(all.hits.hits.iter().all(|h| h.score == Some(1.0)));
     // No query is match_all.
     assert_eq!(run(&r, json!({})).await.hits.total.value, 70);
 
@@ -272,7 +274,7 @@ async fn bool_combinations() {
         json!({"query": {"bool": {"must_not": g}}, "size": 1000}),
     )
     .await;
-    assert!(rest_resp.hits.hits.iter().all(|h| h.score == 0.0));
+    assert!(rest_resp.hits.hits.iter().all(|h| h.score == Some(0.0)));
     assert_eq!(rest_resp.hits.max_score, Some(0.0));
     // size 0 gives a null max_score.
     let none = run(&r, json!({"query": {"match_all": {}}, "size": 0})).await;
@@ -351,7 +353,7 @@ async fn filter_does_not_change_scores() {
     )
     .await;
     assert_eq!(only.hits.total.value, 100);
-    assert!(only.hits.hits.iter().all(|h| h.score == 0.0));
+    assert!(only.hits.hits.iter().all(|h| h.score == Some(0.0)));
     assert_eq!(only.hits.max_score, Some(0.0));
     // A filter that matches nothing leaves nothing.
     let none = run(
@@ -377,7 +379,7 @@ async fn from_and_size_page_through_the_ranking() {
     let total = full.hits.total.value as usize;
     assert!(total > 60, "{total}");
     assert_eq!(full.hits.hits.len(), total);
-    assert_eq!(full.hits.max_score, Some(full.hits.hits[0].score));
+    assert_eq!(full.hits.max_score, full.hits.hits[0].score);
 
     // Default size 10; pages are windows of the full ranking, and the total never changes.
     let first = run(&r, json!({"query": q})).await;
@@ -559,7 +561,7 @@ fn every_parsing_exception_path() {
     let bad: Vec<(&str, Value)> = vec![
         (
             "unknown clause",
-            json!({"query": {"range": {"n": {"gt": 1}}}}),
+            json!({"query": {"range": {"body": {"gte": 1}}}}),
         ),
         (
             "unknown clause 2",
@@ -567,7 +569,7 @@ fn every_parsing_exception_path() {
         ),
         (
             "unknown top-level key",
-            json!({"query": {"match_all": {}}, "sort": []}),
+            json!({"query": {"match_all": {}}, "profile": true}),
         ),
         ("aggs", json!({"aggs": {}})),
         ("track_total_hits", json!({"track_total_hits": true})),
@@ -761,6 +763,7 @@ fn wide_docs(n: usize) -> Vec<Doc> {
                     spock::format::schema::Attr::Str(format!("g{}", i % 3)),
                 )]
                 .into(),
+                timestamp: None,
             }
         })
         .collect()
@@ -913,7 +916,7 @@ fn query_dsl_exit_codes() {
     let cli = Cli::new();
     cli.ok("docs", &["create"]);
     let tmp = TempDir::new().unwrap();
-    let unknown = dsl_file(&tmp, "u.json", r#"{"query": {"range": {"n": {"gt": 1}}}}"#);
+    let unknown = dsl_file(&tmp, "u.json", r#"{"query": {"nonsense": {}}}"#);
     let out = cli.output("docs", &["query", "--dsl", &unknown]);
     assert_eq!(exit_code(&out), 2);
     assert!(
@@ -1126,6 +1129,7 @@ async fn expansion_fixture() -> Fixture {
                 "group".to_string(),
                 spock::format::schema::Attr::Str(group.to_string()),
             )]),
+            timestamp: None,
         }
     }
     let mut f = Fixture::build(&[], None).await;
@@ -1765,6 +1769,7 @@ async fn phrase_prefix_max_expansions_bounds_the_expansion() {
                 body: format!("start br{i}"),
                 url: None,
                 fields: Default::default(),
+                timestamp: None,
             })
             .collect()
     };
@@ -1936,6 +1941,7 @@ async fn synonym_rules_match_native_and_reference_on_cold_storage() {
             body: body.to_string(),
             url: None,
             fields: BTreeMap::new(),
+            timestamp: None,
         }
     }
     let f = Fixture::build_with(&[2, 2], None, &cfg, |prefix, _| {
@@ -2024,4 +2030,779 @@ async fn synonym_rules_match_native_and_reference_on_cold_storage() {
     assert_eq!(sorted(prefix), ["s1-sn"]);
     let terms = all_ids(&r, json!({"terms": {"body": ["sneakers"]}})).await;
     assert_eq!(sorted(terms), ["s1-sn"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Timestamp contract: Grafana request surface (issue #24 task B)
+
+fn checkout_doc(id: &str, ts: i64, title: &str, body: &str) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::from([("id".to_string(), Attr::Str(id.to_string()))]),
+        timestamp: Some(ts),
+    }
+}
+
+/// The seven-event checkout corpus from the fixture capture (plus a deleted matching decoy).
+fn checkout_docs() -> Vec<Doc> {
+    vec![
+        checkout_doc(
+            "before-window",
+            TS_BASE_MS - 1_000,
+            "checkout",
+            "timeout before the window",
+        ),
+        checkout_doc(
+            "at-start",
+            TS_BASE_MS,
+            "checkout",
+            "timeout contacting inventory",
+        ),
+        checkout_doc(
+            "retry",
+            TS_BASE_MS + 42_000,
+            "checkout",
+            "timeout retrying inventory",
+        ),
+        checkout_doc(
+            "other-service",
+            TS_BASE_MS + 65_000,
+            "payments",
+            "timeout contacting the processor",
+        ),
+        checkout_doc(
+            "success",
+            TS_BASE_MS + 105_000,
+            "checkout",
+            "order completed",
+        ),
+        checkout_doc(
+            "at-end",
+            TS_BASE_MS + 179_999,
+            "checkout",
+            "timeout writing confirmation",
+        ),
+        checkout_doc(
+            "after-window",
+            TS_BASE_MS + 180_000,
+            "checkout",
+            "timeout after the window",
+        ),
+        checkout_doc(
+            "deleted-match",
+            TS_BASE_MS + 5_000,
+            "checkout",
+            "timeout deleted by the overwrite",
+        ),
+    ]
+}
+
+/// Three segments of the corpus with one matching decoy deleted, so every query path sees
+/// deleted docs across segments.
+async fn checkout_fixture() -> TsFixture {
+    let docs = checkout_docs();
+    let mut it = docs.into_iter();
+    let segs = vec![
+        it.by_ref().take(3).collect(),
+        it.by_ref().take(3).collect(),
+        it.collect(),
+    ];
+    TsFixture::build_segments(segs, &["deleted-match".to_string()]).await
+}
+
+/// The checkout corpus with enough filler docs in each segment to force a cold query to
+/// read blocks the open's suffix read did not cover. Fillers never match the Grafana query.
+async fn grafana_fixture() -> TsFixture {
+    let docs = checkout_docs();
+    let mut it = docs.into_iter();
+    let mut segs = vec![
+        it.by_ref().take(3).collect::<Vec<_>>(),
+        it.by_ref().take(3).collect::<Vec<_>>(),
+        it.collect::<Vec<_>>(),
+    ];
+    for (n, seg) in segs.iter_mut().enumerate() {
+        for i in 0..200 {
+            let id = format!("filler-{n}-{i}");
+            let body = (0..20)
+                .map(|j| format!("u{}", (n * 200 + i) * 20 + j))
+                .collect::<Vec<_>>()
+                .join(" ");
+            seg.push(Doc {
+                id: id.clone(),
+                title: "filler".to_string(),
+                body,
+                url: None,
+                fields: BTreeMap::from([("id".to_string(), Attr::Str(id))]),
+                timestamp: Some(TS_BASE_MS + (i as i64) * 50 + n as i64),
+            });
+        }
+    }
+    TsFixture::build_segments(
+        segs,
+        &[
+            "deleted-match".to_string(),
+            "filler-0-3".to_string(),
+            "filler-1-7".to_string(),
+        ],
+    )
+    .await
+}
+
+fn grafana_body(file: &str) -> Value {
+    let fixture: Value = serde_json::from_str(file).unwrap();
+    fixture["exchanges"][0]["request"]["body"]["ndjson"][1].clone()
+}
+
+fn grafana_hits(file: &str) -> Value {
+    let fixture: Value = serde_json::from_str(file).unwrap();
+    fixture["exchanges"][0]["response"]["body"]["responses"][0]["hits"].clone()
+}
+
+fn without_aggs(mut body: Value) -> Value {
+    body.as_object_mut().unwrap().remove("aggs");
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
+    let f = grafana_fixture().await;
+    let reader = open_ts(&f).await;
+    let explore = include_str!("../fixtures/grafana/explore-logs.json");
+    let full = grafana_body(explore);
+
+    // `aggs` is an explicit, named-for-now rejection before any read.
+    let before = counts_ts(&f);
+    let e = Request::parse(&full).unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    assert!(e.reason.contains("aggs"), "{e}");
+    assert!(
+        e.reason.contains("date histograms arrive with issue #25"),
+        "{e}"
+    );
+    assert_eq!(counts_ts(&f).since(&before).total_requests(), 0);
+
+    let body = without_aggs(full);
+    let request = Request::parse(&body).unwrap();
+    let (resp, cold) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert!((2..=3).contains(&cold.rounds()), "cold rounds: {cold:?}");
+    assert!(cold.requests(Kind::RangeGet) > 0 || cold.total_requests() > 0);
+    let v = serde_json::to_value(&resp).unwrap();
+    let mut expected = grafana_hits(explore);
+    for hit in expected["hits"].as_array_mut().unwrap() {
+        hit["_index"] = json!("idx");
+    }
+    assert_eq!(v["hits"], expected);
+    assert_eq!(ids(&resp), ["at-end", "retry", "at-start"]);
+    assert_eq!(resp.hits.max_score, None);
+    assert!(resp.hits.hits.iter().all(|h| h.score.is_none()));
+    assert_eq!(
+        resp.hits.hits[0].fields.as_ref().unwrap()["@timestamp"],
+        json!(["2026-12-20T12:02:59.999Z"])
+    );
+    assert_eq!(
+        resp.hits.hits[1].fields.as_ref().unwrap()["@timestamp"],
+        json!(["2026-12-20T12:00:42.000Z"])
+    );
+    assert_eq!(
+        resp.hits.hits[2].fields.as_ref().unwrap()["@timestamp"],
+        json!(["2026-12-20T12:00:00.000Z"])
+    );
+    assert_eq!(
+        resp.hits.hits[0].sort,
+        Some(vec![Some(TS_BASE_MS + 179_999)])
+    );
+    assert_eq!(
+        resp.hits.hits[1].sort,
+        Some(vec![Some(TS_BASE_MS + 42_000)])
+    );
+    assert_eq!(resp.hits.hits[2].sort, Some(vec![Some(TS_BASE_MS)]));
+
+    // Warm repeat reads nothing and returns the same hits.
+    let (again, warm) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert_eq!(again.hits, resp.hits);
+    assert_eq!(warm.total_requests(), 0, "warm repeat: {warm:?}");
+    assert_eq!(warm.rounds(), 0);
+
+    // Paging and size 0 over the same sorted request.
+    let page = run(
+        &reader,
+        json!({
+            "query": body["query"],
+            "sort": body["sort"],
+            "docvalue_fields": body["docvalue_fields"],
+            "fields": body["fields"],
+            "from": 1,
+            "size": 1,
+        }),
+    )
+    .await;
+    assert_eq!(ids(&page), ["retry"]);
+    assert_eq!(page.hits.total.value, 3);
+    let count_only = run(
+        &reader,
+        json!({
+            "query": body["query"],
+            "sort": body["sort"],
+            "size": 0,
+        }),
+    )
+    .await;
+    assert_eq!(count_only.hits.total.value, 3);
+    assert!(count_only.hits.hits.is_empty());
+    assert_eq!(count_only.hits.max_score, None);
+
+    // The count-panel fixture, minus its aggregation, answers with the same total and no hits.
+    let count_panel = include_str!("../fixtures/grafana/count-panel.json");
+    let cp_full = grafana_body(count_panel);
+    let e = Request::parse(&cp_full).unwrap_err();
+    assert_eq!(e.kind, "parsing_exception");
+    assert!(e.reason.contains("aggs"));
+    let cp = run(&reader, without_aggs(cp_full)).await;
+    assert_eq!(cp.hits.total.value, 3);
+    assert_eq!(cp.hits.max_score, None);
+    assert!(cp.hits.hits.is_empty());
+    assert_eq!(cp.to_count().count, 3);
+}
+
+async fn open_ts(f: &TsFixture) -> Reader {
+    Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap()
+}
+
+fn counts_ts(f: &TsFixture) -> Counts {
+    f.index.store().counters().snapshot()
+}
+
+/// Range bounds on the timestamp contract, including the exact #26 window and its neighbors.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_range_bounds_cover_the_window_and_its_neighbors() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let range = |spec: Value, sort: Option<&str>| {
+        let mut body = json!({
+            "query": {"range": {"@timestamp": spec}},
+            "size": 100,
+        });
+        if let Some(order) = sort {
+            body["sort"] = json!([{"@timestamp": {"order": order}}]);
+        }
+        body
+    };
+    // The #26 window: 1797768000000–1797768179999, exact bounds included.
+    for spec in [
+        json!({"format": "epoch_millis", "gte": TS_BASE_MS, "lte": TS_BASE_MS + 179_999}),
+        json!({"gte": TS_BASE_MS, "lte": TS_BASE_MS + 179_999}),
+        json!({"format": "epoch_millis", "gt": TS_BASE_MS - 1, "lt": TS_BASE_MS + 180_000}),
+    ] {
+        let got = run(&r, range(spec.clone(), Some("asc"))).await;
+        let got_ids = ids(&got);
+        // Timestamp ascending: at-start, retry, other-service, success, at-end.
+        let expected = ["at-start", "retry", "other-service", "success", "at-end"];
+        assert_eq!(got_ids, expected, "range {spec}");
+        let vals: Vec<i64> = got
+            .hits
+            .hits
+            .iter()
+            .map(|h| h.sort.clone().unwrap()[0].unwrap())
+            .collect();
+        assert!(vals.windows(2).all(|w| w[0] <= w[1]), "{vals:?}");
+    }
+    // Open/closed and neighbor boundaries.
+    let one = |spec: Value| {
+        let range = range(spec, Some("asc"));
+        let r = &r;
+        async move { ids(&run(r, range).await) }
+    };
+    assert_eq!(
+        one(json!({"gte": TS_BASE_MS, "lte": TS_BASE_MS})).await,
+        ["at-start"]
+    );
+    assert_eq!(one(json!({"gt": TS_BASE_MS})).await.len(), 5);
+    assert!(
+        !one(json!({"gt": TS_BASE_MS}))
+            .await
+            .contains(&"at-start".to_string())
+    );
+    assert_eq!(
+        one(json!({"lte": TS_BASE_MS})).await,
+        ["before-window", "at-start"]
+    );
+    assert_eq!(
+        one(json!({"gte": TS_BASE_MS + 179_999})).await,
+        ["at-end", "after-window"]
+    );
+    assert_eq!(
+        one(json!({"format": "epoch_millis", "gte": TS_BASE_MS + 180_000})).await,
+        ["after-window"]
+    );
+    assert_eq!(
+        one(json!({"format": "epoch_millis", "lte": TS_BASE_MS - 1_000})).await,
+        ["before-window"]
+    );
+    // A boost is accepted on the timestamp range too.
+    let boosted = run(
+        &r,
+        json!({"query": {"range": {"@timestamp": {"gte": TS_BASE_MS, "lte": TS_BASE_MS}, "boost": 2.0}}}),
+    )
+    .await;
+    assert_eq!(ids(&boosted), ["at-start"]);
+}
+
+/// Equal timestamps tie deterministically: sort value, then ascending DocAddress (segment
+/// ordinal, then segment-local doc id), regardless of asc or desc.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_sort_ties_follow_doc_address_ascending() {
+    const T: i64 = TS_BASE_MS + 5_000;
+    let mk = |id: &str, ts: i64| checkout_doc(id, ts, "checkout", "timeout tie");
+    // Two equal timestamps in each of two segments, plus low/high witnesses.
+    let seg0 = vec![
+        mk("a-dup1", T),
+        mk("a-dup0", T),
+        mk("a-low", TS_BASE_MS - 10),
+    ];
+    let seg1 = vec![
+        mk("b-dup1", T),
+        mk("b-dup0", T),
+        mk("b-high", TS_BASE_MS + 90_000),
+    ];
+    let f = TsFixture::build_segments(vec![seg0, seg1], &[]).await;
+    let r = open_ts(&f).await;
+
+    // Expected tie order in searcher segment order, which the view sorts by segment URL.
+    let mut ordered_segs: Vec<&common::Seg> = f.segs.iter().collect();
+    ordered_segs.sort_by(|a, b| a.file.file_path().cmp(b.file.file_path()));
+    let mut expected_ties = vec![];
+    for seg in &ordered_segs {
+        let mut docs: Vec<&Doc> = seg.docs.iter().filter(|d| d.timestamp == Some(T)).collect();
+        docs.sort_by_key(|d| seg.doc_ids[&d.id]);
+        expected_ties.extend(docs.into_iter().map(|d| d.id.clone()));
+    }
+    assert_eq!(expected_ties.len(), 4);
+
+    for order in ["asc", "desc"] {
+        let body = json!({
+            "query": {"match_all": {}},
+            "sort": [{"@timestamp": {"order": order}}],
+            "size": 100,
+        });
+        let resp = run(&r, body.clone()).await;
+        let tie_ids: Vec<String> = resp
+            .hits
+            .hits
+            .iter()
+            .filter(|h| h.sort == Some(vec![Some(T)]))
+            .map(|h| h.id.clone())
+            .collect();
+        assert_eq!(tie_ids, expected_ties, "order {order}");
+        let values: Vec<i64> = resp
+            .hits
+            .hits
+            .iter()
+            .map(|h| h.sort.clone().unwrap()[0].unwrap())
+            .collect();
+        let expected_values = if order == "asc" {
+            vec![TS_BASE_MS - 10, T, T, T, T, TS_BASE_MS + 90_000]
+        } else {
+            vec![TS_BASE_MS + 90_000, T, T, T, T, TS_BASE_MS - 10]
+        };
+        assert_eq!(values, expected_values, "order {order}");
+        // Deterministic per pinned snapshot on a repeat.
+        let again = run(&r, body).await;
+        assert_eq!(again.hits, resp.hits, "order {order} repeat");
+    }
+}
+
+/// `query_string` composes with the rest of the DSL and matches the native parser, including
+/// inside a bool filter and with query-time synonyms.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_string_matches_native_inside_filter_and_with_synonyms() {
+    let f = Fixture::build(&[250, 150], Some(19)).await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let cases = [
+        (
+            "body:checkout AND title:checkout",
+            "body:checkout AND title:checkout",
+        ),
+        ("w3 OR w7", "w3 OR w7"),
+        ("-w9 w3", "-w9 w3"),
+        (
+            "title:(w1 OR w2) AND body:w3",
+            "title:(w1 OR w2) AND body:w3",
+        ),
+        ("body:\"w1 w2\"", "body:\"w1 w2\""),
+        ("body:\"w1 w2\"~1", "body:\"w1 w2\"~1"),
+        ("body:\"w1 w\"*", "body:\"w1 w\"*"),
+        ("body:w3^2", "body:w3^2"),
+        ("body:IN [w1 w2]", "body:IN [w1 w2]"),
+        ("body:[w1 TO w5]", "body:[w1 TO w5]"),
+    ];
+    for (q, native) in cases {
+        let dsl = json!({"query_string": {"query": q, "analyze_wildcard": true}});
+        check_cold_dsl(&f, &reference, &dsl, Some(native), None, 10, q).await;
+    }
+    // Composed inside bool.filter as Grafana sends it.
+    let dsl = json!({"bool": {
+        "filter": [
+            {"query_string": {"query": "title:checkout AND body:timeout", "analyze_wildcard": true}}
+        ]
+    }});
+    let native = "title:checkout AND body:timeout";
+    check_cold_dsl(
+        &f,
+        &reference,
+        &dsl,
+        Some(native),
+        None,
+        10,
+        "filter query_string",
+    )
+    .await;
+    // The native parser's wildcard rejection surfaces unchanged.
+    let r = open(&f).await;
+    let e = r
+        .search_dsl(&req(
+            json!({"query": {"query_string": {"query": "body:w1*"}}}),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("single-word wildcard literal"), "{e}");
+
+    // Synonyms compose through the same parser: query_string finds the expanded documents
+    // and matches the native query exactly.
+    use spock::format::analysis::AnalyzerConfig;
+    use spock::format::synonyms::SynonymConfig;
+    use spock::writer::{Writer, WriterConfig};
+    let cfg = AnalyzerConfig::new("en_stem", "en_stem");
+    let syn_fixture = Fixture::build_with(&[2, 2], None, &cfg, |prefix, _| {
+        let id = |name: &str, body: &str| Doc {
+            id: name.to_string(),
+            title: String::new(),
+            body: body.to_string(),
+            url: None,
+            fields: BTreeMap::new(),
+            timestamp: None,
+        };
+        if prefix == "s0" {
+            vec![
+                id("s0-rs", "Running-shoes are light"),
+                id("s0-red", "red running shoes"),
+            ]
+        } else {
+            vec![
+                id("s1-redbig", "red running big shoes"),
+                id("s1-sn", "sneakers"),
+            ]
+        }
+    })
+    .await;
+    let synonyms = SynonymConfig::new().with_rule("sneakers", ["running shoes"]);
+    Writer::new(&syn_fixture.index, WriterConfig::default())
+        .set_synonyms(&synonyms)
+        .await
+        .unwrap();
+    let syn_reference =
+        Reference::with_analyzers(&syn_fixture.all_docs(), &syn_fixture.deleted, &cfg);
+    let schema = syn_reference.schema();
+    let body_sneakers: Box<dyn Query> = Box::new(DisjunctionMaxQuery::new(vec![
+        Box::new(TermQuery::new(
+            Term::from_field_text(schema.body, "sneaker"),
+            IndexRecordOption::WithFreqs,
+        )),
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(schema.body, "run")),
+            (1, Term::from_field_text(schema.body, "shoe")),
+        ])),
+    ]));
+    let body_phrase: Box<dyn Query> = Box::new(DisjunctionMaxQuery::new(vec![
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(schema.body, "red")),
+            (1, Term::from_field_text(schema.body, "sneaker")),
+        ])),
+        Box::new(PhraseQuery::new_with_offset(vec![
+            (0, Term::from_field_text(schema.body, "red")),
+            (1, Term::from_field_text(schema.body, "run")),
+            (2, Term::from_field_text(schema.body, "shoe")),
+        ])),
+    ]));
+    check_cold_dsl(
+        &syn_fixture,
+        &syn_reference,
+        &json!({"query_string": {"query": "body:sneakers"}}),
+        Some("body:sneakers"),
+        Some(body_sneakers.as_ref()),
+        10,
+        "query_string synonym sneakers",
+    )
+    .await;
+    check_cold_dsl(
+        &syn_fixture,
+        &syn_reference,
+        &json!({"query_string": {"query": "body:\"red sneakers\""}}),
+        Some("body:\"red sneakers\""),
+        Some(body_phrase.as_ref()),
+        10,
+        "query_string synonym phrase",
+    )
+    .await;
+    // A conjunction of an expanded term with a plain term matches the native reader.
+    let r = open(&syn_fixture).await;
+    for q in [
+        "body:sneakers AND body:light",
+        "body:sneakers OR title:blank",
+    ] {
+        let got = run(
+            &r,
+            json!({"query": {"query_string": {"query": q}}, "size": 100}),
+        )
+        .await;
+        let native = r.search(&SearchRequest::new(q, 100)).await.unwrap();
+        assert_eq!(got.hits.total.value, native.total, "{q}");
+        assert_same_ranking(&scored(&got), &native_scored(&native), 100, q);
+    }
+}
+
+/// Every new unsupported shape is a named 400 (or 501 for a timestamp range without the
+/// contract) and makes no store read; the existing unsupported-form test pattern is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_errors_fail_before_any_store_read() {
+    // Structural parse errors.
+    let parse_bad = [
+        json!({"sort": {}}),
+        json!({"sort": [{}]}),
+        json!({"sort": [{"@timestamp": "desc"}]}),
+        json!({"sort": [{"@timestamp": {"order": "sideways"}}]}),
+        json!({"sort": [{"@timestamp": {"unmapped_type": 1}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "extra": 1}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc"}, "title": {"order": "asc"}}]}),
+        json!({"docvalue_fields": "..."}),
+        json!({"docvalue_fields": [1]}),
+        json!({"fields": {}}),
+        json!({"fields": [{"field": "@timestamp"}]}),
+        json!({"fields": [{"field": "@timestamp", "format": "epoch_millis"}]}),
+        json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos", "x": 1}]}),
+        json!({"query": {"query_string": {"query": "x", "analyze_wildcard": "yes"}}}),
+        json!({"query": {"query_string": {"query": "x", "default_field": "title"}}}),
+        json!({"query": {"query_string": {"query": "x", "fields": ["title"]}}}),
+        json!({"query": {"query_string": {"analyze_wildcard": true}}}),
+        json!({"query": {"range": {"@timestamp": {"gte": 1, "format": "date_optional_time"}}}}),
+        json!({"query": {"range": {"@timestamp": {"gte": "2026-12-20"}}}}),
+        json!({"query": {"range": {"@timestamp": {"gte": "0", "format": "epoch_millis"}}}}),
+        json!({"query": {"range": {"title": {"gte": 1}}}}),
+    ];
+    for body in parse_bad {
+        let e = parse_err(body.clone());
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert_eq!(e.kind, "parsing_exception", "{body}: {e}");
+    }
+    for body in [json!({"aggs": {}}), json!({"aggregations": {}})] {
+        let e = parse_err(body.clone());
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert_eq!(e.kind, "parsing_exception");
+        assert!(
+            e.reason.contains("date histograms arrive with issue #25"),
+            "{e}"
+        );
+    }
+
+    // Timestamped index: field/contract rejections in translation before reads.
+    let ts = checkout_fixture().await;
+    let r = open_ts(&ts).await;
+    let before = counts_ts(&ts);
+    let translation_bad: Vec<(Value, u16, &str, &str)> = vec![
+        (
+            json!({"sort": [{"title": {"order": "desc"}}]}),
+            400,
+            "parsing_exception",
+            "title",
+        ),
+        (
+            json!({"sort": [{"@timestamp": {"order": "desc"}}, {"@timestamp": {"order": "asc"}}]}),
+            400,
+            "parsing_exception",
+            "single field",
+        ),
+        (
+            json!({"docvalue_fields": ["title"]}),
+            400,
+            "parsing_exception",
+            "title",
+        ),
+        (
+            json!({"fields": [{"field": "title", "format": "strict_date_optional_time_nanos"}]}),
+            400,
+            "parsing_exception",
+            "title",
+        ),
+        (
+            json!({"query": {"range": {"nope": {"gte": 1}}}}),
+            400,
+            "parsing_exception",
+            "nope",
+        ),
+        (
+            json!({"query": {"query_string": {"query": "title:check*"}}}),
+            400,
+            "illegal_argument_exception",
+            "wildcard",
+        ),
+        (
+            json!({"query": {"bool": {"filter": [{"query_string": {"query": "body:time*"}}]}}}),
+            400,
+            "illegal_argument_exception",
+            "wildcard",
+        ),
+    ];
+    for (body, status, kind, needle) in translation_bad {
+        let parsed = req(body.clone());
+        let e = r.search_dsl(&parsed).await.unwrap_err();
+        assert_eq!(e.status, status, "{body}: {e}");
+        assert_eq!(e.kind, kind, "{body}: {e}");
+        assert!(e.reason.contains(needle), "{body}: {e}");
+        assert!(
+            e.reason.contains(TS_FIELD) || needle == "wildcard",
+            "{body}: {e}"
+        );
+    }
+    let after = counts_ts(&ts).since(&before);
+    assert_eq!(
+        after.total_requests(),
+        0,
+        "timestamp errors read storage: {}",
+        describe_counts(&after)
+    );
+
+    // Uncontracted index: all three request keys are rejected outright, and a timestamp
+    // range keeps the unsupported-range error extended with the contract.
+    let plain = Fixture::build(&[20, 10], None).await;
+    let pr = open(&plain).await;
+    let before = counts(&plain);
+    for (body, needle) in [
+        (
+            json!({"query": {"range": {"@timestamp": {"gte": 1}}}}),
+            "timestamp contract",
+        ),
+        (
+            json!({"sort": [{"@timestamp": {"order": "desc"}}]}),
+            "timestamp contract",
+        ),
+        (json!({"sort": []}), "timestamp contract"),
+        (
+            json!({"docvalue_fields": ["@timestamp"]}),
+            "timestamp contract",
+        ),
+        (
+            json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}]}),
+            "timestamp contract",
+        ),
+    ] {
+        let parsed = req(body.clone());
+        let e = pr.search_dsl(&parsed).await.unwrap_err();
+        let want_status = if body.to_string().contains("range") {
+            501
+        } else {
+            400
+        };
+        assert_eq!(e.status, want_status, "{body}: {e}");
+        assert!(e.reason.contains(needle), "{body}: {e}");
+        assert!(
+            e.reason.contains(TS_FIELD) || e.reason.contains("spock.timestamp-field"),
+            "{body}: {e}"
+        );
+    }
+    let after = counts(&plain).since(&before);
+    assert_eq!(
+        after.total_requests(),
+        0,
+        "uncontracted errors read storage: {}",
+        describe_counts(&after)
+    );
+}
+
+/// A document without a timestamp sorts last in both directions and carries `sort: [null]`.
+/// This pins Tantivy's behavior empirically (`Order::Asc` and `Order::Desc` both put `None`
+/// after every `Some`, matching OpenSearch's default `missing: _last`).
+#[tokio::test(flavor = "multi_thread")]
+async fn sort_places_missing_timestamps_last_with_null_sort_value() {
+    let mut missing = checkout_doc("no-ts", 0, "checkout", "timeout missing timestamp");
+    missing.timestamp = None;
+    let f = TsFixture::build_segments(
+        vec![vec![
+            checkout_doc("early", TS_BASE_MS + 1_000, "checkout", "timeout early"),
+            missing,
+            checkout_doc("late", TS_BASE_MS + 2_000, "checkout", "timeout late"),
+        ]],
+        &[],
+    )
+    .await;
+    let r = open_ts(&f).await;
+    for (order, expected) in [
+        ("asc", ["early", "late", "no-ts"]),
+        ("desc", ["late", "early", "no-ts"]),
+    ] {
+        let resp = run(
+            &r,
+            json!({
+                "query": {"match_all": {}},
+                "sort": [{"@timestamp": {"order": order}}],
+                "docvalue_fields": ["@timestamp"],
+                "size": 10,
+            }),
+        )
+        .await;
+        assert_eq!(ids(&resp), expected, "order {order}");
+        let missing_hit = resp.hits.hits.last().unwrap();
+        assert_eq!(missing_hit.id, "no-ts");
+        assert_eq!(missing_hit.sort, Some(vec![None]), "order {order}");
+        let v = serde_json::to_value(&resp).unwrap();
+        assert_eq!(v["hits"]["hits"][2]["sort"], json!([null]), "order {order}");
+        assert!(
+            missing_hit
+                .source
+                .as_ref()
+                .unwrap()
+                .get("@timestamp")
+                .is_none()
+        );
+        assert_eq!(
+            missing_hit.fields.as_ref().unwrap().get("@timestamp"),
+            None,
+            "order {order}"
+        );
+    }
+}
+
+/// A directly constructed `Request` cannot bypass the timestamp bound check in translation.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_request_timestamp_bound_is_checked() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let range = |ms: i64| Request {
+        query: Clause::Range {
+            field: RangeField::Timestamp(TS_FIELD.to_string()),
+            lower: Some(RangeBound {
+                value: json!(ms),
+                inclusive: true,
+            }),
+            upper: None,
+            boost: None,
+        },
+        ..Request::default()
+    };
+    for ms in [9_223_372_036_855i64, i64::MAX] {
+        let e = r.search_dsl(&range(ms)).await.unwrap_err();
+        assert_eq!(e.status, 400, "{ms}: {e}");
+        assert_eq!(e.kind, "illegal_argument_exception", "{ms}: {e}");
+        assert!(e.reason.contains(TS_FIELD), "{ms}: {e}");
+        assert!(e.reason.contains("out of range"), "{ms}: {e}");
+    }
+    // The greatest representable value is accepted (and matches nothing in the fixture).
+    let ok = r.search_dsl(&range(9_223_372_036_854i64)).await.unwrap();
+    assert_eq!(ok.hits.total.value, 0);
 }

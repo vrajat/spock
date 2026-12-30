@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes;
-use crate::format::schema::ANALYZER_PROPERTY;
+use crate::format::schema::{ANALYZER_PROPERTY, TIMESTAMP_PROPERTY, TimestampConfig};
 use crate::maintainer::reach;
 use crate::table::snapshot::{LAST_BATCH_ID, live_segments_at};
 use crate::{Error, Result};
@@ -46,6 +46,8 @@ pub struct IndexInfo {
     pub url: String,
     /// The resolved analyzer configuration from `spock.analyzer`.
     pub analyzer: AnalyzerConfig,
+    /// The timestamp field named by `spock.timestamp-field`, if the contract is set.
+    pub timestamp_field: Option<String>,
     pub last_batch_id: Option<u64>,
     pub current_snapshot: Option<i64>,
     pub snapshots: Vec<SnapshotInfo>,
@@ -71,6 +73,12 @@ pub async fn info(index: &IndexRef) -> Result<IndexInfo> {
             Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
             other => other,
         })?;
+    let timestamp =
+        TimestampConfig::from_property(md.properties().get(TIMESTAMP_PROPERTY).map(String::as_str))
+            .map_err(|e| match e {
+                Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
+                other => other,
+            })?;
 
     let mut ordered: Vec<_> = md.snapshots().collect();
     ordered.sort_by_key(|s| s.sequence_number());
@@ -134,6 +142,7 @@ pub async fn info(index: &IndexRef) -> Result<IndexInfo> {
     Ok(IndexInfo {
         url: index.url(),
         analyzer,
+        timestamp_field: timestamp.field().map(str::to_string),
         last_batch_id: md
             .properties()
             .get(LAST_BATCH_ID)

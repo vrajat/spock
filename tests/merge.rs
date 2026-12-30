@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use common::{
-    Fixture, PROSE_QUERIES, QUERIES, Reference, assert_same_ranking, batch, prose_docs, scored,
-    stem_config, write_segment, write_segment_with,
+    Fixture, PROSE_QUERIES, QUERIES, Reference, TS_FIELD, assert_same_ranking, batch, new_index_ts,
+    new_index_with, prose_docs, scored, stem_config, ts_docs, write_segment, write_segment_with,
+    write_segment_with_timestamp,
 };
 use serde_json::{Value, json};
 use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::AnalyzerConfig;
+use spock::format::schema::{TIMESTAMP_PROPERTY, TimestampConfig};
 use spock::maintainer::{MergeConfig, Merger};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
@@ -485,6 +487,81 @@ async fn merge_rejects_segments_with_incompatible_analyzers() {
         .unwrap_err();
     assert!(
         matches!(&err, Error::Invalid(m) if m.contains("tokenizer") || m.contains("schema")),
+        "{err}"
+    );
+}
+
+/// Timestamped segments survive a merge and a reopen: the merged segment keeps the date fast
+/// field and every `_source` keeps its top-level epoch-millisecond timestamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamped_segments_merge_and_reopen_with_the_date_field() {
+    let dir = TempDir::new().unwrap();
+    let (catalog, index) = new_index_ts(&dir).await;
+    let timestamp = TimestampConfig::from_property(Some(TS_FIELD)).unwrap();
+    let legacy = AnalyzerConfig::legacy();
+    let docs1 = ts_docs("a", 40);
+    let docs2 = ts_docs("b", 25);
+    let seg1 = write_segment_with_timestamp(&index, docs1.clone(), &legacy, &timestamp).await;
+    let seg2 = write_segment_with_timestamp(&index, docs2.clone(), &legacy, &timestamp).await;
+    SnapshotBuilder::new(&catalog, &index)
+        .await
+        .unwrap()
+        .append(vec![seg1.file.clone(), seg2.file.clone()], &batch(1))
+        .await
+        .unwrap();
+
+    let report = Merger::new(&index, merge_config()).merge().await.unwrap();
+    assert_eq!(report.merged.len(), 2);
+    assert_eq!(report.live_docs, 65);
+
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let view = reader.view();
+    assert_eq!(view.segment_count(), 1);
+    assert_eq!(view.num_docs(), 65);
+    for (id, ms) in [
+        ("a-0", docs1[0].timestamp.unwrap()),
+        ("b-9", docs2[9].timestamp.unwrap()),
+    ] {
+        let hit = reader.get(id).await.unwrap().unwrap();
+        assert_eq!(hit.source[TS_FIELD], ms, "{id}");
+        assert!(
+            hit.source
+                .get("fields")
+                .and_then(|f| f.get(TS_FIELD))
+                .is_none(),
+            "{id}: duplicated in fields"
+        );
+    }
+    let refs: Vec<_> = docs1.iter().chain(&docs2).collect();
+    let reference = Reference::with_timestamp(&refs, &HashSet::new(), &timestamp);
+    assert_eq!(reference.schema().timestamp_name(), Some(TS_FIELD));
+    for q in ["w1", "w3 w7", "title:w2"] {
+        let got = reader.search(&SearchRequest::new(q, 10)).await.unwrap();
+        let (want, total) = reference.search(q, 1_000);
+        assert_eq!(got.total as usize, total, "{q}: total");
+        assert_same_ranking(&scored(&got), &want, 10, q);
+    }
+}
+
+/// A merge validates `spock.timestamp-field` like `spock.analyzer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_rejects_an_invalid_timestamp_property() {
+    let dir = TempDir::new().unwrap();
+    let (_catalog, index) = new_index_with(
+        &dir,
+        [
+            ("spock.analyzer".to_string(), "default-v1".to_string()),
+            (TIMESTAMP_PROPERTY.to_string(), "a.b".to_string()),
+        ]
+        .into(),
+    )
+    .await;
+    let err = Merger::new(&index, merge_config())
+        .merge()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m.contains(TIMESTAMP_PROPERTY)),
         "{err}"
     );
 }
