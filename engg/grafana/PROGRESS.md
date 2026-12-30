@@ -4,6 +4,14 @@ Entries are newest first. Each heading names the date, the kind of entry, and th
 
 Acceptance criteria are canonical on the forge (#22 parent; #23–#26 children); the pinned stack, traffic model, capture approach and routing decision live in [DESIGN.md](DESIGN.md).
 
+## 2026-12-30 wave 0 merged as 83cb42d: PR #27 closed, capture rig and fixtures on main
+
+The maintainer squash-merged [PR #27](https://git.alum.rkvv.in/RKVV/spock/pulls/27) as `83cb42d` ("Add the Grafana capture rig and traffic fixtures (#22, #23 first half) (#27)") after the final verdict in [comment 662](https://git.alum.rkvv.in/RKVV/spock/pulls/27#issuecomment-662): **ready to merge for the capture-rig scope**. The whole review trail: lead verdict comment 643 (no Critical, one Major and five nits, fixed in the same PR), the maintainer's rounds 654 → 657 (loopback ports; fresh-stable regeneration incl. the `top_queries` telemetry fix and the state-dependent seed DELETE), 655/658 → 660 (readiness made loud with migration-tolerant deadlines, sized from a measured 2:51 fresh-start migration), 662 → 665 (acknowledged). Local main fast-forwarded to `83cb42d`; the `grafana-capture` branch is deleted (squash-merged, tree verified identical); the PR watcher retired on its own when the PR left the open state. #23 stays open — this merge is its capture-and-routing first half; #24, #25 and #26 are untouched.
+
+The capture stack is still up (Docker Compose project `spock-grafana-capture`, loopback-only ports 19200/3300, `.state/plugins` holds the pinned datasource); it is not needed for wave 1 and can be brought down with `docker compose down` in `engg/grafana/stack`. Docker from sessions that predate the group addition needs `sg docker -c`.
+
+Next (wave 1, per DESIGN.md): #24 typed timestamps and the Grafana log-query surface in Spock, as engineer tasks against the pinned fixture bytes in `fixtures/grafana/` (epoch-millisecond `range` bounds, bounded Lucene `query_string` subset, timestamp `sort` with a deterministic tie rule, `docvalue_fields`/`fields` echo, and the `_msearch` envelope); #25 (date histograms) after it. A fresh PR with the same coordination flow.
+
 ## Plan (wave 0, #23 first half)
 
 Manager-executed: every task is environment-coupled stack work (multi-service bring-up, live capture, fixture sanitization); delegation would cost more than the work, and the fixtures depend on captures only this environment can produce. The one offline-deliverable piece — the capture sanitizer — went to an engineer (below). The Spock query work (#24, #25) and the plugin (#23 second half) will delegate to engineers per file ownership once the fixture bytes are pinned.
