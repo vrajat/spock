@@ -10,7 +10,7 @@
 //! regexp, wildcard, JSON ranges, JSON prefix) fail in translation with
 //! `Error::Unsupported` (HTTP 501), before any store read.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Bound;
 use std::time::Instant;
@@ -26,8 +26,9 @@ use tantivy::schema::{Field, IndexRecordOption, Term};
 
 use crate::format::schema::{Attr, MAX_TIMESTAMP_MS, TimestampConfig, date_time_from_millis};
 use crate::query::search::{
-    Filter, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS, ParserOptions, RangeWarm, SnapshotSearcher,
-    SortField, SortOrder, filter_term, planned_query, prefix_bounds,
+    DateHistogramPlan, Filter, HistogramFruit, MAX_BUCKETS, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS,
+    ParserOptions, RangeWarm, SnapshotSearcher, SortField, SortOrder, filter_term,
+    histogram_buckets, planned_query, prefix_bounds,
 };
 
 /// Default `size` of a `_search`.
@@ -398,9 +399,29 @@ pub struct FieldSpec {
     pub format: String,
 }
 
+/// The epoch-millisecond `min` and `max` of a `date_histogram`'s `extended_bounds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateHistogramBounds {
+    pub min: i64,
+    pub max: i64,
+}
+
+/// The one supported aggregation: a named `date_histogram` over the configured timestamp
+/// field with a fixed time-unit interval. The `name` is echoed verbatim under
+/// `aggregations`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateHistogramRequest {
+    pub name: String,
+    pub field: String,
+    /// Fixed interval in milliseconds (`N` followed by `s`, `m`, `h` or `d`).
+    pub interval_ms: i64,
+    pub min_doc_count: u64,
+    pub extended_bounds: Option<DateHistogramBounds>,
+}
+
 /// A `_search` request: `{"query", "from", "size", "_source", "sort", "docvalue_fields",
-/// "fields"}`. The three timestamp-contract keys are optional; `None` means absent (an empty
-/// array is present and is validated against the contract too).
+/// "fields", "aggs"/"aggregations"}`. The timestamp-contract keys are optional; `None` means
+/// absent (an empty array is present and is validated against the contract too).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub query: Clause,
@@ -411,6 +432,8 @@ pub struct Request {
     pub sort: Option<Vec<SortSpec>>,
     pub docvalue_fields: Option<Vec<String>>,
     pub fields: Option<Vec<FieldSpec>>,
+    /// The single `date_histogram` aggregation, under `aggs` or `aggregations`.
+    pub aggs: Option<DateHistogramRequest>,
 }
 
 impl Default for Request {
@@ -423,6 +446,7 @@ impl Default for Request {
             sort: None,
             docvalue_fields: None,
             fields: None,
+            aggs: None,
         }
     }
 }
@@ -456,9 +480,13 @@ impl Request {
                 "docvalue_fields" => req.docvalue_fields = Some(parse_docvalue_fields(val)?),
                 "fields" => req.fields = Some(parse_fields(val)?),
                 "aggs" | "aggregations" => {
-                    return Err(OsError::parsing(format!(
-                        "[{key}] aggregations are not supported yet: date histograms arrive with issue #25"
-                    )));
+                    if req.aggs.is_some() {
+                        return Err(OsError::parsing(format!(
+                            "[{key}] duplicates the request's aggregation; use either [aggs] or \
+                             [aggregations]"
+                        )));
+                    }
+                    req.aggs = Some(parse_aggs(key, val)?);
                 }
                 other => {
                     return Err(OsError::parsing(format!(
@@ -499,6 +527,7 @@ impl Request {
             sort: None,
             docvalue_fields: None,
             fields: None,
+            aggs: None,
         }
     }
 }
@@ -605,6 +634,291 @@ fn parse_fields(val: &Value) -> Parsed<Vec<FieldSpec>> {
         });
     }
     Ok(out)
+}
+
+/// Parses `aggs`/`aggregations`: exactly one named aggregation whose body is a single
+/// `date_histogram`. The name is arbitrary and echoed verbatim.
+fn parse_aggs(key: &str, val: &Value) -> Parsed<DateHistogramRequest> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| OsError::parsing(format!("[{key}] must be an object")))?;
+    match obj.len() {
+        0 => {
+            return Err(OsError::parsing(format!(
+                "[{key}] must name exactly one aggregation"
+            )));
+        }
+        1 => {}
+        n => {
+            return Err(OsError::parsing(format!(
+                "[{key}] supports exactly one named aggregation, got {n}"
+            )));
+        }
+    }
+    let (name, spec) = obj.iter().next().expect("one aggregation");
+    let spec = spec.as_object().ok_or_else(|| {
+        OsError::parsing(format!("[{key}] aggregation [{name}] must be an object"))
+    })?;
+    let mut it = spec.iter();
+    let (kind, body) = match (it.next(), it.next()) {
+        (Some((kind, body)), None) => (kind, body),
+        (None, _) => {
+            return Err(OsError::parsing(format!(
+                "[{key}] aggregation [{name}] must not be empty"
+            )));
+        }
+        _ => {
+            return Err(OsError::parsing(format!(
+                "[{key}] aggregation [{name}] supports one [date_histogram]; multiple or nested \
+                 aggregations are not supported"
+            )));
+        }
+    };
+    if kind != "date_histogram" {
+        return Err(OsError::parsing(format!(
+            "[{key}] aggregation [{name}] type [{kind}] is not supported; only [date_histogram] \
+             is supported"
+        )));
+    }
+    let body = body.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[date_histogram] on aggregation [{name}] must be an object"
+        ))
+    })?;
+    parse_date_histogram(name, body)
+}
+
+fn parse_date_histogram(name: &str, body: &Map<String, Value>) -> Parsed<DateHistogramRequest> {
+    if let Some(bad) = body
+        .keys()
+        .find(|k| matches!(k.as_str(), "calendar_interval" | "fixed_interval"))
+    {
+        let alternative = if bad == "calendar_interval" {
+            "calendar intervals are not supported"
+        } else {
+            "use [interval]"
+        };
+        return Err(OsError::parsing(format!(
+            "[date_histogram] on aggregation [{name}] does not support [{bad}]: {alternative}; \
+             use a fixed interval string (N followed by s, m, h or d) in [interval]"
+        )));
+    }
+    if let Some(bad) = body
+        .keys()
+        .find(|k| matches!(k.as_str(), "aggs" | "aggregations"))
+    {
+        return Err(OsError::parsing(format!(
+            "[date_histogram] on aggregation [{name}] does not support nested [{bad}] \
+             aggregations"
+        )));
+    }
+    check_keys(
+        "date_histogram",
+        body,
+        &[
+            "field",
+            "interval",
+            "min_doc_count",
+            "extended_bounds",
+            "format",
+        ],
+    )?;
+    let field = body.get("field").and_then(Value::as_str).ok_or_else(|| {
+        OsError::parsing(format!(
+            "[date_histogram] on aggregation [{name}] needs a string [field]"
+        ))
+    })?;
+    if field.is_empty() {
+        return Err(OsError::parsing(format!(
+            "[date_histogram] field on aggregation [{name}] must not be empty"
+        )));
+    }
+    let interval = body
+        .get("interval")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            OsError::parsing(format!(
+                "[date_histogram] on aggregation [{name}] needs a string [interval] such as \
+                 \"60s\" or \"1m\""
+            ))
+        })?;
+    let interval_ms = parse_fixed_interval(interval)?;
+    let min_doc_count = match body.get("min_doc_count") {
+        None => 0,
+        Some(v) => {
+            let n = non_negative("min_doc_count", v)?;
+            u64::try_from(n).map_err(|_| OsError::illegal("[min_doc_count] is too large"))?
+        }
+    };
+    match body.get("format") {
+        None => {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] on aggregation [{name}] needs format [epoch_millis]"
+            )));
+        }
+        Some(Value::String(f)) if f == "epoch_millis" => {}
+        Some(Value::String(f)) => {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] format [{f}] on aggregation [{name}] is not supported; only \
+                 [epoch_millis] is supported"
+            )));
+        }
+        Some(_) => {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] format on aggregation [{name}] must be the string \
+                 [epoch_millis]"
+            )));
+        }
+    }
+    let extended_bounds = match body.get("extended_bounds") {
+        None => None,
+        Some(v) => Some(parse_extended_bounds(name, v)?),
+    };
+    Ok(DateHistogramRequest {
+        name: name.to_string(),
+        field: field.to_string(),
+        interval_ms,
+        min_doc_count,
+        extended_bounds,
+    })
+}
+
+/// A fixed time-unit interval: a positive integer `N` followed by `s`, `m`, `h` or `d`
+/// (`1m` and `60s` are both 60,000 ms). Calendar and sub-second units are rejected by name.
+fn parse_fixed_interval(s: &str) -> Parsed<i64> {
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (digits, suffix) = s.split_at(split);
+    if suffix.is_empty() {
+        return Err(OsError::parsing(format!(
+            "[date_histogram] interval [{s}] is malformed; expected a positive integer followed \
+             by s, m, h or d (for example \"60s\" or \"1m\")"
+        )));
+    }
+    let suffix_lower = suffix.to_ascii_lowercase();
+    let multiplier: u64 = match suffix {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ if suffix == "M"
+            || matches!(
+                suffix_lower.as_str(),
+                "w" | "wk"
+                    | "week"
+                    | "weeks"
+                    | "month"
+                    | "months"
+                    | "quarter"
+                    | "quarters"
+                    | "y"
+                    | "year"
+                    | "years"
+            ) =>
+        {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] interval [{s}] is a calendar interval, which is not supported; \
+                 use a fixed time unit (a positive integer followed by s, m, h or d, for \
+                 example \"60s\" or \"1m\")"
+            )));
+        }
+        _ if matches!(
+            suffix_lower.as_str(),
+            "ms" | "millis"
+                | "milliseconds"
+                | "us"
+                | "micros"
+                | "microseconds"
+                | "ns"
+                | "nanos"
+                | "nanoseconds"
+        ) =>
+        {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] interval [{s}] is sub-second, which is not supported; the \
+                 smallest interval unit is s (1s = 1000 ms)"
+            )));
+        }
+        _ => {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] interval [{s}] is not supported; use a positive integer \
+                 followed by s, m, h or d (for example \"60s\" or \"1m\")"
+            )));
+        }
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(OsError::parsing(format!(
+            "[date_histogram] interval [{s}] is malformed; expected a positive integer followed \
+             by s, m, h or d (for example \"60s\" or \"1m\")"
+        )));
+    }
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| OsError::parsing(format!("[date_histogram] interval [{s}] is too large")))?;
+    if n == 0 {
+        return Err(OsError::parsing(format!(
+            "[date_histogram] interval [{s}] must be positive"
+        )));
+    }
+    let ms = n
+        .checked_mul(multiplier)
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or_else(|| OsError::parsing(format!("[date_histogram] interval [{s}] is too large")))?;
+    Ok(ms)
+}
+
+fn parse_extended_bounds(name: &str, val: &Value) -> Parsed<DateHistogramBounds> {
+    let obj = val.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[date_histogram] extended_bounds on aggregation [{name}] must be an object"
+        ))
+    })?;
+    check_keys("extended_bounds", obj, &["min", "max"])?;
+    let parse_one = |key: &str| -> Parsed<i64> {
+        let v = obj.get(key).ok_or_else(|| {
+            OsError::parsing(format!(
+                "[extended_bounds] on aggregation [{name}] needs both integer [min] and [max]"
+            ))
+        })?;
+        let ms = match v {
+            Value::Number(n) => match n.as_i64() {
+                Some(ms) => ms,
+                None if n.is_u64() => {
+                    return Err(OsError::illegal(format!(
+                        "[extended_bounds] {key} on aggregation [{name}] is out of range for a \
+                         64-bit epoch-millisecond integer"
+                    )));
+                }
+                None => {
+                    return Err(OsError::parsing(format!(
+                        "[extended_bounds] {key} on aggregation [{name}] must be an integer \
+                         epoch-millisecond value"
+                    )));
+                }
+            },
+            _ => {
+                return Err(OsError::parsing(format!(
+                    "[extended_bounds] {key} on aggregation [{name}] must be an integer \
+                     epoch-millisecond value"
+                )));
+            }
+        };
+        if date_time_from_millis(ms).is_none() {
+            return Err(OsError::illegal(format!(
+                "[extended_bounds] {key} on aggregation [{name}] is out of range for a Tantivy \
+                 DateTime: epoch-millisecond integer {ms} must be between -{MAX_TIMESTAMP_MS} \
+                 and {MAX_TIMESTAMP_MS}"
+            )));
+        }
+        Ok(ms)
+    };
+    let min = parse_one("min")?;
+    let max = parse_one("max")?;
+    if min > max {
+        return Err(OsError::illegal(format!(
+            "[extended_bounds] min [{min}] must not exceed max [{max}] on aggregation [{name}]"
+        )));
+    }
+    Ok(DateHistogramBounds { min, max })
 }
 
 fn non_negative(key: &str, v: &Value) -> Parsed<usize> {
@@ -2118,6 +2432,22 @@ pub struct Hits {
     pub hits: Vec<HitJson>,
 }
 
+/// One bucket of a `date_histogram` aggregation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bucket {
+    /// The bucket key formatted per the request's `format` (always `epoch_millis`).
+    pub key_as_string: String,
+    /// The bucket key as epoch milliseconds, grid-aligned to the interval.
+    pub key: i64,
+    pub doc_count: u64,
+}
+
+/// The result of one `date_histogram` aggregation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DateHistogramResult {
+    pub buckets: Vec<Bucket>,
+}
+
 /// The `_search` response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
@@ -2126,6 +2456,9 @@ pub struct Response {
     #[serde(rename = "_shards")]
     pub shards: Shards,
     pub hits: Hits,
+    /// Present when the request carried `aggs`/`aggregations`, keyed by the aggregation name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregations: Option<BTreeMap<String, DateHistogramResult>>,
 }
 
 /// The `_count` response.
@@ -2258,6 +2591,10 @@ fn resolve_request(
             add_echo("fields", &spec.field)?;
         }
     }
+    if let Some(agg) = &req.aggs {
+        check_contract("date_histogram", Some(&agg.field))?;
+        check_field("date_histogram", &agg.field)?;
+    }
     Ok(Resolved { sort, echo })
 }
 
@@ -2285,6 +2622,153 @@ fn format_rfc3339_millis(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
+/// Collects the tightest lower (max) and upper (min) epoch-millisecond timestamp range bounds
+/// from guaranteed `must` and `filter` clauses. Exclusive bounds are narrowed by one
+/// millisecond. `should` clauses are disjunctive options and `must_not` clauses are
+/// exclusions, so neither can narrow the inferred bounds.
+fn collect_timestamp_range_bounds(
+    clause: &Clause,
+    configured: &str,
+    lower: &mut Option<i64>,
+    upper: &mut Option<i64>,
+) {
+    match clause {
+        Clause::Bool(b) => {
+            for list in [&b.must, &b.filter] {
+                for c in list {
+                    collect_timestamp_range_bounds(c, configured, lower, upper);
+                }
+            }
+        }
+        Clause::Range {
+            field: RangeField::Timestamp(name),
+            lower: lo,
+            upper: up,
+            ..
+        } if name == configured => {
+            if let Some(b) = lo {
+                let min = b.value.as_i64().and_then(|ms| {
+                    if b.inclusive {
+                        Some(ms)
+                    } else {
+                        ms.checked_add(1)
+                    }
+                });
+                if let Some(min) = min {
+                    *lower = Some(match *lower {
+                        Some(cur) => cur.max(min),
+                        None => min,
+                    });
+                }
+            }
+            if let Some(b) = up {
+                let max = b.value.as_i64().and_then(|ms| {
+                    if b.inclusive {
+                        Some(ms)
+                    } else {
+                        ms.checked_sub(1)
+                    }
+                });
+                if let Some(max) = max {
+                    *upper = Some(match *upper {
+                        Some(cur) => cur.min(max),
+                        None => max,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves the aggregation's bucket grid against the index's timestamp contract and the
+/// query's time filter, before any store read. With `extended_bounds` the span is those
+/// bounds; without it, the span is the query's tightest timestamp range filter bounds. If
+/// neither gives both a lower and an upper bound the bucket count is unbounded, so the
+/// request is rejected with an explicit 400 asking for `extended_bounds` or a bounded range.
+/// The span is capped at [`MAX_BUCKETS`] grid buckets.
+fn resolve_histogram(req: &Request, configured: Option<&str>) -> Parsed<Option<DateHistogramPlan>> {
+    let Some(agg) = &req.aggs else {
+        return Ok(None);
+    };
+    let configured = configured.expect("aggregation contract validated before resolution");
+    if agg.interval_ms <= 0 {
+        return Err(OsError::illegal(format!(
+            "[date_histogram] on aggregation [{}] has invalid interval width [{}ms]: the \
+             interval must be positive",
+            agg.name, agg.interval_ms
+        )));
+    }
+    let (min_ms, max_ms) = match agg.extended_bounds {
+        Some(bounds) => {
+            // Re-validated for hand-constructed `Request`s whose bounds bypassed the parser,
+            // mirroring the direct-construction checks on timestamp range bounds.
+            for (label, ms) in [("min", bounds.min), ("max", bounds.max)] {
+                if date_time_from_millis(ms).is_none() {
+                    return Err(OsError::illegal(format!(
+                        "[extended_bounds] {label} on aggregation [{}] is out of range for a \
+                         Tantivy DateTime: epoch-millisecond integer {ms} must be between \
+                         -{MAX_TIMESTAMP_MS} and {MAX_TIMESTAMP_MS}",
+                        agg.name
+                    )));
+                }
+            }
+            if bounds.min > bounds.max {
+                return Err(OsError::illegal(format!(
+                    "[extended_bounds] min [{}] must not exceed max [{}] on aggregation [{}]",
+                    bounds.min, bounds.max, agg.name
+                )));
+            }
+            (bounds.min, bounds.max)
+        }
+        None => {
+            let (mut lower, mut upper) = (None, None);
+            collect_timestamp_range_bounds(&req.query, configured, &mut lower, &mut upper);
+            match (lower, upper) {
+                (Some(min), Some(max)) => (min, max),
+                _ => {
+                    return Err(OsError::parsing(format!(
+                        "[date_histogram] on field [{configured}] (aggregation [{}]) needs \
+                         extended_bounds or a timestamp range filter with both lower and upper \
+                         bounds to bound its buckets",
+                        agg.name
+                    )));
+                }
+            }
+        }
+    };
+    let interval = agg.interval_ms as i128;
+    let first = (min_ms as i128).div_euclid(interval) * interval;
+    let last = (max_ms as i128).div_euclid(interval) * interval;
+    let count: i128 = if last < first {
+        0
+    } else {
+        (last - first) / interval + 1
+    };
+    if count > MAX_BUCKETS as i128 {
+        return Err(OsError::illegal(format!(
+            "[date_histogram] on aggregation [{}] spans {count} buckets at interval \
+             [{}ms], more than the maximum of {MAX_BUCKETS}; use a wider interval or narrower \
+             extended_bounds",
+            agg.name, agg.interval_ms
+        )));
+    }
+    let min_key = i64::try_from(first).map_err(|_| {
+        OsError::illegal(format!(
+            "[date_histogram] bucket key {first} is out of range for aggregation [{}]",
+            agg.name
+        ))
+    })?;
+    Ok(Some(DateHistogramPlan {
+        name: agg.name.clone(),
+        field: configured.to_string(),
+        interval_ms: agg.interval_ms,
+        min_key,
+        bucket_count: count as usize,
+        min_doc_count: agg.min_doc_count,
+    }))
+}
+
 /// Runs `req` on one snapshot. The total is exact: the sync step counts every match while it
 /// collects the top `from + size`, so there is no separate count pass to run.
 pub(crate) async fn search(
@@ -2300,8 +2784,17 @@ pub(crate) async fn search(
     };
     let resolved = resolve_request(req, configured_name, configured_field)?;
     validate_timestamp_clauses(&req.query, configured_name)?;
-    let (total, max_score, hits) = match searcher {
-        None => (0, None, vec![]),
+    let histogram = resolve_histogram(req, configured_name)?;
+    let (total, max_score, hits, buckets) = match searcher {
+        None => {
+            let buckets = histogram
+                .as_ref()
+                .map(|plan| {
+                    histogram_buckets(plan, &HistogramFruit::default()).map_err(OsError::illegal)
+                })
+                .transpose()?;
+            (0, None, vec![], buckets)
+        }
         Some(s) => {
             let query = req.query.translate(s)?;
             let sorted = resolved.sort.is_some();
@@ -2312,9 +2805,20 @@ pub(crate) async fn search(
             };
             let k = req.from.saturating_add(req.size).max(1);
             let warmed = s
-                .warm_with(query, k, resolved.sort.clone(), &extra_fast)
+                .warm_with(
+                    query,
+                    k,
+                    resolved.sort.clone(),
+                    &extra_fast,
+                    histogram.clone(),
+                )
                 .await?;
             let collected = warmed.collect().await?;
+            let buckets = match collected.histogram() {
+                None => None,
+                Some(Ok(buckets)) => Some(buckets.to_vec()),
+                Some(Err(reason)) => return Err(OsError::illegal(reason)),
+            };
             // OpenSearch returns a null max_score when no hits are asked for, and a sorted
             // search has no score at all.
             let max = if req.size == 0 {
@@ -2357,9 +2861,23 @@ pub(crate) async fn search(
                     }
                 })
                 .collect();
-            (total, max, hits)
+            (total, max, hits, buckets)
         }
     };
+    let aggregations = req.aggs.as_ref().map(|agg| {
+        let buckets = buckets
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, doc_count)| Bucket {
+                key_as_string: key.to_string(),
+                key,
+                doc_count,
+            })
+            .collect();
+        let mut out = BTreeMap::new();
+        out.insert(agg.name.clone(), DateHistogramResult { buckets });
+        out
+    });
     Ok(Response {
         took: start.elapsed().as_millis() as u64,
         timed_out: false,
@@ -2372,5 +2890,6 @@ pub(crate) async fn search(
             max_score,
             hits,
         },
+        aggregations,
     })
 }

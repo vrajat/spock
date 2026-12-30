@@ -1,19 +1,23 @@
-//! Issue #24 task C: the Grafana request surface end to end through the HTTP server.
+//! Issues #24 and #25: the Grafana request surface end to end through the HTTP server.
 //!
 //! The pinned contract is `fixtures/grafana/`: each test reads the captured Grafana request
 //! body from its fixture (never a hand-copied JSON) and drives `POST /{index}/_search` on a
 //! server over a real `file://` namespace seeded with the seven-event #26 checkout corpus.
-//! `aggs` is #25's scope and must be an explicit named rejection meanwhile.
+//! The `_msearch` envelope is later scope: fixture bodies are sent as the inner `_search`
+//! request, and full bodies (including `aggs`) return the pinned hits and buckets.
 
 #![cfg(feature = "server")]
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::{TS_BASE_MS, TsFixture};
 use serde_json::{Value, json};
 use spock::catalog::{IndexRef, Namespace, Root};
 use spock::format::analysis::AnalyzerConfig;
-use spock::format::schema::TimestampConfig;
+use spock::format::schema::{Doc, TimestampConfig};
 use spock::format::synonyms::SynonymConfig;
 use spock::server::{ServerConfig, serve};
 use spock::writer::{Writer, WriterConfig};
@@ -86,7 +90,35 @@ fn fixture_pinned_hits(name: &str) -> Value {
     fixture(name)["exchanges"][0]["response"]["body"]["responses"][0]["hits"].clone()
 }
 
-/// A fixture body with its `aggs` block removed (aggregations are #25's scope).
+/// Expected `{"<name>": {"buckets": [...]}}` for the capture window's three one-minute keys.
+fn pinned_histogram(name: &str, counts: [u64; 3]) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert(
+        name.to_string(),
+        json!({
+            "buckets": [
+                {
+                    "key_as_string": "1797768000000",
+                    "key": 1_797_768_000_000i64,
+                    "doc_count": counts[0],
+                },
+                {
+                    "key_as_string": "1797768060000",
+                    "key": 1_797_768_060_000i64,
+                    "doc_count": counts[1],
+                },
+                {
+                    "key_as_string": "1797768120000",
+                    "key": 1_797_768_120_000i64,
+                    "doc_count": counts[2],
+                },
+            ]
+        }),
+    );
+    Value::Object(out)
+}
+
+/// A fixture body with its `aggs` block removed (the hits-only request shape).
 fn without_aggs(mut body: Value) -> Value {
     body.as_object_mut().unwrap().remove("aggs");
     body
@@ -327,8 +359,8 @@ async fn count_panel_fixture_minus_aggs_counts_three_and_returns_no_hits() {
     assert!(v.get("aggregations").is_none());
 }
 
-/// The `body:timeout` count panel counts the four in-window failures (the fixture's per-minute
-/// buckets 2, 1, 1; without #25's buckets Spock reports the exact total).
+/// The `body:timeout` count panel with its `aggs` block removed counts the four in-window
+/// failures with no aggregations.
 #[tokio::test]
 async fn body_timeout_count_panel_minus_aggs_counts_four() {
     let (_root, _batches, ns, _index) = checkout_root().await;
@@ -349,41 +381,101 @@ async fn body_timeout_count_panel_minus_aggs_counts_four() {
     assert_eq!(ids, ["at-end", "at-start", "other-service", "retry"]);
 }
 
-/// Leaving `aggs` in a fixture body is an explicit 400 `parsing_exception` naming issue #25,
-/// in the OpenSearch error shape.
+/// Count panel with its full pinned body (including `aggs`): 200, empty hits with exact
+/// total 3 and a null max score, and the fixture's three one-minute buckets byte for byte.
+/// Empty-bucket pin: the middle minute has no matches and is still emitted as 0 because
+/// `min_doc_count: 0` and `extended_bounds` span all three minutes.
 #[tokio::test]
-async fn aggs_in_the_fixture_body_is_an_explicit_400_naming_issue_25() {
+async fn count_panel_with_aggs_returns_the_pinned_201_buckets_including_the_empty_minute() {
     let (_root, _batches, ns, _index) = checkout_root().await;
     let server = Server::start(ns, config(Duration::from_secs(3600))).await;
-    for name in [
-        "explore-logs.json",
-        "count-panel.json",
-        "count-panel-body-timeout.json",
-    ] {
-        let body = fixture_request_body(name);
-        let (status, ctype, v) = server
-            .send("POST", &format!("/{INDEX}/_search"), Some(&body))
-            .await;
-        assert_eq!(status, 400, "{name}: {v}");
-        assert!(ctype.starts_with("application/json"), "{name}: {ctype}");
-        assert_eq!(v["status"], 400, "{name}: {v}");
-        let error = &v["error"];
-        assert_eq!(error["type"], "parsing_exception", "{name}: {v}");
-        assert_eq!(
-            error["root_cause"][0]["type"], "parsing_exception",
-            "{name}: {v}"
-        );
-        assert_eq!(
-            error["root_cause"][0]["reason"], error["reason"],
-            "{name}: {v}"
-        );
-        let reason = error["reason"].as_str().unwrap();
-        assert!(reason.contains("aggs"), "{name}: {reason}");
-        assert!(
-            reason.contains("date histograms arrive with issue #25"),
-            "{name}: {reason}"
-        );
-    }
+    let body = fixture_request_body("count-panel.json");
+    let expected = &fixture("count-panel.json")["exchanges"][0]["response"]["body"]["responses"][0];
+
+    let v = server.search(INDEX, body).await;
+    assert_eq!(v["hits"]["total"]["value"], 3, "{v}");
+    assert!(v["hits"]["max_score"].is_null(), "{v}");
+    assert_eq!(v["hits"]["hits"], json!([]), "{v}");
+    assert_eq!(v["hits"], expected["hits"], "{v}");
+    assert_eq!(v["aggregations"], expected["aggregations"], "{v}");
+    assert_eq!(
+        v["aggregations"]["2"]["buckets"],
+        json!([
+            {
+                "key_as_string": "1797768000000",
+                "key": 1_797_768_000_000i64,
+                "doc_count": 2,
+            },
+            {
+                "key_as_string": "1797768060000",
+                "key": 1_797_768_060_000i64,
+                "doc_count": 0,
+            },
+            {
+                "key_as_string": "1797768120000",
+                "key": 1_797_768_120_000i64,
+                "doc_count": 1,
+            },
+        ]),
+        "{v}"
+    );
+}
+
+/// The `body:timeout` count panel with its full pinned body: exact total 4, no hits, and the
+/// fixture's 2, 1, 1 buckets.
+#[tokio::test]
+async fn body_timeout_count_panel_with_aggs_returns_the_pinned_211_buckets() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let body = fixture_request_body("count-panel-body-timeout.json");
+    let expected = &fixture("count-panel-body-timeout.json")["exchanges"][0]["response"]["body"]["responses"]
+        [0];
+
+    let v = server.search(INDEX, body).await;
+    assert_eq!(v["hits"]["total"]["value"], 4, "{v}");
+    assert!(v["hits"]["max_score"].is_null(), "{v}");
+    assert_eq!(v["hits"]["hits"], json!([]), "{v}");
+    assert_eq!(v["hits"], expected["hits"], "{v}");
+    assert_eq!(v["aggregations"], expected["aggregations"], "{v}");
+    assert_eq!(
+        v["aggregations"]["2"]["buckets"],
+        json!([
+            {
+                "key_as_string": "1797768000000",
+                "key": 1_797_768_000_000i64,
+                "doc_count": 2,
+            },
+            {
+                "key_as_string": "1797768060000",
+                "key": 1_797_768_060_000i64,
+                "doc_count": 1,
+            },
+            {
+                "key_as_string": "1797768120000",
+                "key": 1_797_768_120_000i64,
+                "doc_count": 1,
+            },
+        ]),
+        "{v}"
+    );
+}
+
+/// Explore logs with its full pinned body returns the three captured hit rows unchanged and
+/// the pinned 2, 0, 1 buckets for aggregation `1` in the same response.
+#[tokio::test]
+async fn explore_logs_with_aggs_returns_the_pinned_hits_and_201_buckets() {
+    let (_root, _batches, ns, _index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let body = fixture_request_body("explore-logs.json");
+    let expected =
+        &fixture("explore-logs.json")["exchanges"][0]["response"]["body"]["responses"][0];
+
+    let v = server.search(INDEX, body).await;
+    assert_eq!(hit_ids(&v), ["at-end", "retry", "at-start"], "{v}");
+    assert_eq!(v["hits"], fixture_pinned_hits("explore-logs.json"), "{v}");
+    assert_eq!(v["hits"], expected["hits"], "{v}");
+    assert_eq!(v["aggregations"], expected["aggregations"], "{v}");
+    assert_eq!(v["aggregations"], pinned_histogram("1", [2, 0, 1]), "{v}");
 }
 
 /// A fixture request against an index without the timestamp contract names the contract: the
@@ -431,6 +523,7 @@ async fn fixture_requests_without_the_timestamp_contract_are_rejected_by_name() 
         json!({"sort": [{"@timestamp": {"order": "desc"}}]}),
         json!({"docvalue_fields": ["@timestamp"]}),
         json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}]}),
+        fixture_request_body("count-panel.json"),
     ] {
         let (status, _, v) = server
             .send("POST", "/plain-logs/_search", Some(&request))
@@ -486,6 +579,115 @@ async fn second_snapshot_replaces_rows_after_the_refresh_window() {
     for hit in hits {
         assert!(hit["_score"].is_null(), "{hit}");
     }
+}
+
+/// Deleted-docs pin: a second snapshot deletes `retry` (12:00:42, first minute) and adds
+/// `new-timeout` (12:01:30, middle minute). After the refresh window the same count-panel
+/// query sees only live docs: the first bucket drops 2 -> 1, the middle bucket fills 0 -> 1,
+/// and the last bucket stays 1, with all three buckets still emitted by `extended_bounds`.
+#[tokio::test]
+async fn second_snapshot_deleting_a_doc_updates_the_count_panel_buckets() {
+    let (_root, batches, ns, index) = checkout_root().await;
+    let server = Server::start(ns, config(Duration::from_millis(100))).await;
+    let body = fixture_request_body("count-panel.json");
+
+    let before = server.search(INDEX, body.clone()).await;
+    assert_eq!(before["hits"]["total"]["value"], 3, "{before}");
+    assert_eq!(
+        before["aggregations"],
+        pinned_histogram("2", [2, 0, 1]),
+        "{before}"
+    );
+
+    let change = concat!(
+        "{\"delete\":{\"_index\":\"checkout-logs\",\"_id\":\"retry\"}}\n",
+        "{\"index\":{\"_index\":\"checkout-logs\",\"_id\":\"new-timeout\"}}\n",
+        "{\"id\":\"new-timeout\",\"@timestamp\":1797768090000,",
+        "\"title\":\"checkout\",\"body\":\"timeout loading cart\"}\n"
+    );
+    load_bulk(&index, batches.path(), "count-change.ndjson", change, 2).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let after = server.search(INDEX, body).await;
+    assert_eq!(after["hits"]["total"]["value"], 3, "{after}");
+    assert!(after["hits"]["max_score"].is_null(), "{after}");
+    assert_eq!(after["hits"]["hits"], json!([]), "{after}");
+    assert_eq!(
+        after["aggregations"],
+        pinned_histogram("2", [1, 1, 1]),
+        "{after}"
+    );
+}
+
+/// A server over a [`TsFixture`]'s root and namespace, with the default long refresh.
+async fn ts_server(f: &TsFixture) -> Server {
+    let ns = root(f.dir.path()).namespace(f.index.namespace()).unwrap();
+    Server::start(ns, config(Duration::from_secs(3600))).await
+}
+
+/// A `checkout` document whose body matches the `body:timeout` query at `ms`.
+fn timeout_doc(id: &str, ms: i64) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: "checkout".to_string(),
+        body: format!("timeout {id}"),
+        url: None,
+        fields: Default::default(),
+        timestamp: Some(ms),
+    }
+}
+
+/// Aggregation independent of the returned hit page: twelve matching documents across two
+/// segments with `size: 2` still count all twelve in the buckets (5, 0, 7) while the hits
+/// carry only two rows; a larger page returns all twelve hits and the same buckets.
+#[tokio::test]
+async fn a_dozen_matches_count_every_match_when_size_returns_only_two_hits() {
+    let base = TS_BASE_MS;
+    let mut seg0: Vec<Doc> = (0..5)
+        .map(|i| timeout_doc(&format!("first-{i}"), base + i * 1_000))
+        .collect();
+    seg0.push(timeout_doc("last-0", base + 120_000));
+    let seg1: Vec<Doc> = (1..7)
+        .map(|i| timeout_doc(&format!("last-{i}"), base + 120_000 + i * 1_000))
+        .collect();
+    let f = TsFixture::build_segments(vec![seg0, seg1], &[]).await;
+    let server = ts_server(&f).await;
+
+    let mut body = fixture_request_body("count-panel.json");
+    body["size"] = json!(2);
+    let v = server.search(f.index.name(), body).await;
+    assert_eq!(v["hits"]["total"]["value"], 12, "{v}");
+    assert_eq!(v["hits"]["hits"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["aggregations"], pinned_histogram("2", [5, 0, 7]), "{v}");
+
+    let mut all = fixture_request_body("count-panel.json");
+    all["size"] = json!(12);
+    let full = server.search(f.index.name(), all).await;
+    assert_eq!(full["hits"]["hits"].as_array().unwrap().len(), 12, "{full}");
+    assert_eq!(full["aggregations"], v["aggregations"], "{full}");
+}
+
+/// Bucket-edge pin: an event exactly on a minute boundary belongs to the later bucket
+/// (`floor(ts / interval) * interval`), 1 ms earlier stays in the prior bucket, and an
+/// event exactly at the inclusive `max` lands in the last bucket.
+#[tokio::test]
+async fn bucket_edges_assign_minute_boundaries_and_the_inclusive_max_to_the_grid() {
+    let base = TS_BASE_MS;
+    let docs = vec![
+        timeout_doc("at-start", base),
+        timeout_doc("just-before-minute", base + 59_999),
+        timeout_doc("on-minute", base + 60_000),
+        timeout_doc("on-second-minute", base + 120_000),
+        timeout_doc("at-max", base + 179_999),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let server = ts_server(&f).await;
+
+    let body = fixture_request_body("count-panel.json");
+    let v = server.search(f.index.name(), body).await;
+    assert_eq!(v["hits"]["total"]["value"], 5, "{v}");
+    assert_eq!(v["hits"]["hits"], json!([]), "{v}");
+    assert_eq!(v["aggregations"], pinned_histogram("2", [2, 1, 2]), "{v}");
 }
 
 /// Empty indexes carry their metadata timestamp contract through the server's `View`, so the
@@ -569,4 +771,23 @@ async fn empty_indexes_validate_the_timestamp_contract_over_http() {
         assert_eq!(v["hits"]["total"]["value"], 0);
         assert_eq!(v["hits"]["hits"], json!([]));
     }
+
+    // The count-panel aggregation on an empty UNCONTRACTED index fails by name before any
+    // read; on an empty CONTRACTED index it returns the zero-filled extended_bounds span.
+    let count_panel = fixture_request_body("count-panel.json");
+    let (got, _, v) = server
+        .send("POST", "/plain-empty/_search", Some(&count_panel))
+        .await;
+    assert_eq!(got, 400, "{v}");
+    assert_eq!(v["status"], 400, "{v}");
+    assert_eq!(v["error"]["type"], "parsing_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("timestamp contract"), "{reason}");
+    assert!(reason.contains("spock.timestamp-field"), "{reason}");
+    assert!(reason.contains(TS_FIELD), "{reason}");
+
+    let v = server.search("timed-empty", count_panel).await;
+    assert_eq!(v["hits"]["total"]["value"], 0, "{v}");
+    assert_eq!(v["hits"]["hits"], json!([]), "{v}");
+    assert_eq!(v["aggregations"], pinned_histogram("2", [0, 0, 0]), "{v}");
 }

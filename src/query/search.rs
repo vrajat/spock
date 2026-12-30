@@ -12,7 +12,7 @@ use std::time::Instant;
 use futures::future::try_join_all;
 use roaring::RoaringTreemap;
 use serde_json::Value;
-use tantivy::collector::{Count, TopDocs};
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::columnar::Column;
 use tantivy::index::SegmentComponent;
 use tantivy::query::{
@@ -35,6 +35,15 @@ use crate::{Error, Result};
 
 /// Largest `k` a query may ask for (FR13).
 pub const MAX_K: usize = 1_000;
+
+/// Largest span of grid buckets one `date_histogram` aggregation may produce. Like
+/// [`MAX_K`] bounds the result window, this bounds the per-request bucket vector and work:
+/// Grafana panels stay well under a few thousand buckets, so 10,000 leaves ample headroom
+/// while keeping a hostile `extended_bounds` or `1s` interval from allocating an unbounded
+/// histogram. A request-derived span above this is rejected before any store read. Matches
+/// outside the requested span expand the final contiguous grid, which is cap-checked before
+/// expansion; the same limit bounds the collector's per-segment and merged fruit maps.
+pub const MAX_BUCKETS: usize = 10_000;
 
 /// Expansions of a phrase-prefix query per segment. Tantivy's `QueryParser` builds a
 /// `PhrasePrefixQuery` with its default `max_expansions` of 50 and exposes no parser setting
@@ -114,6 +123,221 @@ impl RangeWarm {
             positions,
         }
     }
+}
+
+/// The requested bucket grid of one `date_histogram` aggregation: fixed `interval_ms`
+/// buckets aligned to epoch multiples (`floor(ts / interval) * interval`), spanning
+/// `bucket_count` grid keys from `min_key` upward. The request span is validated against
+/// [`MAX_BUCKETS`] before execution; observed matches can expand the final contiguous grid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DateHistogramPlan {
+    /// The aggregation name, for error messages.
+    pub(crate) name: String,
+    /// The configured timestamp date fast field's name.
+    pub(crate) field: String,
+    /// Fixed bucket width in milliseconds (positive).
+    pub(crate) interval_ms: i64,
+    /// The first grid-aligned bucket key (`floor(bounds.min / interval) * interval`).
+    pub(crate) min_key: i64,
+    /// Number of grid buckets from `min_key` through the last key of `bounds.max`.
+    pub(crate) bucket_count: usize,
+    /// Buckets with fewer matches are omitted; empty buckets are emitted when this is 0.
+    pub(crate) min_doc_count: u64,
+}
+
+/// Raw per-key doc counts from the date fast column, before empty-bucket expansion.
+type HistogramCounts = BTreeMap<i64, u64>;
+
+/// One segment's or the merged histogram fruit. `counts` holds at most [`MAX_BUCKETS`]
+/// distinct keys; a new key past the cap sets `overflow` instead of growing the map. The
+/// observed key bounds are tracked even after overflow so the final span error can report
+/// the expanded bucket count.
+#[derive(Debug, Default)]
+pub(crate) struct HistogramFruit {
+    counts: HistogramCounts,
+    overflow: bool,
+    min_key: Option<i64>,
+    max_key: Option<i64>,
+}
+
+impl HistogramFruit {
+    fn observe(&mut self, key: i64, count: u64) {
+        self.min_key = Some(match self.min_key {
+            Some(cur) => cur.min(key),
+            None => key,
+        });
+        self.max_key = Some(match self.max_key {
+            Some(cur) => cur.max(key),
+            None => key,
+        });
+        if let Some(cur) = self.counts.get_mut(&key) {
+            *cur += count;
+        } else if self.counts.len() < MAX_BUCKETS {
+            self.counts.insert(key, count);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn absorb(&mut self, other: HistogramFruit) {
+        self.overflow |= other.overflow;
+        if let Some(min) = other.min_key {
+            self.min_key = Some(match self.min_key {
+                Some(cur) => cur.min(min),
+                None => min,
+            });
+        }
+        if let Some(max) = other.max_key {
+            self.max_key = Some(match self.max_key {
+                Some(cur) => cur.max(max),
+                None => max,
+            });
+        }
+        for (key, count) in other.counts {
+            if let Some(cur) = self.counts.get_mut(&key) {
+                *cur += count;
+            } else if self.counts.len() < MAX_BUCKETS {
+                self.counts.insert(key, count);
+            } else {
+                self.overflow = true;
+            }
+        }
+    }
+}
+
+/// `(total matches, sorted top docs, histogram fruit)` from one search pass.
+type SortedAggFruit = (usize, Vec<(Option<DateTime>, DocAddress)>, HistogramFruit);
+/// `(total matches, scored top docs, histogram fruit)` from one search pass.
+type ScoredAggFruit = (usize, Vec<(Score, DocAddress)>, HistogramFruit);
+
+/// Collects per-bucket doc counts over the date fast column. Every matching live doc of the
+/// query (deletes applied by Tantivy's segment DocSet) is counted; no term dictionary or
+/// stored field is touched. The `.fast` file was warmed asynchronously before the sync step,
+/// so this collector performs zero store reads. The fruit's key map is bounded to
+/// [`MAX_BUCKETS`] per segment and when merging segments.
+struct DateHistogramCollector {
+    plan: DateHistogramPlan,
+}
+
+struct SegmentDateHistogramCollector {
+    interval_ms: i64,
+    column: Column<DateTime>,
+    fruit: HistogramFruit,
+}
+
+impl Collector for DateHistogramCollector {
+    type Fruit = HistogramFruit;
+    type Child = SegmentDateHistogramCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: u32,
+        segment: &tantivy::SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let column = segment.fast_fields().date(&self.plan.field)?;
+        Ok(SegmentDateHistogramCollector {
+            interval_ms: self.plan.interval_ms,
+            column,
+            fruit: HistogramFruit::default(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let mut total = HistogramFruit::default();
+        for fruit in segment_fruits {
+            total.absorb(fruit);
+        }
+        Ok(total)
+    }
+}
+
+impl SegmentCollector for SegmentDateHistogramCollector {
+    type Fruit = HistogramFruit;
+
+    fn collect(&mut self, doc: tantivy::DocId, _score: Score) {
+        let Some(value) = self.column.first(doc) else {
+            return;
+        };
+        let ts = value.into_timestamp_millis();
+        let key = ts.div_euclid(self.interval_ms) * self.interval_ms;
+        self.fruit.observe(key, 1);
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.fruit
+    }
+}
+
+fn histogram_cap_error(plan: &DateHistogramPlan, count: i128) -> String {
+    format!(
+        "[date_histogram] on aggregation [{}] spans {count} buckets at interval [{}ms], more \
+         than the maximum of {MAX_BUCKETS}; use a wider interval or narrower extended_bounds",
+        plan.name, plan.interval_ms
+    )
+}
+
+/// Expands the collected fruit into ascending `(key, doc_count)` buckets over a contiguous
+/// grid from `min(requested_min_key, first_observed_key)` through
+/// `max(requested_max_key, last_observed_key)`: every grid bucket is emitted (zero-filled
+/// when `min_doc_count` is 0), observed counts are merged in, and `min_doc_count` filtering
+/// is applied last. The expanded span is cap-checked against [`MAX_BUCKETS`] before any
+/// expansion, including when the collector overflowed its bounded intermediate map.
+pub(crate) fn histogram_buckets(
+    plan: &DateHistogramPlan,
+    fruit: &HistogramFruit,
+) -> std::result::Result<Vec<(i64, u64)>, String> {
+    let interval = plan.interval_ms as i128;
+    let mut min_key = if plan.bucket_count > 0 {
+        Some(plan.min_key as i128)
+    } else {
+        None
+    };
+    let mut max_key = if plan.bucket_count > 0 {
+        Some(plan.min_key as i128 + (plan.bucket_count as i128 - 1) * interval)
+    } else {
+        None
+    };
+    if let Some(min) = fruit.min_key {
+        min_key = Some(min_key.map_or(min as i128, |cur| cur.min(min as i128)));
+    }
+    if let Some(max) = fruit.max_key {
+        max_key = Some(max_key.map_or(max as i128, |cur| cur.max(max as i128)));
+    }
+    let Some(min_key) = min_key else {
+        return Ok(Vec::new());
+    };
+    let max_key = max_key.expect("a minimum key always has a matching maximum");
+    let count = (max_key - min_key) / interval + 1;
+    if fruit.overflow || count > MAX_BUCKETS as i128 {
+        return Err(histogram_cap_error(
+            plan,
+            count.max(MAX_BUCKETS as i128 + 1),
+        ));
+    }
+    let mut out: BTreeMap<i64, u64> = BTreeMap::new();
+    if plan.min_doc_count == 0 {
+        for i in 0..count {
+            let key = min_key + i * interval;
+            let key = i64::try_from(key).map_err(|_| {
+                format!(
+                    "[date_histogram] on aggregation [{}] has an out-of-range bucket key {key}",
+                    plan.name
+                )
+            })?;
+            out.insert(key, 0);
+        }
+    }
+    for (&key, &count) in &fruit.counts {
+        if count > 0 {
+            *out.entry(key).or_insert(0) += count;
+        }
+    }
+    out.retain(|_, count| *count >= plan.min_doc_count);
+    Ok(out.into_iter().collect())
 }
 
 /// Wraps `inner` with the dictionary expansions `ranges` and the fast fields whose whole
@@ -320,6 +544,9 @@ pub struct Collected {
     /// Whether the hits are ordered by the timestamp fast field rather than by score.
     sorted: bool,
     top: Vec<CollectedDoc>,
+    /// Ascending `(key, doc_count)` buckets when a date histogram was requested, or the cap
+    /// error when observed matches expanded the final grid past [`MAX_BUCKETS`].
+    histogram: Option<std::result::Result<Vec<(i64, u64)>, String>>,
 }
 
 impl Collected {
@@ -330,6 +557,14 @@ impl Collected {
         }
         self.top.first().map(|doc| doc.score)
     }
+
+    /// The date histogram's ascending `(bucket_key, doc_count)` buckets, or the cap error.
+    pub(crate) fn histogram(&self) -> Option<std::result::Result<&[(i64, u64)], &str>> {
+        self.histogram.as_ref().map(|result| match result {
+            Ok(buckets) => Ok(buckets.as_slice()),
+            Err(reason) => Err(reason.as_str()),
+        })
+    }
 }
 
 /// A query whose terms and fast fields are warmed: its synchronous step reads nothing.
@@ -338,6 +573,7 @@ pub struct Warmed {
     query: Arc<dyn Query>,
     k: usize,
     sort: Option<SortField>,
+    histogram: Option<DateHistogramPlan>,
 }
 
 /// One loaded hit with the optional sort key and its document address.
@@ -980,17 +1216,19 @@ impl SnapshotSearcher {
     /// same whole-region policy as fieldnorms in the hotcache, and the async read fills every
     /// block the synchronous columnar reader will later open.
     pub async fn warm(&self, query: Box<dyn Query>, k: usize) -> Result<Warmed> {
-        self.warm_with(query, k, None, &[]).await
+        self.warm_with(query, k, None, &[], None).await
     }
 
-    /// [`SnapshotSearcher::warm`] for a search with an explicit sort and extra fast fields
-    /// (the docvalue echo) that must be warmed before hits are built.
+    /// [`SnapshotSearcher::warm`] for a search with an explicit sort, extra fast fields (the
+    /// docvalue echo) and an optional date histogram plan, whose timestamp fast column must be
+    /// warmed before hits or buckets are built.
     pub(crate) async fn warm_with(
         &self,
         query: Box<dyn Query>,
         k: usize,
         sort: Option<SortField>,
         extra_fast_fields: &[Field],
+        histogram: Option<DateHistogramPlan>,
     ) -> Result<Warmed> {
         let mut wanted: BTreeMap<Term, bool> = BTreeMap::new();
         query.query_terms(&mut |term, positions| {
@@ -1003,6 +1241,11 @@ impl SnapshotSearcher {
         fast_fields.extend_from_slice(extra_fast_fields);
         if let Some(sort) = &sort {
             fast_fields.push(sort.field);
+        }
+        if histogram.is_some()
+            && let Some(field) = self.fields.timestamp_field()
+        {
+            fast_fields.push(field);
         }
         let fast_fields: Vec<Field> = fast_fields
             .into_iter()
@@ -1116,6 +1359,7 @@ impl SnapshotSearcher {
             query: Arc::from(query),
             k,
             sort,
+            histogram,
         })
     }
 
@@ -1327,6 +1571,7 @@ impl Warmed {
     pub async fn collect(&self) -> Result<Collected> {
         let (searcher, query, k) = (self.searcher.searcher.clone(), self.query.clone(), self.k);
         let sort = self.sort.clone();
+        let histogram = self.histogram.clone();
         let collected = crate::storage::spawn_blocking(move || -> Result<Collected> {
             match sort {
                 Some(sort) => {
@@ -1336,39 +1581,87 @@ impl Warmed {
                     };
                     let top_collector = TopDocs::with_limit(k)
                         .order_by_fast_field::<DateTime>(sort.name.clone(), order);
-                    let (total, top): (usize, Vec<(Option<DateTime>, DocAddress)>) =
-                        searcher.search(&*query, &(Count, top_collector))?;
-                    let top = top
-                        .into_iter()
-                        .map(|(value, addr)| CollectedDoc {
-                            score: 0.0,
-                            sort_value: value.map(DateTime::into_timestamp_millis),
-                            addr,
-                        })
-                        .collect();
-                    Ok(Collected {
-                        total: total as u64,
-                        sorted: true,
-                        top,
-                    })
+                    match histogram {
+                        Some(plan) => {
+                            let collector = DateHistogramCollector { plan: plan.clone() };
+                            let (total, top, counts): SortedAggFruit =
+                                searcher.search(&*query, &(Count, top_collector, collector))?;
+                            let top = top
+                                .into_iter()
+                                .map(|(value, addr)| CollectedDoc {
+                                    score: 0.0,
+                                    sort_value: value.map(DateTime::into_timestamp_millis),
+                                    addr,
+                                })
+                                .collect();
+                            Ok(Collected {
+                                total: total as u64,
+                                sorted: true,
+                                top,
+                                histogram: Some(histogram_buckets(&plan, &counts)),
+                            })
+                        }
+                        None => {
+                            let (total, top): (usize, Vec<(Option<DateTime>, DocAddress)>) =
+                                searcher.search(&*query, &(Count, top_collector))?;
+                            let top = top
+                                .into_iter()
+                                .map(|(value, addr)| CollectedDoc {
+                                    score: 0.0,
+                                    sort_value: value.map(DateTime::into_timestamp_millis),
+                                    addr,
+                                })
+                                .collect();
+                            Ok(Collected {
+                                total: total as u64,
+                                sorted: true,
+                                top,
+                                histogram: None,
+                            })
+                        }
+                    }
                 }
-                None => {
-                    let (total, top): (usize, Vec<(Score, DocAddress)>) = searcher
-                        .search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))?;
-                    let top = top
-                        .into_iter()
-                        .map(|(score, addr)| CollectedDoc {
-                            score,
-                            sort_value: None,
-                            addr,
+                None => match histogram {
+                    Some(plan) => {
+                        let collector = DateHistogramCollector { plan: plan.clone() };
+                        let (total, top, counts): ScoredAggFruit = searcher.search(
+                            &*query,
+                            &(Count, TopDocs::with_limit(k).order_by_score(), collector),
+                        )?;
+                        let top = top
+                            .into_iter()
+                            .map(|(score, addr)| CollectedDoc {
+                                score,
+                                sort_value: None,
+                                addr,
+                            })
+                            .collect();
+                        Ok(Collected {
+                            total: total as u64,
+                            sorted: false,
+                            top,
+                            histogram: Some(histogram_buckets(&plan, &counts)),
                         })
-                        .collect();
-                    Ok(Collected {
-                        total: total as u64,
-                        sorted: false,
-                        top,
-                    })
-                }
+                    }
+                    None => {
+                        let (total, top): (usize, Vec<(Score, DocAddress)>) = searcher
+                            .search(&*query, &(Count, TopDocs::with_limit(k).order_by_score()))?;
+                        let top = top
+                            .into_iter()
+                            .map(|(score, addr)| CollectedDoc {
+                                score,
+                                sort_value: None,
+                                addr,
+                            })
+                            .collect();
+                        Ok(Collected {
+                            total: total as u64,
+                            sorted: false,
+                            top,
+                            histogram: None,
+                        })
+                    }
+                },
             }
         })
         .await
@@ -1405,6 +1698,7 @@ impl Warmed {
                         total,
                         sorted: true,
                         top,
+                        histogram: None,
                     })
                 }
                 None => {
@@ -1423,6 +1717,7 @@ impl Warmed {
                         total,
                         sorted: false,
                         top,
+                        histogram: None,
                     })
                 }
             }
@@ -1539,4 +1834,43 @@ pub(crate) fn filter_term(fields: &SpockSchema, f: &Filter) -> Result<Term> {
         },
     }
     Ok(term)
+}
+
+#[cfg(test)]
+mod histogram_bound_tests {
+    use super::*;
+
+    /// Segment and merge fruits stop inserting distinct keys at `MAX_BUCKETS`, still track
+    /// the observed key bounds, and flag overflow.
+    #[test]
+    fn histogram_fruit_and_merge_bound_distinct_keys() {
+        let mut segment = HistogramFruit::default();
+        for i in 0..(MAX_BUCKETS + 5) as i64 {
+            segment.observe(i, 1);
+        }
+        assert_eq!(segment.counts.len(), MAX_BUCKETS);
+        assert!(segment.overflow);
+        assert_eq!(segment.min_key, Some(0));
+        assert_eq!(segment.max_key, Some((MAX_BUCKETS + 4) as i64));
+
+        let mut overlap = HistogramFruit::default();
+        for i in (MAX_BUCKETS / 2) as i64..MAX_BUCKETS as i64 {
+            overlap.observe(i, 1);
+        }
+        assert_eq!(overlap.counts.len(), MAX_BUCKETS / 2);
+        assert!(!overlap.overflow);
+
+        let mut merged = HistogramFruit::default();
+        merged.absorb(segment);
+        merged.absorb(overlap);
+        assert_eq!(merged.counts.len(), MAX_BUCKETS);
+        assert!(merged.overflow);
+
+        let mut extra = HistogramFruit::default();
+        extra.observe(-1, 1);
+        merged.absorb(extra);
+        assert_eq!(merged.counts.len(), MAX_BUCKETS);
+        assert!(merged.overflow);
+        assert_eq!(merged.min_key, Some(-1));
+    }
 }

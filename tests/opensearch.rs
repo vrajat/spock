@@ -10,14 +10,15 @@ use std::ops::Bound;
 use common::cli::{Cli, exit_code, fixture, stderr};
 use common::{
     Fixture, QUERIES, Reference, TS_BASE_MS, TS_FIELD, TsFixture, assert_same_ranking, batch,
-    prose_docs, scored as native_scored, stem_config, write_segment,
+    new_index_ts, prose_docs, scored as native_scored, stem_config, write_segment,
 };
 use serde_json::{Value, json};
 use spock::format::schema::{Attr, Doc, SpockSchema};
 use spock::query::opensearch::{
-    Clause, CountResponse, OsError, RangeBound, RangeField, Request, Response,
+    Clause, CountResponse, DateHistogramBounds, DateHistogramRequest, OsError, RangeBound,
+    RangeField, Request, Response,
 };
-use spock::query::search::SearchRequest;
+use spock::query::search::{MAX_BUCKETS, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind};
 use spock::table::snapshot::SnapshotBuilder;
@@ -2161,9 +2162,98 @@ fn grafana_hits(file: &str) -> Value {
     fixture["exchanges"][0]["response"]["body"]["responses"][0]["hits"].clone()
 }
 
-fn without_aggs(mut body: Value) -> Value {
-    body.as_object_mut().unwrap().remove("aggs");
-    body
+fn aggs_one(id: &str, spec: Value) -> Value {
+    let mut aggs = serde_json::Map::new();
+    aggs.insert(id.to_string(), spec);
+    json!({"aggs": Value::Object(aggs), "size": 0})
+}
+
+fn date_histogram_spec(overrides: &[(&str, Value)]) -> Value {
+    let mut dh = serde_json::Map::new();
+    dh.insert("field".to_string(), json!("@timestamp"));
+    dh.insert("interval".to_string(), json!("60s"));
+    dh.insert("min_doc_count".to_string(), json!(0));
+    dh.insert(
+        "extended_bounds".to_string(),
+        json!({"min": TS_BASE_MS, "max": TS_BASE_MS + 179_999}),
+    );
+    dh.insert("format".to_string(), json!("epoch_millis"));
+    for (key, value) in overrides {
+        if value.is_null() {
+            dh.remove(*key);
+        } else {
+            dh.insert((*key).to_string(), value.clone());
+        }
+    }
+    let mut spec = serde_json::Map::new();
+    spec.insert("date_histogram".to_string(), Value::Object(dh));
+    Value::Object(spec)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn histogram_request(
+    id: &str,
+    interval: &str,
+    min_doc_count: u64,
+    extended_bounds: Option<(i64, i64)>,
+    range: (i64, i64),
+    query: &str,
+    size: usize,
+) -> Value {
+    let mut dh = json!({
+        "field": "@timestamp",
+        "interval": interval,
+        "min_doc_count": min_doc_count,
+        "format": "epoch_millis",
+    });
+    if let Some((min, max)) = extended_bounds {
+        dh["extended_bounds"] = json!({"min": min, "max": max});
+    }
+    let mut aggs = serde_json::Map::new();
+    aggs.insert(id.to_string(), json!({"date_histogram": dh}));
+    json!({
+        "aggs": Value::Object(aggs),
+        "query": {"bool": {"filter": [
+            {"range": {"@timestamp": {
+                "format": "epoch_millis", "gte": range.0, "lte": range.1
+            }}},
+            {"query_string": {"analyze_wildcard": true, "query": query}}
+        ]}},
+        "size": size,
+    })
+}
+
+fn pinned_buckets(id: &str, counts: [u64; 3]) -> Value {
+    let buckets = json!([
+        {
+            "key_as_string": "1797768000000",
+            "key": 1_797_768_000_000i64,
+            "doc_count": counts[0],
+        },
+        {
+            "key_as_string": "1797768060000",
+            "key": 1_797_768_060_000i64,
+            "doc_count": counts[1],
+        },
+        {
+            "key_as_string": "1797768120000",
+            "key": 1_797_768_120_000i64,
+            "doc_count": counts[2],
+        },
+    ]);
+    let mut inner = serde_json::Map::new();
+    inner.insert("buckets".to_string(), buckets);
+    let mut outer = serde_json::Map::new();
+    outer.insert(id.to_string(), Value::Object(inner));
+    Value::Object(outer)
+}
+
+fn pinned_buckets_201(id: &str) -> Value {
+    pinned_buckets(id, [2, 0, 1])
+}
+
+fn pinned_buckets_211(id: &str) -> Value {
+    pinned_buckets(id, [2, 1, 1])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2172,21 +2262,7 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     let reader = open_ts(&f).await;
     let explore = include_str!("../fixtures/grafana/explore-logs.json");
     let full = grafana_body(explore);
-
-    // `aggs` is an explicit, named-for-now rejection before any read.
-    let before = counts_ts(&f);
-    let e = Request::parse(&full).unwrap_err();
-    assert_eq!(e.status, 400, "{e}");
-    assert_eq!(e.kind, "parsing_exception", "{e}");
-    assert!(e.reason.contains("aggs"), "{e}");
-    assert!(
-        e.reason.contains("date histograms arrive with issue #25"),
-        "{e}"
-    );
-    assert_eq!(counts_ts(&f).since(&before).total_requests(), 0);
-
-    let body = without_aggs(full);
-    let request = Request::parse(&body).unwrap();
+    let request = Request::parse(&full).unwrap();
     let (resp, cold) = reader.search_dsl_with_counts(&request).await.unwrap();
     assert!((2..=3).contains(&cold.rounds()), "cold rounds: {cold:?}");
     assert!(cold.requests(Kind::RangeGet) > 0 || cold.total_requests() > 0);
@@ -2196,6 +2272,8 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
         hit["_index"] = json!("idx");
     }
     assert_eq!(v["hits"], expected);
+    // Explore logs returns the pinned hits and the pinned aggregation in one response.
+    assert_eq!(v["aggregations"], pinned_buckets_201("1"));
     assert_eq!(ids(&resp), ["at-end", "retry", "at-start"]);
     assert_eq!(resp.hits.max_score, None);
     assert!(resp.hits.hits.iter().all(|h| h.score.is_none()));
@@ -2221,9 +2299,10 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     );
     assert_eq!(resp.hits.hits[2].sort, Some(vec![Some(TS_BASE_MS)]));
 
-    // Warm repeat reads nothing and returns the same hits.
+    // Warm repeat reads nothing and returns the same hits and buckets.
     let (again, warm) = reader.search_dsl_with_counts(&request).await.unwrap();
     assert_eq!(again.hits, resp.hits);
+    assert_eq!(again.aggregations, resp.aggregations);
     assert_eq!(warm.total_requests(), 0, "warm repeat: {warm:?}");
     assert_eq!(warm.rounds(), 0);
 
@@ -2231,10 +2310,10 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     let page = run(
         &reader,
         json!({
-            "query": body["query"],
-            "sort": body["sort"],
-            "docvalue_fields": body["docvalue_fields"],
-            "fields": body["fields"],
+            "query": full["query"],
+            "sort": full["sort"],
+            "docvalue_fields": full["docvalue_fields"],
+            "fields": full["fields"],
             "from": 1,
             "size": 1,
         }),
@@ -2245,8 +2324,8 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     let count_only = run(
         &reader,
         json!({
-            "query": body["query"],
-            "sort": body["sort"],
+            "query": full["query"],
+            "sort": full["sort"],
             "size": 0,
         }),
     )
@@ -2255,17 +2334,902 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     assert!(count_only.hits.hits.is_empty());
     assert_eq!(count_only.hits.max_score, None);
 
-    // The count-panel fixture, minus its aggregation, answers with the same total and no hits.
+    // The count-panel fixture returns no hits and the pinned buckets.
     let count_panel = include_str!("../fixtures/grafana/count-panel.json");
-    let cp_full = grafana_body(count_panel);
-    let e = Request::parse(&cp_full).unwrap_err();
-    assert_eq!(e.kind, "parsing_exception");
-    assert!(e.reason.contains("aggs"));
-    let cp = run(&reader, without_aggs(cp_full)).await;
+    let cp = run(&reader, grafana_body(count_panel)).await;
     assert_eq!(cp.hits.total.value, 3);
     assert_eq!(cp.hits.max_score, None);
     assert!(cp.hits.hits.is_empty());
+    assert_eq!(
+        serde_json::to_value(&cp).unwrap()["aggregations"],
+        pinned_buckets_201("2")
+    );
     assert_eq!(cp.to_count().count, 3);
+}
+
+/// Both filter shapes pin the fixture bucket bytes, ids echoed verbatim, `key_as_string` as
+/// the epoch-millisecond string, 1m == 60s, and `size: 0` vs hits with aggregations.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_pins_buckets_for_both_filter_shapes() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let bounds = (TS_BASE_MS, TS_BASE_MS + 179_999);
+    let range = bounds;
+
+    let body = histogram_request(
+        "2",
+        "60s",
+        0,
+        Some(bounds),
+        range,
+        "title:checkout AND body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 3);
+    assert!(resp.hits.hits.is_empty());
+    assert_eq!(resp.hits.max_score, None);
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        pinned_buckets_201("2")
+    );
+
+    // 1m is the same 60,000 ms as 60s; id "1" is echoed and hits ride with the buckets.
+    let body = histogram_request("1", "1m", 0, Some(bounds), range, "body:timeout", 10);
+    let with_hits = run(&r, body).await;
+    assert_eq!(with_hits.hits.total.value, 4);
+    assert_eq!(with_hits.hits.hits.len(), 4);
+    assert!(with_hits.hits.max_score.is_some());
+    assert_eq!(
+        serde_json::to_value(&with_hits).unwrap()["aggregations"],
+        pinned_buckets_211("1")
+    );
+    assert_eq!(
+        with_hits.aggregations.as_ref().unwrap()["1"].buckets.len(),
+        3
+    );
+    assert_eq!(
+        with_hits.aggregations.as_ref().unwrap()["1"].buckets[0].key_as_string,
+        "1797768000000"
+    );
+
+    let sixty_s = run(
+        &r,
+        histogram_request("1", "60s", 0, Some(bounds), range, "body:timeout", 0),
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&sixty_s).unwrap()["aggregations"],
+        serde_json::to_value(&with_hits).unwrap()["aggregations"]
+    );
+
+    // The `aggregations` alias parses and runs identically.
+    let mut alias = histogram_request(
+        "2",
+        "60s",
+        0,
+        Some(bounds),
+        range,
+        "title:checkout AND body:timeout",
+        0,
+    );
+    let aggs = alias.as_object_mut().unwrap().remove("aggs").unwrap();
+    alias
+        .as_object_mut()
+        .unwrap()
+        .insert("aggregations".to_string(), aggs);
+    let alias_resp = run(&r, alias).await;
+    assert_eq!(
+        serde_json::to_value(&alias_resp).unwrap()["aggregations"],
+        pinned_buckets_201("2")
+    );
+}
+
+/// The fixed `s|m|h|d` interval family parses to milliseconds (`1m` == `60s` == 60,000).
+#[test]
+fn date_histogram_accepts_the_fixed_interval_family() {
+    let range = (TS_BASE_MS, TS_BASE_MS + 1_000);
+    for (interval, ms) in [
+        ("1s", 1_000),
+        ("30s", 30_000),
+        ("1m", 60_000),
+        ("60s", 60_000),
+        ("5m", 300_000),
+        ("1h", 3_600_000),
+        ("2h", 7_200_000),
+        ("1d", 86_400_000),
+    ] {
+        let body = histogram_request(
+            "2",
+            interval,
+            0,
+            Some((TS_BASE_MS, TS_BASE_MS + 1_000)),
+            range,
+            "body:timeout",
+            0,
+        );
+        let parsed = Request::parse(&body).unwrap();
+        assert_eq!(
+            parsed.aggs.as_ref().unwrap().interval_ms,
+            ms,
+            "interval {interval}"
+        );
+    }
+}
+
+/// Without `extended_bounds` the histogram spans the timestamp range filter's bounds;
+/// `min_doc_count: 1` omits empty buckets; non-aligned bounds floor to the grid.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_uses_range_bounds_and_min_doc_count() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let bounds = (TS_BASE_MS, TS_BASE_MS + 179_999);
+
+    let body = histogram_request(
+        "2",
+        "60s",
+        0,
+        None,
+        bounds,
+        "title:checkout AND body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        pinned_buckets_201("2")
+    );
+
+    let body = histogram_request(
+        "2",
+        "60s",
+        1,
+        None,
+        bounds,
+        "title:checkout AND body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "2": {"buckets": [
+                {"key_as_string": "1797768000000", "key": 1_797_768_000_000i64, "doc_count": 2},
+                {"key_as_string": "1797768120000", "key": 1_797_768_120_000i64, "doc_count": 1},
+            ]}
+        })
+    );
+
+    // Non-grid-aligned gte/lte: BASE + 1s and BASE + 90s floor to the 60s grid.
+    let non_aligned = (TS_BASE_MS + 1_000, TS_BASE_MS + 90_000);
+    let body = histogram_request("g", "60s", 0, None, non_aligned, "body:timeout", 0);
+    let resp = run(&r, body).await;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "g": {"buckets": [
+                {"key_as_string": "1797768000000", "key": 1_797_768_000_000i64, "doc_count": 1},
+                {"key_as_string": "1797768060000", "key": 1_797_768_060_000i64, "doc_count": 1},
+            ]}
+        })
+    );
+}
+
+/// Documents outside `extended_bounds` are not filtered out: each still counts in its own
+/// grid bucket alongside the zero-filled `extended_bounds` span.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_counts_documents_outside_extended_bounds_in_their_own_buckets() {
+    let base = TS_BASE_MS;
+    let docs = vec![
+        checkout_doc("t0-a", base, "checkout", "timeout at t0"),
+        checkout_doc("t0-b", base + 30_000, "checkout", "timeout at t0 plus 30s"),
+        checkout_doc(
+            "late",
+            base + 120_000,
+            "checkout",
+            "timeout at t0 plus 120s",
+        ),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let middle = (base + 60_000, base + 119_999);
+    let body = histogram_request(
+        "2",
+        "60s",
+        0,
+        Some(middle),
+        (base, base + 180_000),
+        "body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 3);
+    let low = base;
+    let mid = base + 60_000;
+    let high = base + 120_000;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "2": {"buckets": [
+                {"key_as_string": low.to_string(), "key": low, "doc_count": 2},
+                {"key_as_string": mid.to_string(), "key": mid, "doc_count": 0},
+                {"key_as_string": high.to_string(), "key": high, "doc_count": 1},
+            ]}
+        })
+    );
+}
+
+/// Exclusive timestamp range bounds are narrowed by 1 ms before flooring to the bucket
+/// grid: a grid-exact exclusive edge adds no phantom zero bucket, while a non-exact edge
+/// keeps the grid bucket its narrowed value falls in.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_narrows_exclusive_bounds_before_grid_alignment() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let base = TS_BASE_MS;
+    let exclusive = |lower: i64, upper: i64| {
+        json!({
+            "aggs": {"e": {"date_histogram": {
+                "field": "@timestamp",
+                "interval": "60s",
+                "min_doc_count": 0,
+                "format": "epoch_millis"
+            }}},
+            "query": {"bool": {"filter": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "gt": lower, "lt": upper
+                }}},
+                {"query_string": {"analyze_wildcard": true, "query": "body:timeout"}}
+            ]}},
+            "size": 0
+        })
+    };
+    // gt base-1 and lt base+120000 sit just inside adjacent grid buckets; after narrowing
+    // they floor to base and base+60000, with no phantom base-60000/base+120000 bucket.
+    let body = exclusive(base - 1, base + 120_000);
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 3);
+    let first = base;
+    let second = base + 60_000;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "e": {"buckets": [
+                {"key_as_string": first.to_string(), "key": first, "doc_count": 2},
+                {"key_as_string": second.to_string(), "key": second, "doc_count": 1},
+            ]}
+        })
+    );
+    // Non-exact exclusive edges each fall inside a bucket: gt base-1000 narrows to base-999
+    // (floors to base-60000), lt base+70000 narrows to base+69999 (floors to base+60000).
+    let body = exclusive(base - 1_000, base + 70_000);
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 3);
+    let before = base - 60_000;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "e": {"buckets": [
+                {"key_as_string": before.to_string(), "key": before, "doc_count": 0},
+                {"key_as_string": first.to_string(), "key": first, "doc_count": 2},
+                {"key_as_string": second.to_string(), "key": second, "doc_count": 1},
+            ]}
+        })
+    );
+}
+
+/// The final grid is contiguous from the requested span through observed matches: one
+/// extended bucket at `t0` and a match at `t0+3s` with a 1s interval fills the gaps at
+/// `t0+1s` and `t0+2s`.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_fills_gaps_between_extended_bounds_and_observed_matches() {
+    let t0 = TS_BASE_MS;
+    let docs = vec![
+        checkout_doc("at-t0", t0, "checkout", "timeout at t0"),
+        checkout_doc("at-3s", t0 + 3_000, "checkout", "timeout at t0+3s"),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let body = histogram_request(
+        "2",
+        "1s",
+        0,
+        Some((t0, t0)),
+        (t0, t0 + 3_000),
+        "body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 2);
+    let k = |i: i64| t0 + i * 1_000;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "2": {"buckets": [
+                {"key_as_string": k(0).to_string(), "key": k(0), "doc_count": 1},
+                {"key_as_string": k(1).to_string(), "key": k(1), "doc_count": 0},
+                {"key_as_string": k(2).to_string(), "key": k(2), "doc_count": 0},
+                {"key_as_string": k(3).to_string(), "key": k(3), "doc_count": 1},
+            ]}
+        })
+    );
+}
+
+/// The bucket span is capped at `MAX_BUCKETS`: the limit itself is accepted, one more bucket
+/// is rejected before any store read, and a matching document one bucket beyond an at-cap
+/// requested span is rejected when the expanded contiguous grid crosses the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_rejects_more_than_max_buckets() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let range = (TS_BASE_MS, TS_BASE_MS + 179_999);
+
+    let at_limit = (TS_BASE_MS, TS_BASE_MS + (MAX_BUCKETS as i64 - 1) * 1_000);
+    let body = histogram_request(
+        "2",
+        "1s",
+        1,
+        Some(at_limit),
+        range,
+        "title:checkout AND body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    let buckets = &resp.aggregations.as_ref().unwrap()["2"].buckets;
+    assert_eq!(buckets.len(), 3);
+    assert_eq!(buckets[0].key, TS_BASE_MS);
+    assert_eq!(buckets[1].key, TS_BASE_MS + 42_000);
+    assert_eq!(buckets[2].key, TS_BASE_MS + 179_000);
+    assert!(buckets.iter().all(|b| b.doc_count == 1));
+
+    let over_limit = (TS_BASE_MS, TS_BASE_MS + MAX_BUCKETS as i64 * 1_000);
+    let body = histogram_request("2", "1s", 0, Some(over_limit), range, "body:timeout", 0);
+    let before = counts_ts(&f);
+    let parsed = Request::parse(&body).unwrap();
+    let e = r.search_dsl(&parsed).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("buckets"), "{e}");
+    assert!(e.reason.contains(&MAX_BUCKETS.to_string()), "{e}");
+    assert_eq!(
+        counts_ts(&f).since(&before).total_requests(),
+        0,
+        "bucket-bound rejection read storage"
+    );
+}
+
+/// A matching document one bucket beyond an at-cap requested span expands the contiguous grid
+/// past `MAX_BUCKETS`: the structured cap error replaces what would be 10,001 buckets.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_rejects_observed_matches_pushing_the_grid_past_max_buckets() {
+    let base = TS_BASE_MS;
+    let cap_span_end = base + (MAX_BUCKETS as i64 - 1) * 1_000;
+    let beyond = base + MAX_BUCKETS as i64 * 1_000;
+    let docs = vec![
+        checkout_doc("inside", base, "checkout", "timeout inside"),
+        checkout_doc("beyond", beyond, "checkout", "timeout beyond"),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let body = histogram_request(
+        "2",
+        "1s",
+        0,
+        Some((base, cap_span_end)),
+        (base, beyond),
+        "body:timeout",
+        0,
+    );
+    let parsed = Request::parse(&body).unwrap();
+    assert_eq!(parsed.aggs.as_ref().unwrap().interval_ms, 1_000);
+    let e = r.search_dsl(&parsed).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("buckets"), "{e}");
+    assert!(e.reason.contains(&(MAX_BUCKETS + 1).to_string()), "{e}");
+    assert!(e.reason.contains(&MAX_BUCKETS.to_string()), "{e}");
+}
+
+/// Matches spread across segments cannot grow the intermediate histogram map past
+/// `MAX_BUCKETS`: each segment is below the cap, the merge overflows the cap, and the
+/// expanded observed span is reported as the structured cap error.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_merge_bounds_intermediate_keys_and_reports_span_overflow() {
+    let base = TS_BASE_MS;
+    let make_seg = |offset: i64, n: usize| -> Vec<Doc> {
+        (0..n)
+            .map(|i| {
+                checkout_doc(
+                    &format!("d-{offset}-{i}"),
+                    base + (offset + i as i64) * 1_000,
+                    "checkout",
+                    "timeout match",
+                )
+            })
+            .collect()
+    };
+    // 5,001 distinct buckets per segment: each segment map is below MAX_BUCKETS, while the
+    // merged set is 10,002 distinct keys.
+    let f = TsFixture::build_segments(vec![make_seg(0, 5_001), make_seg(5_001, 5_001)], &[]).await;
+    let r = open_ts(&f).await;
+    let end = base + 10_002 * 1_000;
+    let body = histogram_request(
+        "2",
+        "1s",
+        0,
+        Some((base, base)),
+        (base, end),
+        "body:timeout",
+        0,
+    );
+    let e = r.search_dsl(&req(body)).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("buckets"), "{e}");
+    assert!(e.reason.contains("10002"), "{e}");
+    assert!(e.reason.contains(&MAX_BUCKETS.to_string()), "{e}");
+}
+
+/// Inferred histogram bounds come only from guaranteed `must`/`filter` timestamp ranges:
+/// optional or disjunctive `should` clauses cannot narrow them, and a missing required side
+/// needs `extended_bounds`.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_inferred_bounds_ignore_should_clauses() {
+    let t0 = TS_BASE_MS;
+    let docs = vec![
+        checkout_doc("at-t0", t0, "checkout", "timeout at t0"),
+        checkout_doc("at-3s", t0 + 3_000, "checkout", "timeout at t0+3s"),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let dh = json!({
+        "field": "@timestamp",
+        "interval": "1s",
+        "min_doc_count": 0,
+        "format": "epoch_millis"
+    });
+
+    // (a) filter range [t0, t0+3s] plus a should at t0+1s: the grid covers the filter range.
+    let body = json!({
+        "aggs": {"2": {"date_histogram": dh}},
+        "query": {"bool": {
+            "filter": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "gte": t0, "lte": t0 + 3_000
+                }}},
+                {"query_string": {"analyze_wildcard": true, "query": "body:timeout"}}
+            ],
+            "should": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "gte": t0 + 1_000, "lte": t0 + 1_000
+                }}}
+            ]
+        }},
+        "size": 0
+    });
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 2);
+    let k = |i: i64| t0 + i * 1_000;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "2": {"buckets": [
+                {"key_as_string": k(0).to_string(), "key": k(0), "doc_count": 1},
+                {"key_as_string": k(1).to_string(), "key": k(1), "doc_count": 0},
+                {"key_as_string": k(2).to_string(), "key": k(2), "doc_count": 0},
+                {"key_as_string": k(3).to_string(), "key": k(3), "doc_count": 1},
+            ]}
+        })
+    );
+
+    // (b) a one-sided filter whose missing side was previously completed by a should is now
+    // the explicit 400 asking for extended_bounds.
+    let body = json!({
+        "aggs": {"2": {"date_histogram": dh}},
+        "query": {"bool": {
+            "filter": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "gte": t0
+                }}}
+            ],
+            "should": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "lte": t0 + 3_000
+                }}}
+            ]
+        }},
+        "size": 0
+    });
+    let e = r.search_dsl(&req(body)).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    assert!(e.reason.contains("extended_bounds"), "{e}");
+    assert!(e.reason.contains("lower and upper"), "{e}");
+    assert!(e.reason.contains(TS_FIELD), "{e}");
+
+    // (c) no guaranteed range and no extended_bounds, whether match_all or only a should
+    // timestamp range, is the existing explicit 400.
+    for body in [
+        json!({
+            "aggs": {"2": {"date_histogram": dh}},
+            "query": {"match_all": {}},
+            "size": 0
+        }),
+        json!({
+            "aggs": {"2": {"date_histogram": dh}},
+            "query": {"bool": {"should": [
+                {"range": {"@timestamp": {
+                    "format": "epoch_millis", "gte": t0, "lte": t0 + 3_000
+                }}}
+            ]}},
+            "size": 0
+        }),
+    ] {
+        let e = r.search_dsl(&req(body.clone())).await.unwrap_err();
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert_eq!(e.kind, "parsing_exception", "{body}: {e}");
+        assert!(e.reason.contains("extended_bounds"), "{body}: {e}");
+    }
+}
+
+/// A directly constructed `Request` cannot supply a non-positive interval and panic in the
+/// grid arithmetic; both loaded and empty contracted indexes return the structured 400.
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_request_interval_is_validated_before_grid_arithmetic() {
+    let make = |interval_ms: i64| Request {
+        aggs: Some(DateHistogramRequest {
+            name: "2".to_string(),
+            field: TS_FIELD.to_string(),
+            interval_ms,
+            min_doc_count: 0,
+            extended_bounds: Some(DateHistogramBounds {
+                min: TS_BASE_MS,
+                max: TS_BASE_MS + 3_000,
+            }),
+        }),
+        size: 0,
+        ..Request::default()
+    };
+    let loaded_f = checkout_fixture().await;
+    let loaded = open_ts(&loaded_f).await;
+    let dir = TempDir::new().unwrap();
+    let (_, index) = new_index_ts(&dir).await;
+    let empty = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    assert_eq!(empty.view().snapshot_id(), None);
+    for interval_ms in [0i64, -5_000i64] {
+        let before = counts_ts(&loaded_f);
+        for (label, reader) in [("loaded", &loaded), ("empty", &empty)] {
+            let e = reader.search_dsl(&make(interval_ms)).await.unwrap_err();
+            assert_eq!(e.status, 400, "{label} {interval_ms}: {e}");
+            assert_eq!(
+                e.kind, "illegal_argument_exception",
+                "{label} {interval_ms}: {e}"
+            );
+            assert!(e.reason.contains("interval"), "{label} {interval_ms}: {e}");
+            assert!(
+                e.reason.contains(&format!("{interval_ms}ms")),
+                "{label} {interval_ms}: {e}"
+            );
+            assert!(e.reason.contains("positive"), "{label} {interval_ms}: {e}");
+        }
+        assert_eq!(
+            counts_ts(&loaded_f).since(&before).total_requests(),
+            0,
+            "direct interval errors read storage"
+        );
+    }
+}
+
+/// Every unsupported aggregation shape is an explicit 400 (with the inventory's error kinds
+/// and reason needles) and never reads storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_unsupported_shapes_are_explicit_errors() {
+    // Parse-time structural and option rejections: (request, reason needle).
+    let mut parse_bad: Vec<(Value, &str)> = vec![];
+    for kind in [
+        "terms",
+        "avg",
+        "max",
+        "min",
+        "sum",
+        "cardinality",
+        "histogram",
+    ] {
+        let mut spec = serde_json::Map::new();
+        spec.insert(kind.to_string(), json!({"field": "@timestamp"}));
+        parse_bad.push((
+            aggs_one("2", Value::Object(spec.clone())),
+            "only [date_histogram] is supported",
+        ));
+        parse_bad.push((aggs_one("2", Value::Object(spec)), kind));
+    }
+    // Multiple named aggregations.
+    let mut two = serde_json::Map::new();
+    two.insert("1".to_string(), date_histogram_spec(&[]));
+    two.insert("2".to_string(), date_histogram_spec(&[]));
+    parse_bad.push((
+        json!({"aggs": Value::Object(two)}),
+        "exactly one named aggregation",
+    ));
+    parse_bad.push((json!({"aggs": {}}), "exactly one aggregation"));
+    parse_bad.push((json!({"aggregations": {}}), "exactly one aggregation"));
+    parse_bad.push((json!({"aggs": []}), "[aggs] must be an object"));
+    parse_bad.push((aggs_one("2", json!("date_histogram")), "must be an object"));
+    parse_bad.push((aggs_one("2", json!({})), "must not be empty"));
+    parse_bad.push((
+        aggs_one("2", json!({"date_histogram": []})),
+        "must be an object",
+    ));
+    // Nested or sibling aggregations.
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("aggs", json!({"sub": {"terms": {"field": "@timestamp"}}}))]),
+        ),
+        "nested [aggs] aggregations",
+    ));
+    let mut nested = date_histogram_spec(&[]).as_object().unwrap().clone();
+    nested.insert(
+        "aggs".to_string(),
+        json!({"sub": {"terms": {"field": "@timestamp"}}}),
+    );
+    parse_bad.push((
+        aggs_one("2", Value::Object(nested)),
+        "multiple or nested aggregations",
+    ));
+    // Non-timestamp and missing/malformed field.
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("field", json!(""))])),
+        "must not be empty",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("field", json!(5))])),
+        "needs a string [field]",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("field", Value::Null)])),
+        "needs a string [field]",
+    ));
+    // Formats: only epoch_millis.
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("format", json!("strict_date_optional_time"))]),
+        ),
+        "strict_date_optional_time",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("format", Value::Null)])),
+        "[epoch_millis]",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("format", json!(5))])),
+        "[epoch_millis]",
+    ));
+    // Calendar keys and calendar interval units.
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("calendar_interval", json!("1m"))]),
+        ),
+        "calendar intervals are not supported",
+    ));
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("fixed_interval", json!("60s"))]),
+        ),
+        "does not support [fixed_interval]",
+    ));
+    for interval in [
+        "1w", "1M", "week", "month", "quarter", "year", "1month", "1quarter", "1year", "2y",
+    ] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "calendar",
+        ));
+    }
+    // Sub-second and malformed intervals.
+    for interval in [
+        "500ms", "1ms", "ms", "100us", "1ns", "2millis", "3micros", "4nanos",
+    ] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "sub-second",
+        ));
+    }
+    for interval in [
+        "1", "0s", "-1s", "1x", "s", "abc", "60 s", "1m2", "1.5s", "+5s", "",
+    ] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "[date_histogram] interval",
+        ));
+    }
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("interval", Value::Null)])),
+        "needs a string [interval]",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("interval", json!(60))])),
+        "needs a string [interval]",
+    ));
+    // min_doc_count shape.
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("min_doc_count", json!(1.5))])),
+        "min_doc_count",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("min_doc_count", json!("1"))])),
+        "min_doc_count",
+    ));
+    // extended_bounds shape and storage bound.
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("extended_bounds", json!({"min": TS_BASE_MS}))]),
+        ),
+        "needs both integer [min] and [max]",
+    ));
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[(
+                "extended_bounds",
+                json!({"min": "2026-12-20", "max": TS_BASE_MS + 179_999}),
+            )]),
+        ),
+        "must be an integer epoch-millisecond value",
+    ));
+    parse_bad.push((
+        aggs_one(
+            "2",
+            date_histogram_spec(&[("extended_bounds", json!({"min": 0, "max": 0, "x": 1}))]),
+        ),
+        "does not support [x]",
+    ));
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("extended_bounds", json!([]))])),
+        "extended_bounds",
+    ));
+    // Unknown keys and duplicate aggs/aggregations keys.
+    parse_bad.push((
+        aggs_one("2", date_histogram_spec(&[("time_zone", json!("UTC"))])),
+        "does not support [time_zone]",
+    ));
+    let mut dup = aggs_one("2", date_histogram_spec(&[]));
+    dup["aggregations"] = dup["aggs"].clone();
+    parse_bad.push((dup, "duplicates the request's aggregation"));
+    for (body, needle) in parse_bad {
+        let e = parse_err(body.clone());
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert_eq!(e.kind, "parsing_exception", "{body}: {e}");
+        assert!(
+            e.reason.contains(needle),
+            "{body}: expected {needle:?} in {e}"
+        );
+        assert!(!e.reason.contains("#25"), "{body}: {e}");
+    }
+
+    // Parseable but out-of-range values are illegal arguments.
+    let illegal = [
+        (
+            aggs_one("2", date_histogram_spec(&[("min_doc_count", json!(-1))])),
+            "min_doc_count",
+        ),
+        (
+            aggs_one(
+                "2",
+                date_histogram_spec(&[(
+                    "extended_bounds",
+                    json!({"min": 9_223_372_036_855i64, "max": 9_223_372_036_855i64}),
+                )]),
+            ),
+            "out of range",
+        ),
+        (
+            aggs_one(
+                "2",
+                date_histogram_spec(&[(
+                    "extended_bounds",
+                    json!({"min": u64::MAX, "max": u64::MAX}),
+                )]),
+            ),
+            "out of range",
+        ),
+        (
+            aggs_one(
+                "2",
+                date_histogram_spec(&[(
+                    "extended_bounds",
+                    json!({"min": TS_BASE_MS + 10, "max": TS_BASE_MS}),
+                )]),
+            ),
+            "must not exceed",
+        ),
+    ];
+    for (body, needle) in illegal {
+        let e = parse_err(body.clone());
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert_eq!(e.kind, "illegal_argument_exception", "{body}: {e}");
+        assert!(
+            e.reason.contains(needle),
+            "{body}: expected {needle:?} in {e}"
+        );
+    }
+
+    // Translation/resolution rejections before any store read on a contracted index: a
+    // non-timestamp field and a histogram with no finite bounds.
+    let ts = checkout_fixture().await;
+    let r = open_ts(&ts).await;
+    let before = counts_ts(&ts);
+    let translation_bad = [
+        (
+            aggs_one("2", date_histogram_spec(&[("field", json!("other"))])),
+            400,
+            "parsing_exception",
+            "other",
+        ),
+        (
+            aggs_one(
+                "2",
+                date_histogram_spec(&[("extended_bounds", Value::Null)]),
+            ),
+            400,
+            "parsing_exception",
+            "extended_bounds",
+        ),
+        (
+            {
+                let mut body = aggs_one(
+                    "2",
+                    date_histogram_spec(&[("extended_bounds", Value::Null)]),
+                );
+                body["query"] = json!({"range": {"@timestamp": {"gte": TS_BASE_MS}}});
+                body
+            },
+            400,
+            "parsing_exception",
+            "lower and upper",
+        ),
+    ];
+    for (body, status, kind, needle) in translation_bad {
+        let parsed = req(body.clone());
+        let e = r.search_dsl(&parsed).await.unwrap_err();
+        assert_eq!(e.status, status, "{body}: {e}");
+        assert_eq!(e.kind, kind, "{body}: {e}");
+        assert!(
+            e.reason.contains(needle),
+            "{body}: expected {needle:?} in {e}"
+        );
+        assert!(
+            e.reason.contains(TS_FIELD),
+            "{body}: expected {TS_FIELD} in {e}"
+        );
+    }
+    assert_eq!(
+        counts_ts(&ts).since(&before).total_requests(),
+        0,
+        "aggregation errors read storage"
+    );
+
+    // An uncontracted index rejects every aggregation by name before any read.
+    let plain = Fixture::build(&[20, 10], None).await;
+    let pr = open(&plain).await;
+    let before = counts(&plain);
+    let body = aggs_one("2", date_histogram_spec(&[]));
+    let parsed = req(body);
+    let e = pr.search_dsl(&parsed).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    assert!(e.reason.contains("timestamp contract"), "{e}");
+    assert!(e.reason.contains("spock.timestamp-field"), "{e}");
+    assert!(e.reason.contains(TS_FIELD), "{e}");
+    assert_eq!(
+        counts(&plain).since(&before).total_requests(),
+        0,
+        "uncontracted aggregation errors read storage"
+    );
 }
 
 async fn open_ts(f: &TsFixture) -> Reader {
@@ -2605,10 +3569,8 @@ async fn timestamp_errors_fail_before_any_store_read() {
         let e = parse_err(body.clone());
         assert_eq!(e.status, 400, "{body}: {e}");
         assert_eq!(e.kind, "parsing_exception");
-        assert!(
-            e.reason.contains("date histograms arrive with issue #25"),
-            "{e}"
-        );
+        assert!(e.reason.contains("exactly one"), "{e}");
+        assert!(!e.reason.contains("#25"), "{e}");
     }
 
     // Timestamped index: field/contract rejections in translation before reads.
@@ -2699,6 +3661,10 @@ async fn timestamp_errors_fail_before_any_store_read() {
         ),
         (
             json!({"fields": [{"field": "@timestamp", "format": "strict_date_optional_time_nanos"}]}),
+            "timestamp contract",
+        ),
+        (
+            aggs_one("2", date_histogram_spec(&[])),
             "timestamp contract",
         ),
     ] {

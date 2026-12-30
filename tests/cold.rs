@@ -894,6 +894,120 @@ async fn timestamp_fast_column_warms_before_sync_and_repeats_read_nothing() {
     assert_eq!(repeat.rounds(), 0);
 }
 
+/// A date histogram counts through the warmed timestamp fast column: a cold aggregation
+/// request reads in its existing warm/postings rounds (no extra aggregation round), its sync
+/// collection step makes zero store requests once warmed, and a warm repeat reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_counts_from_the_warmed_fast_column_and_sync_reads_nothing() {
+    let make = |prefix: &str, n: usize| -> Vec<Doc> {
+        let base: usize = if prefix == "s0" { 0 } else { 100_000 };
+        (0..n)
+            .map(|i| {
+                let words: Vec<String> =
+                    (0..20).map(|j| format!("u{}", base + i * 20 + j)).collect();
+                Doc {
+                    id: format!("{prefix}-{i}"),
+                    title: words[..3].join(" "),
+                    body: words.join(" "),
+                    url: None,
+                    fields: Default::default(),
+                    timestamp: Some(TS_BASE_MS + (i as i64) * 1_000 + (i as i64 * 37) % 1_000),
+                }
+            })
+            .collect()
+    };
+    let f = TsFixture::build_with(&[1_200, 900], Some(29), make).await;
+    let req = Request::parse(&json!({
+        "aggs": {"2": {"date_histogram": {
+            "field": "@timestamp",
+            "interval": "60s",
+            "min_doc_count": 0,
+            "extended_bounds": {"min": TS_BASE_MS, "max": TS_BASE_MS + 1_199_999},
+            "format": "epoch_millis"
+        }}},
+        "query": {"bool": {"filter": [
+            {"range": {"@timestamp": {
+                "format": "epoch_millis",
+                "gte": TS_BASE_MS,
+                "lte": TS_BASE_MS + 2_000_000
+            }}},
+            {"query_string": {
+                "analyze_wildcard": true,
+                "query": "title:u117960 AND body:u117979"
+            }}
+        ]}},
+        "size": 0
+    }))
+    .unwrap();
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let view = reader.view();
+    let s = view.searcher().unwrap();
+
+    // Warm the same query (the timestamp range already brings the date fast column): the
+    // aggregation needs no extra round of its own once the fast file is warmed.
+    let before = counts(f.index.store());
+    let _warmed = s.warm(req.query.translate(s).unwrap(), 1).await.unwrap();
+    let warm = counts(f.index.store()).since(&before);
+    assert_eq!(warm.rounds(), 2, "{}", describe(&warm));
+    assert!(warm.total_requests() > 0, "{}", describe(&warm));
+
+    // With that warm state, running the aggregation request makes no store request: the
+    // re-warm is a cache hit and the sync collection step reads only the warmed column.
+    let before_sync = counts(f.index.store());
+    let (resp, executed) = view.search_dsl_with_counts(&req).await.unwrap();
+    let sync = counts(f.index.store()).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe(&sync)
+    );
+    assert_eq!(sync.rounds(), 0);
+    assert_eq!(executed.total_requests(), 0, "{}", describe(&executed));
+    assert_eq!(resp.hits.total.value, 1);
+    assert!(resp.hits.hits.is_empty());
+    let buckets = &resp.aggregations.as_ref().unwrap()["2"].buckets;
+    assert_eq!(buckets.len(), 20);
+    let matched = buckets
+        .iter()
+        .find(|b| b.key == TS_BASE_MS + 840_000)
+        .unwrap();
+    assert_eq!(matched.doc_count, 1);
+    assert_eq!(matched.key_as_string, (TS_BASE_MS + 840_000).to_string());
+    assert_eq!(
+        buckets.iter().filter(|b| b.doc_count > 0).count(),
+        1,
+        "{buckets:?}"
+    );
+
+    // A warm repeat returns the same buckets and reads nothing.
+    let (again, repeat) = view.search_dsl_with_counts(&req).await.unwrap();
+    assert_eq!(again.aggregations, resp.aggregations);
+    assert_eq!(repeat.total_requests(), 0, "{}", describe(&repeat));
+    assert_eq!(repeat.rounds(), 0);
+
+    // A fresh cold reader takes the existing two warm/postings rounds (no stored-doc round
+    // for size 0), then a repeat is zero.
+    let cold = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+    let (cold_resp, c) = cold.search_dsl_with_counts(&req).await.unwrap();
+    assert_eq!(cold_resp.aggregations, resp.aggregations);
+    assert_eq!(cold_resp.hits.total.value, resp.hits.total.value);
+    assert!(c.total_requests() > 0, "{}", describe(&c));
+    assert_eq!(c.rounds(), 2, "{}", describe(&c));
+    let (_, cold_repeat) = cold.search_dsl_with_counts(&req).await.unwrap();
+    assert_eq!(
+        cold_repeat.total_requests(),
+        0,
+        "{}",
+        describe(&cold_repeat)
+    );
+    assert_eq!(cold_repeat.rounds(), 0);
+}
+
 fn ids_cold(r: &spock::query::opensearch::Response) -> Vec<String> {
     r.hits.hits.iter().map(|h| h.id.clone()).collect()
 }

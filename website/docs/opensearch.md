@@ -76,7 +76,7 @@ The examples below assume the server listens on `localhost:9200` and the namespa
 | `_source` | `false` leaves the document out of each hit |
 | `sort` | Timestamp sort: `[{"<configured field>": {"order": "asc"\|"desc", "unmapped_type": "boolean"}}]`. Only the timestamp field and one entry; a sorted search has `_score: null` and `max_score: null` and echoes `sort: [<epoch_ms>]` per hit |
 | `docvalue_fields`, `fields` | Echo the configured timestamp as `fields: {"@timestamp": ["2026-12-20T12:02:59.999Z"]}`. `fields` takes `{"field", "format"}` with `strict_date_optional_time_nanos` or `strict_date_optional_time` |
-| `aggs`, `aggregations` | Not supported yet: 400 `parsing_exception` naming issue #25 (date histograms) |
+| `aggs`, `aggregations` | One named `date_histogram` on the configured timestamp field (see [Aggregations](#aggregations)) |
 
 ### Query clauses
 
@@ -174,6 +174,58 @@ The range takes integer epoch-millisecond `gte`/`gt`/`lte`/`lt` bounds on the co
 
 `query_string` runs the native query parser and supports its syntax: field-scoped terms, default fields `title` and `body`, boolean operators (`AND`, `OR`, `NOT`, `+`, `-`), parentheses, phrases with slop, phrase prefixes, boosts, `IN [...]` term sets, text ranges, `*`, and query-time synonyms. `analyze_wildcard` is accepted and has no effect because the subset has no wildcard terms; wildcard text gets the parser's 400 `illegal_argument_exception`. `default_field` and `fields` are rejected with 400 `parsing_exception`.
 
+## Aggregations
+
+`aggs` and `aggregations` are aliases and answer one named `date_histogram` on the configured timestamp field. The count-panel request for the checkout corpus:
+
+```sh
+curl -s localhost:9200/checkout-logs/_search -H 'content-type: application/json' -d '{
+  "query": {"bool": {"filter": [
+    {"range": {"@timestamp": {"format": "epoch_millis", "gte": 1797768000000, "lte": 1797768179999}}},
+    {"query_string": {"analyze_wildcard": true, "query": "title:checkout AND body:timeout"}}
+  ]}},
+  "aggs": {"2": {"date_histogram": {
+    "field": "@timestamp",
+    "interval": "60s",
+    "min_doc_count": 0,
+    "extended_bounds": {"min": 1797768000000, "max": 1797768179999},
+    "format": "epoch_millis"
+  }}},
+  "size": 0
+}'
+```
+
+returns:
+
+```json
+{
+  "hits": {"total": {"value": 3, "relation": "eq"}, "max_score": null, "hits": []},
+  "aggregations": {
+    "2": {"buckets": [
+      {"key_as_string": "1797768000000", "key": 1797768000000, "doc_count": 2},
+      {"key_as_string": "1797768060000", "key": 1797768060000, "doc_count": 0},
+      {"key_as_string": "1797768120000", "key": 1797768120000, "doc_count": 1}
+    ]}
+  }
+}
+```
+
+The full response also carries `took`, `timed_out` and `_shards`.
+
+| Option | Meaning |
+|---|---|
+| `field` | Required; must name the configured timestamp field, validated against the contract before any read (including on an empty index) |
+| `interval` | Required; positive integer `N` plus `s`, `m`, `h` or `d` (`1m` is `60s`). Calendar intervals (`calendar_interval`, `w`/`M`/`quarter`/`y` units) and sub-second intervals are 400; a directly constructed `Request` with `interval_ms <= 0` is also a 400 `illegal_argument_exception` before grid arithmetic, on loaded and empty indexes |
+| `min_doc_count` | Optional non-negative integer, default 0. With 0 every grid bucket of the expanded span is emitted, empty ones included; above 0 buckets with fewer matches are omitted |
+| `extended_bounds` | Optional `{min, max}` integer epoch-millisecond values within the date bound (`min <= max`). Sets the requested bucket span; documents outside it are still counted in their own bucket and the final grid expands contiguously to cover them |
+| `format` | Required, and only `"epoch_millis"`; each bucket's `key_as_string` is the integer millisecond string |
+
+Buckets are grid-aligned epochs: a document with timestamp `ts` counts in bucket `floor(ts / interval) * interval`, so an event exactly on a minute boundary belongs to the later bucket and one exactly at the inclusive `max` lands in the last bucket. Without `extended_bounds`, the span is the tightest lower and upper timestamp range filter in guaranteed `must`/`filter` clauses (exclusive bounds narrowed by 1 ms; optional `should` clauses and `must_not` exclusions never narrow); if either side is missing the request is a 400 asking for `extended_bounds` or a bounded range. A request-derived span of more than 10,000 grid buckets is 400 `illegal_argument_exception` before any read; exactly 10,000 is accepted. The final grid is contiguous from the smaller of the requested and observed minimum keys through the larger of the requested and observed maximum keys: when `min_doc_count` is 0 every bucket in that expanded span is emitted (gaps zero-filled), observed counts are merged in, and `min_doc_count` filtering is applied last. The expanded span is cap-checked before expansion: if actual matches push it past 10,000 buckets, the request fails during execution with the same 400 `illegal_argument_exception`, and the collector's per-segment and merged key maps are bounded to 10,000 keys with an overflow flag.
+
+The aggregation counts every matching live document (deletes applied) in the existing sync pass, reading the warmed timestamp fast column, so it adds no store request. It is independent of `size`: `size: 0` returns empty hits with `max_score: null` and the buckets, while `size > 0` returns the hit page and the same buckets even when more documents match than the page holds.
+
+Unsupported shapes are explicit 400s before any read: more than one named aggregation, nested aggregations, any other aggregation type, `calendar_interval`/`fixed_interval`, unknown options (including `time_zone`), duplicate `aggs`/`aggregations`, a non-configured or missing `field`, a missing or non-`epoch_millis` `format`, malformed `min_doc_count`/`extended_bounds`, and an aggregation on an index without `spock.timestamp-field`.
+
 ## Response
 
 ```json
@@ -215,8 +267,8 @@ Errors have the OpenSearch shape:
 | Status | Type | When |
 |---|---|---|
 | 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, a wrong type, an empty or multi-bound range, or a malformed `minimum_should_match` |
-| 400 | `parsing_exception` | `aggs` or `aggregations` (not supported yet; the error names issue #25), `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key on an index without `spock.timestamp-field` |
-| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, or a timestamp range bound outside the representable epoch-millisecond range |
+| 400 | `parsing_exception` | An aggregation shape outside one named `date_histogram` (multiple or nested aggregations, another type, calendar or sub-second or malformed interval, missing or non-`epoch_millis` `format`, another field, malformed `extended_bounds`/`min_doc_count`, unknown option), a `date_histogram` without `extended_bounds` on a query lacking both sides of a timestamp range in guaranteed `must`/`filter` clauses, `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key (including `aggs`) on an index without `spock.timestamp-field` |
+| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, a negative `min_doc_count`, an out-of-range or misordered `extended_bounds`, a non-positive direct-construction `interval_ms`, an aggregation whose requested or match-expanded grid spans more than 10,000 buckets, or a timestamp range bound outside the representable epoch-millisecond range |
 | 501 | `unsupported_operation_exception` | A clause that parses but cannot be executed on cold object storage: `exists`, `fuzziness` on `match`/`multi_match`, `regexp`, `wildcard`, `range` on `attrs.<key>`, `prefix` on `attrs.<key>`, and a timestamp `range` on an index without the timestamp contract (naming `spock.timestamp-field`) |
 | 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`); put it in the body |
 | 404 | `index_not_found_exception` | No such index in the server's namespace, or a name that is not a valid index name |
@@ -227,4 +279,4 @@ On the CLI, `spock query --dsl <file>` (`-` reads stdin) prints the `_search` re
 
 ## What is not supported
 
-No writes over HTTP (use `spock load`), no `update`, no aggregations yet (`aggs` and `aggregations` are an explicit 400 naming issue #25), no highlighting or snippets. The server's routes are the table above; `_msearch` and `_field_caps` are not served yet. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer.
+No writes over HTTP (use `spock load`), no `update`, and only the single `date_histogram` aggregation (multiple or nested aggregations and other aggregation types are refused), no highlighting or snippets. The server's routes are the table above; `_msearch` (the batched envelope Grafana uses) and `_field_caps` are not served yet — they are later issues' scope. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer.
