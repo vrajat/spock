@@ -190,6 +190,24 @@ Regenerating writes only the three new fixtures (`terms-service-breakdown`,
 `terms-only`, `raw-data-sort`); every existing fixture file remains
 byte-unchanged.
 
+### Raw Data equal-timestamp tie capture (#42)
+
+    ./run.sh && ./drive_raw_sort.sh
+
+`drive_raw_sort.sh` seeds the separate `raw-sort-ties` index from
+`seed/raw-sort-ties-mapping.json` and `seed/raw-sort-ties-seed.ndjson`
+(eight docs in one shard/segment: a three-document tie at `1797768060000`
+and a two-document tie at `1797768120000`), registers the additive
+`spock-raw-sort` data source through Grafana's API before resetting the
+capture log, and drives stock Grafana's `POST /api/ds/query` twice with
+`seed/raw-sort-ties-target.json` (`order: desc`) and
+`seed/raw-sort-ties-asc-target.json` (`order: asc`). `drive_raw_sort.py`
+asserts the exact two-entry `@timestamp` + `_doc` requests, hit ids,
+`_source`, `fields`, and `[timestamp_ms, _doc]` sort arrays before the
+sanitized exchange is installed as `fixtures/grafana/raw-data-sort-ties.json`;
+existing fixtures are untouched. Both flows are recorded under the single
+marker `raw-data-sort-ties`.
+
 ## Sanitizing
 
     python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
@@ -216,6 +234,9 @@ sequence is simply `./run.sh && ./drive.sh` followed by sanitizing.
     run.sh, drive.sh, drive_flows.py bring-up, checkout flow driving, assertions
     drive_attributes.sh, drive_filter_for_value.js  attribute click capture (Playwright)
     drive_terms.sh, drive_terms.py  terms-by-attribute panel + Raw Data capture
+    drive_raw_sort.sh, drive_raw_sort.py  Raw Data equal-timestamp tie capture (#42)
     seed/terms-*-target.json, seed/raw-data-target.json  panel target models
+    seed/raw-sort-ties-mapping.json, seed/raw-sort-ties-seed.ndjson  tie corpus (#42)
+    seed/raw-sort-ties-target.json, seed/raw-sort-ties-asc-target.json  tie targets (#42)
     sanitize.py, samples/           capture → fixtures, with a selftest
     .state/                          scratch (git-ignored): plugins, captures

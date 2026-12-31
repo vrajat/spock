@@ -266,6 +266,92 @@ async fn attribute_root() -> (TempDir, TempDir, Namespace, IndexRef) {
     (root_dir, batch_dir, ns, index)
 }
 
+/// The captured `raw-sort-ties` index name.
+const RAW_SORT_TIES_INDEX: &str = "raw-sort-ties";
+
+/// The eight-document equal-timestamp corpus from
+/// `engg/grafana/stack/seed/raw-sort-ties-seed.ndjson`: `(id, epoch_ms, title, body)`.
+const RAW_SORT_TIES_CORPUS: [(&str, i64, &str, &str); 8] = [
+    (
+        "at-start",
+        1_797_768_000_000,
+        "checkout",
+        "sort tie row at the start of the window",
+    ),
+    (
+        "tie-first",
+        1_797_768_060_000,
+        "checkout",
+        "sort tie row inserted first in the tie group",
+    ),
+    (
+        "unique-mid",
+        1_797_768_090_000,
+        "checkout",
+        "sort tie row with a unique middle timestamp",
+    ),
+    (
+        "tie-second",
+        1_797_768_060_000,
+        "checkout",
+        "sort tie row inserted second in the tie group",
+    ),
+    (
+        "pair-alpha",
+        1_797_768_120_000,
+        "checkout",
+        "sort tie row inserted first in the pair group",
+    ),
+    (
+        "tie-third",
+        1_797_768_060_000,
+        "checkout",
+        "sort tie row inserted third in the tie group",
+    ),
+    (
+        "pair-beta",
+        1_797_768_120_000,
+        "checkout",
+        "sort tie row inserted second in the pair group",
+    ),
+    (
+        "at-end",
+        1_797_768_179_999,
+        "checkout",
+        "sort tie row at the end of the window",
+    ),
+];
+
+fn raw_sort_ties_bulk_lines(index: &str) -> String {
+    let mut out = String::new();
+    for (id, ms, title, body) in RAW_SORT_TIES_CORPUS {
+        let action = json!({"index": {"_index": index, "_id": id}});
+        let source = json!({"id": id, "@timestamp": ms, "title": title, "body": body});
+        out.push_str(&format!("{action}\n{source}\n"));
+    }
+    out
+}
+
+/// A fresh root with `raw-sort-ties` carrying `spock.timestamp-field = @timestamp` and the
+/// equal-timestamp corpus from the capture rig.
+async fn raw_sort_ties_root() -> (TempDir, TempDir, Namespace, IndexRef) {
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(RAW_SORT_TIES_INDEX).unwrap();
+    create_index(&index, Some(TS_FIELD)).await;
+    let bulk = raw_sort_ties_bulk_lines(RAW_SORT_TIES_INDEX);
+    load_bulk(
+        &index,
+        batch_dir.path(),
+        "raw-sort-ties-seed.ndjson",
+        &bulk,
+        1,
+    )
+    .await;
+    (root_dir, batch_dir, ns, index)
+}
+
 /// A running server; dropping it stops it.
 struct Server {
     base: String,
@@ -2216,8 +2302,7 @@ fn fixture_msearch_response_item(name: &str) -> Value {
     fixture_msearch_exchange(name)["response"]["body"]["responses"][0].clone()
 }
 
-fn fixture_msearch_ndjson(name: &str) -> String {
-    let exchange = fixture_msearch_exchange(name);
+fn exchange_ndjson(exchange: &Value) -> String {
     let lines = exchange["request"]["body"]["ndjson"].as_array().unwrap();
     format!(
         "{}\n",
@@ -2227,6 +2312,10 @@ fn fixture_msearch_ndjson(name: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     )
+}
+
+fn fixture_msearch_ndjson(name: &str) -> String {
+    exchange_ndjson(&fixture_msearch_exchange(name))
 }
 
 fn without_took(mut v: Value) -> Value {
@@ -2412,5 +2501,255 @@ async fn terms_rejections_are_explicit_through_search_and_msearch() {
         store.counters().snapshot(),
         before_msearch,
         "msearch rejection must not read storage"
+    );
+}
+
+/// Captured `raw-data-sort` and `raw-data-sort-ties` fixtures replay exactly through HTTP
+/// `_search` and `_msearch`: pinned hit order, `_source`, `fields` and `[timestamp_ms, _doc]`
+/// sort arrays, with warm repeats reading no storage.
+#[tokio::test]
+async fn raw_data_sort_fixtures_match_through_search_and_msearch() {
+    // raw-data-sort.json over the attribute corpus.
+    {
+        let (_root, _batches, ns, index) = attribute_root().await;
+        let store = index.store().clone();
+        let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+        let exchange = fixture("raw-data-sort.json")["exchanges"][0].clone();
+        let body = fixture_request_body("raw-data-sort.json");
+        let expected = exchange["response"]["body"]["responses"][0].clone();
+
+        let first = server.search(ATTRIBUTE_INDEX, body.clone()).await;
+        assert_eq!(
+            first["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["_id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["at-end", "success", "other-service", "retry", "at-start"]
+        );
+        assert_eq!(
+            without_took(first.clone()),
+            without_took_and_status(expected.clone()),
+            "raw-data-sort _search"
+        );
+        assert_eq!(
+            first["hits"]["hits"][0]["sort"],
+            json!([1_797_768_179_999i64, 5])
+        );
+        assert_eq!(first["hits"]["max_score"], Value::Null);
+        assert_eq!(
+            first["hits"]["hits"][0]["_source"],
+            expected["hits"]["hits"][0]["_source"]
+        );
+
+        let warmed = store.counters().snapshot();
+        let again = server.search(ATTRIBUTE_INDEX, body).await;
+        assert_eq!(
+            without_took(again),
+            without_took(first),
+            "raw-data-sort warm _search"
+        );
+        assert_eq!(
+            store.counters().snapshot(),
+            warmed,
+            "raw-data-sort warm _search read storage"
+        );
+
+        let ndjson = exchange_ndjson(&exchange);
+        let (status, ctype, envelope) = server
+            .send(
+                "POST",
+                "/_msearch?max_concurrent_shard_requests=5",
+                Some(&Value::String(ndjson)),
+            )
+            .await;
+        assert_eq!(status, 200, "{envelope}");
+        assert!(ctype.starts_with("application/json"), "{ctype}");
+        let items = envelope["responses"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{envelope}");
+        assert_eq!(
+            without_took(items[0].clone()),
+            without_took(expected),
+            "raw-data-sort _msearch item"
+        );
+    }
+
+    // raw-data-sort-ties.json over raw-sort-ties: desc and asc exchanges.
+    {
+        let (_root, _batches, ns, index) = raw_sort_ties_root().await;
+        let store = index.store().clone();
+        let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+        let fixture = fixture("raw-data-sort-ties.json");
+        let exchanges = fixture["exchanges"].as_array().unwrap();
+        assert_eq!(exchanges.len(), 2);
+        for (index, exchange) in exchanges.iter().enumerate() {
+            let order = if index == 0 { "desc" } else { "asc" };
+            let body = exchange["request"]["body"]["ndjson"][1].clone();
+            let expected = exchange["response"]["body"]["responses"][0].clone();
+            let first = server.search(RAW_SORT_TIES_INDEX, body.clone()).await;
+            assert_eq!(
+                without_took(first.clone()),
+                without_took_and_status(expected.clone()),
+                "raw-data-sort-ties {order} _search"
+            );
+            let hits = first["hits"]["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 8, "{order}");
+            for hit in hits {
+                assert!(hit["_score"].is_null(), "{order}: {hit}");
+                assert_eq!(hit["sort"].as_array().unwrap().len(), 2, "{order}: {hit}");
+            }
+            let expected_hits = expected["hits"]["hits"].as_array().unwrap();
+            assert_eq!(
+                hits.iter()
+                    .map(|h| h["_id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                expected_hits
+                    .iter()
+                    .map(|h| h["_id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                "{order}: hit order"
+            );
+            assert_eq!(
+                hits.iter().map(|h| h["sort"].clone()).collect::<Vec<_>>(),
+                expected_hits
+                    .iter()
+                    .map(|h| h["sort"].clone())
+                    .collect::<Vec<_>>(),
+                "{order}: sort arrays"
+            );
+            assert_eq!(
+                hits.iter()
+                    .map(|h| h["_source"].clone())
+                    .collect::<Vec<_>>(),
+                expected_hits
+                    .iter()
+                    .map(|h| h["_source"].clone())
+                    .collect::<Vec<_>>(),
+                "{order}: _source"
+            );
+
+            let warmed = store.counters().snapshot();
+            let again = server.search(RAW_SORT_TIES_INDEX, body).await;
+            assert_eq!(
+                without_took(again),
+                without_took(first),
+                "raw-data-sort-ties {order} warm _search"
+            );
+            assert_eq!(
+                store.counters().snapshot(),
+                warmed,
+                "raw-data-sort-ties {order} warm _search read storage"
+            );
+
+            let ndjson = exchange_ndjson(exchange);
+            let (status, ctype, envelope) = server
+                .send(
+                    "POST",
+                    "/_msearch?max_concurrent_shard_requests=5",
+                    Some(&Value::String(ndjson)),
+                )
+                .await;
+            assert_eq!(status, 200, "{order}: {envelope}");
+            assert!(ctype.starts_with("application/json"), "{order}: {ctype}");
+            let items = envelope["responses"].as_array().unwrap();
+            assert_eq!(items.len(), 1, "{order}: {envelope}");
+            assert_eq!(
+                without_took(items[0].clone()),
+                without_took(expected),
+                "raw-data-sort-ties {order} _msearch item"
+            );
+        }
+    }
+}
+
+/// Unsupported Raw Data sort shapes are explicit 400 `parsing_exception`s through `_search`
+/// and `_msearch` with zero storage requests.
+#[tokio::test]
+async fn raw_data_sort_rejections_are_explicit_through_http() {
+    let (_root, _batches, ns, index) = attribute_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let _ = server.search(ATTRIBUTE_INDEX, json!({"size": 0})).await;
+
+    let bad = [
+        json!({"sort": []}),
+        json!({"sort": [{"title": {"order": "desc"}}]}),
+        json!({"sort": [{"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"_doc": {"order": "desc"}}, {"@timestamp": {"order": "desc"}}]}),
+        json!({"sort": [{"title": {"order": "desc"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "asc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "extra": 1, "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "keyword"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc", "unmapped_type": "boolean"}},
+        ]}),
+        json!({"sort": [{"@timestamp": {"unmapped_type": 1}}]}),
+    ];
+    for body in &bad {
+        let before = store.counters().snapshot();
+        let (status, _, error) = server
+            .send("POST", &format!("/{ATTRIBUTE_INDEX}/_search"), Some(body))
+            .await;
+        assert_eq!(status, 400, "{body}: {error}");
+        assert_eq!(
+            error["error"]["type"], "parsing_exception",
+            "{body}: {error}"
+        );
+        assert_eq!(
+            store.counters().snapshot(),
+            before,
+            "{body}: rejected request read storage"
+        );
+    }
+
+    let one = json!({"sort": [
+        {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+        {"_doc": {"order": "asc"}},
+    ]});
+    let ndjson = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"index": ATTRIBUTE_INDEX})).unwrap(),
+        serde_json::to_string(&one).unwrap()
+    );
+    let before = store.counters().snapshot();
+    let (status, _, envelope) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    let item = &envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(item["error"]["type"], "parsing_exception", "{item}");
+    assert_eq!(
+        store.counters().snapshot(),
+        before,
+        "msearch rejected sort read storage"
     );
 }

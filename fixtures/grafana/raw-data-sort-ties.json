@@ -1,0 +1,520 @@
+{
+  "label": "raw-data-sort-ties",
+  "source": ".state/captures/capture.jsonl: lines 1-3",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "raw-sort-ties",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "fields": [
+                {
+                  "field": "@timestamp",
+                  "format": "strict_date_optional_time_nanos"
+                }
+              ],
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "*"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 500,
+              "sort": [
+                {
+                  "@timestamp": {
+                    "order": "desc",
+                    "unmapped_type": "boolean"
+                  }
+                },
+                {
+                  "_doc": {
+                    "order": "desc"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 8,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": [
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "at-end",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-end",
+                      "@timestamp": 1797768179999,
+                      "title": "checkout",
+                      "body": "sort tie row at the end of the window"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:59.999Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768179999,
+                      7
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "pair-beta",
+                    "_score": null,
+                    "_source": {
+                      "id": "pair-beta",
+                      "@timestamp": 1797768120000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted second in the pair group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768120000,
+                      6
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "pair-alpha",
+                    "_score": null,
+                    "_source": {
+                      "id": "pair-alpha",
+                      "@timestamp": 1797768120000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted first in the pair group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768120000,
+                      4
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "unique-mid",
+                    "_score": null,
+                    "_source": {
+                      "id": "unique-mid",
+                      "@timestamp": 1797768090000,
+                      "title": "checkout",
+                      "body": "sort tie row with a unique middle timestamp"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:30.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768090000,
+                      2
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-third",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-third",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted third in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      5
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-second",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-second",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted second in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      3
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-first",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-first",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted first in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      1
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "at-start",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-start",
+                      "@timestamp": 1797768000000,
+                      "title": "checkout",
+                      "body": "sort tie row at the start of the window"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768000000,
+                      0
+                    ]
+                  }
+                ]
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "raw-sort-ties",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "fields": [
+                {
+                  "field": "@timestamp",
+                  "format": "strict_date_optional_time_nanos"
+                }
+              ],
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "*"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 500,
+              "sort": [
+                {
+                  "@timestamp": {
+                    "order": "asc",
+                    "unmapped_type": "boolean"
+                  }
+                },
+                {
+                  "_doc": {
+                    "order": "asc"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 8,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": [
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "at-start",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-start",
+                      "@timestamp": 1797768000000,
+                      "title": "checkout",
+                      "body": "sort tie row at the start of the window"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768000000,
+                      0
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-first",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-first",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted first in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      1
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-second",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-second",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted second in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      3
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "tie-third",
+                    "_score": null,
+                    "_source": {
+                      "id": "tie-third",
+                      "@timestamp": 1797768060000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted third in the tie group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768060000,
+                      5
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "unique-mid",
+                    "_score": null,
+                    "_source": {
+                      "id": "unique-mid",
+                      "@timestamp": 1797768090000,
+                      "title": "checkout",
+                      "body": "sort tie row with a unique middle timestamp"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:30.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768090000,
+                      2
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "pair-alpha",
+                    "_score": null,
+                    "_source": {
+                      "id": "pair-alpha",
+                      "@timestamp": 1797768120000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted first in the pair group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768120000,
+                      4
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "pair-beta",
+                    "_score": null,
+                    "_source": {
+                      "id": "pair-beta",
+                      "@timestamp": 1797768120000,
+                      "title": "checkout",
+                      "body": "sort tie row inserted second in the pair group"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768120000,
+                      6
+                    ]
+                  },
+                  {
+                    "_index": "raw-sort-ties",
+                    "_id": "at-end",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-end",
+                      "@timestamp": 1797768179999,
+                      "title": "checkout",
+                      "body": "sort tie row at the end of the window"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:59.999Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768179999,
+                      7
+                    ]
+                  }
+                ]
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

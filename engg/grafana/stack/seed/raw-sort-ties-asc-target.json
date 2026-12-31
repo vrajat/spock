@@ -1,0 +1,38 @@
+{
+  "refId": "A",
+  "datasource": {
+    "type": "grafana-opensearch-datasource",
+    "uid": "spock-raw-sort"
+  },
+  "query": "*",
+  "queryType": "lucene",
+  "luceneQueryType": "RawData",
+  "alias": "",
+  "metrics": [
+    {
+      "id": "1",
+      "type": "raw_data",
+      "settings": {
+        "size": "500",
+        "order": "asc",
+        "useTimeRange": true
+      }
+    }
+  ],
+  "bucketAggs": [
+    {
+      "id": "2",
+      "type": "date_histogram",
+      "field": "@timestamp",
+      "settings": {
+        "interval": "auto",
+        "min_doc_count": "0",
+        "trimEdges": "0"
+      }
+    }
+  ],
+  "format": "time_series",
+  "timeField": "@timestamp",
+  "intervalMs": 60000,
+  "maxDataPoints": 1000
+}

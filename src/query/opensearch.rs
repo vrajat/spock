@@ -622,8 +622,16 @@ fn parse_sort(val: &Value) -> Parsed<Vec<SortSpec>> {
     let items = val
         .as_array()
         .ok_or_else(|| OsError::parsing("[sort] must be an array"))?;
-    let mut out = vec![];
-    for item in items {
+    if items.len() > 2 {
+        return Err(OsError::parsing(format!(
+            "[sort] supports one timestamp field or the captured two-entry timestamp + [_doc] \
+             shape; got {} entries",
+            items.len()
+        )));
+    }
+    let two_entry = items.len() == 2;
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| OsError::parsing("[sort] entries must be objects"))?;
@@ -646,7 +654,17 @@ fn parse_sort(val: &Value) -> Parsed<Vec<SortSpec>> {
                 "[sort] on [{name}] does not support [{bad}]"
             )));
         }
+        if two_entry && index == 1 && opts.contains_key("unmapped_type") {
+            return Err(OsError::parsing(format!(
+                "[sort] on [{name}] does not support [unmapped_type]"
+            )));
+        }
         let order = match opts.get("order") {
+            None if two_entry => {
+                return Err(OsError::parsing(format!(
+                    "[sort] on [{name}] requires [order]"
+                )));
+            }
             None => SortOrder::Asc,
             Some(Value::String(s)) if s.eq_ignore_ascii_case("asc") => SortOrder::Asc,
             Some(Value::String(s)) if s.eq_ignore_ascii_case("desc") => SortOrder::Desc,
@@ -665,11 +683,36 @@ fn parse_sort(val: &Value) -> Parsed<Vec<SortSpec>> {
                 )));
             }
         };
+        if two_entry && index == 0 && unmapped_type.as_deref() != Some("boolean") {
+            return Err(OsError::parsing(format!(
+                "[sort] on [{name}] requires unmapped_type \"boolean\""
+            )));
+        }
+        if two_entry {
+            // Keep the literal two-entry shape timestamp-then-`_doc`: even when the
+            // configured timestamp field is itself named `_doc`, a duplicate `_doc` pair
+            // must not silently change the requested sort scope.
+            if index == 0 && name.as_str() == "_doc" {
+                return Err(OsError::parsing(
+                    "[sort] first entry must be the timestamp field, not [_doc]",
+                ));
+            }
+            if index == 1 && name.as_str() != "_doc" {
+                return Err(OsError::parsing(format!(
+                    "[sort] second entry must be [_doc], not [{name}]"
+                )));
+            }
+        }
         out.push(SortSpec {
             field: name.clone(),
             order,
             unmapped_type,
         });
+    }
+    if two_entry && out[0].order != out[1].order {
+        return Err(OsError::parsing(
+            "[sort] [_doc] order must match the timestamp entry's order",
+        ));
     }
     Ok(out)
 }
@@ -2950,20 +2993,67 @@ fn resolve_request(
     let mut sort = None;
     if let Some(specs) = &req.sort {
         check_contract("sort", specs.first().map(|s| s.field.as_str()))?;
-        if specs.len() > 1 {
-            let configured = timestamp_name.expect("contract checked");
+        if specs.is_empty() {
+            return Err(OsError::parsing("[sort] must contain at least one field"));
+        }
+        if specs.len() > 2 {
             return Err(OsError::parsing(format!(
-                "[sort] supports a single field; this index's timestamp contract names \
-                 [{configured}]"
+                "[sort] supports one timestamp field or the captured two-entry timestamp + \
+                 [_doc] shape; got {} entries",
+                specs.len()
             )));
         }
-        if let Some(spec) = specs.first() {
+        if specs.len() == 1 {
+            let spec = &specs[0];
+            // A timestamp field may itself be named `_doc`; validate the requested name
+            // against the index's timestamp contract instead of rejecting the literal.
             check_field("sort", &spec.field)?;
             if let Some(field) = timestamp_field {
                 sort = Some(SortField {
                     field,
                     name: spec.field.clone(),
                     order: spec.order,
+                    doc_order: None,
+                });
+            }
+        } else {
+            let (first, second) = (&specs[0], &specs[1]);
+            // This also rejects a duplicate `_doc` pair when the configured timestamp
+            // field is itself named `_doc`, so the two-entry form never widens its scope.
+            if first.field == "_doc" {
+                return Err(OsError::parsing(
+                    "[sort] first entry must be the timestamp field, not [_doc]",
+                ));
+            }
+            if second.field != "_doc" {
+                return Err(OsError::parsing(format!(
+                    "[sort] second entry must be [_doc], not [{}]",
+                    second.field
+                )));
+            }
+            if first.unmapped_type.as_deref() != Some("boolean") {
+                return Err(OsError::parsing(format!(
+                    "[sort] on [{}] requires [unmapped_type] \"boolean\"",
+                    first.field
+                )));
+            }
+            if second.unmapped_type.is_some() {
+                return Err(OsError::parsing(
+                    "[sort] on [_doc] does not support [unmapped_type]",
+                ));
+            }
+            if first.order != second.order {
+                return Err(OsError::parsing(
+                    "[sort] [_doc] order must match the timestamp entry's order",
+                ));
+            }
+            check_field("sort", &first.field)?;
+            if let Some(field) = timestamp_field {
+                sort = Some(SortField {
+                    field,
+                    name: first.field.clone(),
+                    order: first.order,
+                    doc_order: Some(second.order),
                 });
             }
         }
@@ -3308,7 +3398,7 @@ pub async fn search_http_response(
                                 score: if sorted { None } else { Some(loaded.hit.score) },
                                 source: req.source.then(|| flatten_source(&loaded.hit.source)),
                                 fields,
-                                sort: sorted.then(|| vec![loaded.sort]),
+                                sort: loaded.sort,
                             }
                         })
                         .collect();
@@ -3411,7 +3501,7 @@ pub async fn search_http_response(
                         score: if sorted { None } else { Some(loaded.hit.score) },
                         source: req.source.then(|| flatten_source(&loaded.hit.source)),
                         fields,
-                        sort: sorted.then(|| vec![loaded.sort]),
+                        sort: loaded.sort,
                     }
                 })
                 .collect();

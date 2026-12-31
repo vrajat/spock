@@ -29,6 +29,7 @@ use tantivy::{
 
 use crate::format::schema::{Attr, SpockSchema};
 use crate::format::synonyms::SynonymConfig;
+use crate::query::sort::{TimestampDocCollector, TimestampDocKey, TimestampDocOrder};
 use crate::query::synonyms::{self, ResolvedSynonyms};
 use crate::storage::Store;
 use crate::{Error, Result};
@@ -89,11 +90,17 @@ pub enum SortOrder {
 }
 
 /// A sort by the typed timestamp date fast field.
+///
+/// `doc_order` is `None` for the existing single-field timestamp sort: Tantivy's top-k breaks
+/// equal timestamps by ascending `DocAddress` regardless of `order`. It is `Some(order)` for
+/// the captured Raw Data two-entry `[timestamp, _doc]` shape, which breaks equal timestamps by
+/// the pinned view's composite `_doc` ordinal in the requested direction at the collector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SortField {
     pub field: Field,
     pub name: String,
     pub order: SortOrder,
+    pub doc_order: Option<SortOrder>,
 }
 
 /// One term-dictionary range that must be expanded and warmed before the sync step.
@@ -207,6 +214,9 @@ impl HistogramFruit {
 
 /// `(total matches, sorted top docs, histogram fruit)` from one search pass.
 type SortedAggFruit = (usize, Vec<(Option<DateTime>, DocAddress)>, HistogramFruit);
+/// `(total matches, timestamp+_doc top docs, histogram fruit)` from one search pass.
+type TimestampDocFruit = Vec<(TimestampDocKey, DocAddress)>;
+type TimestampDocAggFruit = (usize, TimestampDocFruit, HistogramFruit);
 /// `(total matches, scored top docs, histogram fruit)` from one search pass.
 type ScoredAggFruit = (usize, Vec<(Score, DocAddress)>, HistogramFruit);
 
@@ -581,8 +591,10 @@ fn delegate_leaf(q: &str, parser: &QueryParser, leaf: UserInputLeaf) -> Result<B
 #[derive(Debug)]
 struct CollectedDoc {
     score: Score,
-    /// The timestamp fast-field value in epoch milliseconds when the search is sorted.
-    sort_value: Option<i64>,
+    /// The OpenSearch `sort` array when the search is sorted: `[timestamp_ms]` for the
+    /// existing single-field sort or `[timestamp_ms, _doc_ordinal]` for the two-entry Raw Data
+    /// shape. `None` when ordered by score.
+    sort: Option<Vec<Option<i64>>>,
     addr: DocAddress,
 }
 
@@ -625,10 +637,10 @@ pub struct Warmed {
     histogram: Option<DateHistogramPlan>,
 }
 
-/// One loaded hit with the optional sort key and its document address.
+/// One loaded hit with the optional sort array and its document address.
 pub(crate) struct LoadedHit {
     pub(crate) hit: Hit,
-    pub(crate) sort: Option<i64>,
+    pub(crate) sort: Option<Vec<Option<i64>>>,
     pub(crate) addr: DocAddress,
 }
 
@@ -1767,21 +1779,51 @@ impl SnapshotSearcher {
     }
 }
 
+fn tantivy_order(order: SortOrder) -> Order {
+    match order {
+        SortOrder::Asc => Order::Asc,
+        SortOrder::Desc => Order::Desc,
+    }
+}
+
+/// Maps a timestamp+`_doc` collector hit to the response's two-element sort array
+/// `[timestamp_millis_or_null, composite_doc_ordinal]`.
+fn timestamp_doc_collected(key: TimestampDocKey, addr: DocAddress) -> Result<CollectedDoc> {
+    let doc_ordinal = i64::try_from(key.doc_ordinal).map_err(|_| {
+        Error::Invalid(format!(
+            "_doc ordinal {} exceeds the response integer range",
+            key.doc_ordinal
+        ))
+    })?;
+    Ok(CollectedDoc {
+        score: 0.0,
+        sort: Some(vec![key.timestamp_millis, Some(doc_ordinal)]),
+        addr,
+    })
+}
+
 impl Warmed {
     /// The sync step: top `k` and the exact match count. It runs on a blocking thread and
     /// reads only what the warm-up loaded.
     ///
     /// The collector choice:
     /// - Score ordering uses `TopDocs::order_by_score()` (BM25 with block-max WAND pruning).
-    /// - Timestamp ordering uses `TopDocs::order_by_fast_field::<DateTime>(name, order)`, which
-    ///   is Tantivy's `SortByStaticFastValue` over the date fast column. [`FastFieldRangeQuery`]
-    ///   and this collector both read the column header and values through `FastFieldReaders`
-    ///   during this synchronous step, which is why the whole `.fast` file is warmed first.
+    /// - The existing single-field timestamp ordering uses
+    ///   `TopDocs::order_by_fast_field::<DateTime>(name, order)`, which is Tantivy's
+    ///   `SortByStaticFastValue` over the date fast column.
+    /// - The Raw Data two-entry `[timestamp, _doc]` shape uses [`TimestampDocCollector`], whose
+    ///   key is `(timestamp_millis, composite _doc ordinal)` with the requested direction for
+    ///   each and missing timestamps last in both directions. The key is complete before the
+    ///   top-k cutoff, so a tie group larger than `k` still selects the exact prefix.
     ///
-    /// Ties: Tantivy's `TopNComputer` always breaks equal sort keys by ascending `DocAddress`
-    /// (`segment_ord`, then local `doc_id`), regardless of whether the order is asc or desc.
-    /// The match count still comes from `Count` in the same pass, so a sorted `size: 0` query
-    /// remains exact.
+    /// [`FastFieldRangeQuery`] and these collectors read the date column header and values
+    /// through `FastFieldReaders` during this synchronous step, which is why the whole `.fast`
+    /// file is warmed first.
+    ///
+    /// Single-field ties: Tantivy's `TopNComputer` always breaks equal sort keys by ascending
+    /// `DocAddress` (`segment_ord`, then local `doc_id`), regardless of whether the order is
+    /// asc or desc. The match count still comes from `Count` in the same pass, so a sorted
+    /// `size: 0` query remains exact.
     ///
     /// [`FastFieldRangeQuery`]: tantivy::query::FastFieldRangeQuery
     pub async fn collect(&self) -> Result<Collected> {
@@ -1791,49 +1833,93 @@ impl Warmed {
         let collected = crate::storage::spawn_blocking(move || -> Result<Collected> {
             match sort {
                 Some(sort) => {
-                    let order = match sort.order {
-                        SortOrder::Asc => Order::Asc,
-                        SortOrder::Desc => Order::Desc,
-                    };
-                    let top_collector = TopDocs::with_limit(k)
-                        .order_by_fast_field::<DateTime>(sort.name.clone(), order);
-                    match histogram {
-                        Some(plan) => {
-                            let collector = DateHistogramCollector { plan: plan.clone() };
-                            let (total, top, counts): SortedAggFruit =
-                                searcher.search(&*query, &(Count, top_collector, collector))?;
-                            let top = top
-                                .into_iter()
-                                .map(|(value, addr)| CollectedDoc {
-                                    score: 0.0,
-                                    sort_value: value.map(DateTime::into_timestamp_millis),
-                                    addr,
-                                })
-                                .collect();
-                            Ok(Collected {
-                                total: total as u64,
-                                sorted: true,
-                                top,
-                                histogram: Some(histogram_buckets(&plan, &counts)),
-                            })
+                    let order = tantivy_order(sort.order);
+                    match sort.doc_order {
+                        Some(doc_order) => {
+                            let top_collector = TimestampDocCollector::new(
+                                &searcher,
+                                sort.name.clone(),
+                                TimestampDocOrder::new(order, tantivy_order(doc_order)),
+                                k,
+                            );
+                            match histogram {
+                                Some(plan) => {
+                                    let collector = DateHistogramCollector { plan: plan.clone() };
+                                    let (total, top, counts): TimestampDocAggFruit = searcher
+                                        .search(&*query, &(Count, top_collector, collector))?;
+                                    let top = top
+                                        .into_iter()
+                                        .map(|(key, addr)| timestamp_doc_collected(key, addr))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    Ok(Collected {
+                                        total: total as u64,
+                                        sorted: true,
+                                        top,
+                                        histogram: Some(histogram_buckets(&plan, &counts)),
+                                    })
+                                }
+                                None => {
+                                    let (total, top): (usize, TimestampDocFruit) =
+                                        searcher.search(&*query, &(Count, top_collector))?;
+                                    let top = top
+                                        .into_iter()
+                                        .map(|(key, addr)| timestamp_doc_collected(key, addr))
+                                        .collect::<Result<Vec<_>>>()?;
+                                    Ok(Collected {
+                                        total: total as u64,
+                                        sorted: true,
+                                        top,
+                                        histogram: None,
+                                    })
+                                }
+                            }
                         }
                         None => {
-                            let (total, top): (usize, Vec<(Option<DateTime>, DocAddress)>) =
-                                searcher.search(&*query, &(Count, top_collector))?;
-                            let top = top
-                                .into_iter()
-                                .map(|(value, addr)| CollectedDoc {
-                                    score: 0.0,
-                                    sort_value: value.map(DateTime::into_timestamp_millis),
-                                    addr,
-                                })
-                                .collect();
-                            Ok(Collected {
-                                total: total as u64,
-                                sorted: true,
-                                top,
-                                histogram: None,
-                            })
+                            let top_collector = TopDocs::with_limit(k)
+                                .order_by_fast_field::<DateTime>(sort.name.clone(), order);
+                            match histogram {
+                                Some(plan) => {
+                                    let collector = DateHistogramCollector { plan: plan.clone() };
+                                    let (total, top, counts): SortedAggFruit = searcher
+                                        .search(&*query, &(Count, top_collector, collector))?;
+                                    let top = top
+                                        .into_iter()
+                                        .map(|(value, addr)| CollectedDoc {
+                                            score: 0.0,
+                                            sort: Some(vec![
+                                                value.map(DateTime::into_timestamp_millis),
+                                            ]),
+                                            addr,
+                                        })
+                                        .collect();
+                                    Ok(Collected {
+                                        total: total as u64,
+                                        sorted: true,
+                                        top,
+                                        histogram: Some(histogram_buckets(&plan, &counts)),
+                                    })
+                                }
+                                None => {
+                                    let (total, top): (usize, Vec<(Option<DateTime>, DocAddress)>) =
+                                        searcher.search(&*query, &(Count, top_collector))?;
+                                    let top = top
+                                        .into_iter()
+                                        .map(|(value, addr)| CollectedDoc {
+                                            score: 0.0,
+                                            sort: Some(vec![
+                                                value.map(DateTime::into_timestamp_millis),
+                                            ]),
+                                            addr,
+                                        })
+                                        .collect();
+                                    Ok(Collected {
+                                        total: total as u64,
+                                        sorted: true,
+                                        top,
+                                        histogram: None,
+                                    })
+                                }
+                            }
                         }
                     }
                 }
@@ -1848,7 +1934,7 @@ impl Warmed {
                             .into_iter()
                             .map(|(score, addr)| CollectedDoc {
                                 score,
-                                sort_value: None,
+                                sort: None,
                                 addr,
                             })
                             .collect();
@@ -1866,7 +1952,7 @@ impl Warmed {
                             .into_iter()
                             .map(|(score, addr)| CollectedDoc {
                                 score,
-                                sort_value: None,
+                                sort: None,
                                 addr,
                             })
                             .collect();
@@ -1893,29 +1979,51 @@ impl Warmed {
         let collected = crate::storage::spawn_blocking(move || -> Result<Collected> {
             match sort {
                 Some(sort) => {
-                    let order = match sort.order {
-                        SortOrder::Asc => Order::Asc,
-                        SortOrder::Desc => Order::Desc,
-                    };
-                    let top_collector = TopDocs::with_limit(k)
-                        .order_by_fast_field::<DateTime>(sort.name.clone(), order);
-                    let top: Vec<(Option<DateTime>, DocAddress)> =
-                        searcher.search(&*query, &top_collector)?;
-                    let total = top.len() as u64;
-                    let top = top
-                        .into_iter()
-                        .map(|(value, addr)| CollectedDoc {
-                            score: 0.0,
-                            sort_value: value.map(DateTime::into_timestamp_millis),
-                            addr,
-                        })
-                        .collect();
-                    Ok(Collected {
-                        total,
-                        sorted: true,
-                        top,
-                        histogram: None,
-                    })
+                    let order = tantivy_order(sort.order);
+                    match sort.doc_order {
+                        Some(doc_order) => {
+                            let top_collector = TimestampDocCollector::new(
+                                &searcher,
+                                sort.name.clone(),
+                                TimestampDocOrder::new(order, tantivy_order(doc_order)),
+                                k,
+                            );
+                            let top: TimestampDocFruit =
+                                searcher.search(&*query, &top_collector)?;
+                            let total = top.len() as u64;
+                            let top = top
+                                .into_iter()
+                                .map(|(key, addr)| timestamp_doc_collected(key, addr))
+                                .collect::<Result<Vec<_>>>()?;
+                            Ok(Collected {
+                                total,
+                                sorted: true,
+                                top,
+                                histogram: None,
+                            })
+                        }
+                        None => {
+                            let top_collector = TopDocs::with_limit(k)
+                                .order_by_fast_field::<DateTime>(sort.name.clone(), order);
+                            let top: Vec<(Option<DateTime>, DocAddress)> =
+                                searcher.search(&*query, &top_collector)?;
+                            let total = top.len() as u64;
+                            let top = top
+                                .into_iter()
+                                .map(|(value, addr)| CollectedDoc {
+                                    score: 0.0,
+                                    sort: Some(vec![value.map(DateTime::into_timestamp_millis)]),
+                                    addr,
+                                })
+                                .collect();
+                            Ok(Collected {
+                                total,
+                                sorted: true,
+                                top,
+                                histogram: None,
+                            })
+                        }
+                    }
                 }
                 None => {
                     let top: Vec<(Score, DocAddress)> =
@@ -1925,7 +2033,7 @@ impl Warmed {
                         .into_iter()
                         .map(|(score, addr)| CollectedDoc {
                             score,
-                            sort_value: None,
+                            sort: None,
                             addr,
                         })
                         .collect();
@@ -1976,23 +2084,19 @@ impl Warmed {
             .iter()
             .skip(from)
             .take(size)
-            .map(|entry| (entry.score, entry.sort_value, entry.addr))
+            .map(|entry| (entry.score, entry.sort.clone(), entry.addr))
             .collect();
-        let fetch = try_join_all(
-            entries
-                .into_iter()
-                .map(|(score, sort_value, addr)| async move {
-                    let doc: TantivyDocument = s.searcher.doc_async(addr).await?;
-                    Ok::<_, Error>((score, sort_value, addr, doc))
-                }),
-        );
+        let fetch = try_join_all(entries.into_iter().map(|(score, sort, addr)| async move {
+            let doc: TantivyDocument = s.searcher.doc_async(addr).await?;
+            Ok::<_, Error>((score, sort, addr, doc))
+        }));
         let docs = s.store.counters().count_rounds(1, fetch).await?;
         let hits = docs
             .into_iter()
-            .map(|(score, sort_value, addr, doc)| {
+            .map(|(score, sort, addr, doc)| {
                 Ok(LoadedHit {
                     hit: s.hit(score, &doc)?,
-                    sort: sort_value,
+                    sort,
                     addr,
                 })
             })

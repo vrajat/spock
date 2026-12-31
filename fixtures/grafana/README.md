@@ -101,7 +101,8 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `count-panel-body-timeout` | Same with query `body:timeout`: buckets `2, 1, 1` |
 | `terms-service-breakdown` | The stock service-breakdown panel shape: `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true` then `_msearch` with Terms `3` over Date Histogram `2`, field `container`, interval `1m`, buckets `worker/db/api` each with inner `worker=[2,1,0]`, `db=[0,1,0]`, `api=[0,0,1]` |
 | `terms-only` | The same Count grouped by `container` with only the Terms bucket (`3`): one `_msearch`, no `_settings`; buckets `worker=3, db=1, api=1` |
-| `raw-data-sort` | The stock `Raw Data` query type: one `_msearch` with `sort: [@timestamp desc, _doc desc]` (the two-entry sort behind GitHub #2 item 5's `[sort] supports a single field` report), `fields` echo, `size: 500`; hits `at-end, success, other-service, retry, at-start` |
+| `raw-data-sort` | The stock `Raw Data` query type: one `_msearch` with `sort: [@timestamp desc, _doc desc]` (the two-entry sort behind GitHub #2 item 5's `[sort] supports a single field` report), `fields` echo, `size: 500`; hits `at-end, success, other-service, retry, at-start`; the corpus has no equal timestamps |
+| `raw-data-sort-ties` | The Raw Data equal-timestamp tie reference (#42): two `_msearch` exchanges, desc then asc, over `raw-sort-ties` (eight docs with a three-doc tie at 1797768060000 and a two-doc tie at 1797768120000); pins `sort: [@timestamp order, _doc order]`, exact hit order and `[timestamp_ms, _doc]` arrays (`[1797768060000, 5/3/1]` desc, `[1797768060000, 1/3/5]` asc) |
 | `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
 | `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
@@ -245,10 +246,43 @@ The three captured shapes:
   `[timestamp_ms, _doc]` (`[1797768179999, 5]` down to
   `[1797768000000, 1]`). The attribute corpus has no two documents sharing a
   timestamp, so this fixture pins the two-entry `@timestamp desc, _doc desc`
-  request but does not pin `_doc` tie-break semantics; the queued Raw Data
-  implementation should cover a same-timestamp tie case separately. No
-  implementation change is part of this capture; the Raw Data sort stays
-  queued, and this fixture is its compatibility reference.
+  request but does not include a same-timestamp tie; tie semantics are pinned
+  by `raw-data-sort-ties` below. The Raw Data sort two-entry shape is
+  implemented in the server under #42; this fixture remains the compatibility
+  reference for the seven-event attribute corpus.
+
+### Raw Data equal-timestamp ties (#42)
+
+`raw-data-sort-ties` uses the separate `raw-sort-ties` index seeded by
+`engg/grafana/stack/drive_raw_sort.sh` from
+`seed/raw-sort-ties-{mapping.json,seed.ndjson}`: one shard, eight docs in one
+segment, with a three-document tie at `1797768060000` (`tie-first` doc 1,
+`tie-second` doc 3, `tie-third` doc 5, deliberately non-contiguous) and a
+two-document tie at `1797768120000` (`pair-alpha` doc 4, `pair-beta` doc 6).
+The same fixture holds two exchanges, desc then asc, with only the requested
+`@timestamp` and `_doc` orders changing:
+
+- Desc returns `at-end, pair-beta, pair-alpha, unique-mid, tie-third,
+  tie-second, tie-first, at-start` with sort arrays `[1797768179999, 7]`,
+  `[1797768120000, 6]`, `[1797768120000, 4]`, ..., `[1797768060000, 5]`,
+  `[1797768060000, 3]`, `[1797768060000, 1]`, `[1797768000000, 0]`.
+- Asc returns `at-start, tie-first, tie-second, tie-third, unique-mid,
+  pair-alpha, pair-beta, at-end` with sort arrays `[1797768000000, 0]`,
+  `[1797768060000, 1]`, `[1797768060000, 3]`, `[1797768060000, 5]`, ...,
+  `[1797768179999, 7]`.
+
+OpenSearch honors the requested `_doc` direction in both directions. In
+Spock `_doc` is a snapshot-local composite ordinal
+`sum(max_doc of preceding view-ordered segments) + doc_id`, not a global
+document number or stable identity: it can change after refresh, merge, or a
+new snapshot. The single-segment `raw-sort-ties` fixture yields the same 0..7
+values; multi-segment tests compute expected ordinals from each segment's
+`max_doc` rather than hardcoding OpenSearch's numbers. Regenerate with:
+
+```sh
+cd engg/grafana/stack
+flock /tmp/spock-grafana-stack.lock bash -c './run.sh && ./drive_raw_sort.sh'
+```
 
 ## What the capture proves
 

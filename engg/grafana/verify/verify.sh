@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify stock Grafana 13.4.1 (grafana-opensearch-datasource 2.34.9) pointed
-# directly at a running `spock serve` (#23 task C, #34 attribute filter, #41 terms). No
-# OpenSearch server or OpenSearch plugin is involved.
+# directly at a running `spock serve` (#23 task C, #34 attribute filter, #41 terms,
+# #42 Raw Data sort). No OpenSearch server or OpenSearch plugin is involved.
 #
 #   bash engg/grafana/verify/verify.sh [--keep]
 #   NODE_PATH=/path/to/node_modules bash engg/grafana/verify/verify.sh [--keep]
@@ -9,7 +9,8 @@
 # Run from anywhere (paths resolve from this file); usually from the repo root.
 # Builds spock with --features server, seeds a fresh file:// root with the
 # seven-event checkout corpus (#26), the seven-event attribute corpus
-# (#31/#34) and a built-in collision document through the CLI, starts
+# (#31/#34), the eight-event equal-timestamp Raw Data corpus (#42) and a
+# built-in collision document through the CLI, starts
 # `spock serve` on 127.0.0.1, runs Grafana (network host, bound to 127.0.0.1)
 # with the pinned data source plugin mounted read-only, creates the data
 # sources through the admin API, and runs the checks below. Every check prints
@@ -84,12 +85,15 @@ DS_ZIP_URL="https://grafana.com/api/plugins/$DS_ID/versions/$DS_VERSION/download
 DS_UID=spock-checkout
 ATTRIBUTE_DS_UID=spock-attributes
 COLLISION_DS_UID=spock-collision
+RAW_SORT_DS_UID=spock-raw-sort
 NAMESPACE=verify
 INDEX=checkout-logs
 ATTRIBUTE_INDEX=attribute-logs
 COLLISION_INDEX=collision-logs
+RAW_SORT_INDEX=raw-sort-ties
 SEED="$REPO_ROOT/engg/grafana/stack/seed/seed.ndjson"
 ATTRIBUTE_SEED="$REPO_ROOT/engg/grafana/stack/seed/attribute-seed.ndjson"
+RAW_SORT_SEED="$REPO_ROOT/engg/grafana/stack/seed/raw-sort-ties-seed.ndjson"
 FIXTURES_DIR="$REPO_ROOT/fixtures/grafana"
 VERIFY_DIR="$SCRIPT_DIR"
 
@@ -320,6 +324,14 @@ EOF
         load --batch "$COLLISION_SEED" --batch-id 1
 } >"$LOGS/seed-collision.log" 2>&1
 
+echo ">> seeding $RAW_SORT_INDEX (eight-event equal-timestamp Raw Data corpus)"
+{
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$RAW_SORT_INDEX" \
+        create --timestamp-field @timestamp
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$RAW_SORT_INDEX" \
+        load --batch "$RAW_SORT_SEED" --batch-id 1
+} >"$LOGS/seed-raw-sort.log" 2>&1
+
 # --- 3. start spock serve and Grafana --------------------------------------
 pick_port() {
     python3 - <<'PY'
@@ -406,10 +418,12 @@ export GRAFANA_URL="$GRAFANA_BASE"
 export DS_UID
 export ATTRIBUTE_DS_UID
 export COLLISION_DS_UID
+export RAW_SORT_DS_UID
 export SPOCK_VERSION
 export DUMPS
 export ATTRIBUTE_INDEX
 export COLLISION_INDEX
+export RAW_SORT_INDEX
 export FIXTURES_DIR
 
 python3 - <<'PY'
@@ -426,12 +440,14 @@ GRAFANA = os.environ["GRAFANA_URL"].rstrip("/")
 DS_UID = os.environ["DS_UID"]
 ATTRIBUTE_DS_UID = os.environ["ATTRIBUTE_DS_UID"]
 COLLISION_DS_UID = os.environ["COLLISION_DS_UID"]
+RAW_SORT_DS_UID = os.environ["RAW_SORT_DS_UID"]
 SPOCK_VERSION = os.environ["SPOCK_VERSION"]
 DUMPS = Path(os.environ["DUMPS"])
 DUMPS.mkdir(parents=True, exist_ok=True)
 AUTH = "Basic " + base64.b64encode(b"admin:admin").decode()
 ATTRIBUTE_INDEX = os.environ["ATTRIBUTE_INDEX"]
 COLLISION_INDEX = os.environ["COLLISION_INDEX"]
+RAW_SORT_INDEX = os.environ["RAW_SORT_INDEX"]
 FIXTURES_DIR = Path(os.environ["FIXTURES_DIR"])
 
 FROM_MS = 1797768000000
@@ -524,7 +540,14 @@ def check_seed_count():
     coll = jbody("seed-collision-count", raw)
     assert status == 200, f"collision HTTP {status}: {coll}"
     assert coll.get("count") == 2, f"expected 2 collision docs, got {coll.get('count')!r}"
-    return "/checkout-logs/_count count=7; /attribute-logs/_count count=7; /collision-logs/_count count=2"
+    status, _, raw = http("GET", f"{SPOCK}/{RAW_SORT_INDEX}/_count")
+    raw_sort = jbody("seed-raw-sort-count", raw)
+    assert status == 200, f"raw-sort HTTP {status}: {raw_sort}"
+    assert raw_sort.get("count") == 8, f"expected 8 raw-sort-ties docs, got {raw_sort.get('count')!r}"
+    return (
+        "/checkout-logs/_count count=7; /attribute-logs/_count count=7; "
+        "/collision-logs/_count count=2; /raw-sort-ties/_count count=8"
+    )
 
 
 def create_generic_datasource(name, uid, database, dump_name):
@@ -574,7 +597,13 @@ def create_datasource():
         COLLISION_INDEX,
         "datasource-create-collision",
     )
-    return f"checkout: {summary}; attribute: {add}; collision: {coll}"
+    raw_sort = create_generic_datasource(
+        "Spock raw sort ties",
+        RAW_SORT_DS_UID,
+        RAW_SORT_INDEX,
+        "datasource-create-raw-sort",
+    )
+    return f"checkout: {summary}; attribute: {add}; collision: {coll}; raw-sort: {raw_sort}"
 
 
 def check_save_test():
@@ -1097,6 +1126,93 @@ def check_terms_direct_fixtures():
     return "; ".join(notes)
 
 
+def check_raw_sort_direct_fixtures():
+    notes = []
+    fixtures = [
+        ("raw-data-sort.json", ATTRIBUTE_INDEX),
+        ("raw-data-sort-ties.json", RAW_SORT_INDEX),
+    ]
+    for name, index in fixtures:
+        fixture = json.loads((FIXTURES_DIR / name).read_text())
+        for exchange_index, exchange in enumerate(fixture["exchanges"]):
+            lines = exchange["request"]["body"]["ndjson"]
+            body = lines[1]
+            expected = exchange["response"]["body"]["responses"][0]
+            tag = f"{name}[{exchange_index}]"
+
+            status, _, raw = http(
+                "POST",
+                f"{SPOCK}/{index}/_search",
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            response = jbody(f"raw-sort-search-{name}-{exchange_index}", raw)
+            assert status == 200, f"{tag}: _search HTTP {status}: {response}"
+            got = json.loads(json.dumps(response))
+            got.pop("took", None)
+            got.pop("status", None)
+            want = json.loads(json.dumps(expected))
+            want.pop("took", None)
+            want.pop("status", None)
+            assert got == want, f"{tag}: _search response {got!r}, expected {want!r}"
+            hits = response["hits"]["hits"]
+            expected_hits = expected["hits"]["hits"]
+            assert response["hits"]["max_score"] is None, f"{tag}: max_score"
+            assert all(h.get("_score") is None for h in hits), f"{tag}: _score"
+            assert [h["_id"] for h in hits] == [h["_id"] for h in expected_hits], (
+                f"{tag}: hit ids"
+            )
+            assert [h["sort"] for h in hits] == [h["sort"] for h in expected_hits], (
+                f"{tag}: sort arrays"
+            )
+            assert [h["_source"] for h in hits] == [
+                h["_source"] for h in expected_hits
+            ], f"{tag}: _source"
+            assert [h.get("fields") for h in hits] == [
+                h.get("fields") for h in expected_hits
+            ], f"{tag}: fields"
+
+            ndjson = "\n".join(json.dumps(line) for line in lines) + "\n"
+            status, ctype, raw = http(
+                "POST",
+                f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+                data=ndjson.encode(),
+                headers={"Content-Type": "application/x-ndjson"},
+            )
+            envelope = jbody(f"raw-sort-msearch-{name}-{exchange_index}", raw)
+            assert status == 200, f"{tag}: _msearch HTTP {status}: {envelope}"
+            assert ctype.startswith("application/json"), f"{tag}: content-type {ctype!r}"
+            items = envelope["responses"]
+            assert len(items) == 1, f"{tag}: responses {items!r}"
+            got = json.loads(json.dumps(items[0]))
+            got.pop("took", None)
+            want = json.loads(json.dumps(expected))
+            want.pop("took", None)
+            assert got == want, f"{tag}: _msearch item {got!r}, expected {want!r}"
+            notes.append(
+                f"{tag}: ids={[h['_id'] for h in hits]}, "
+                f"sort={[h['sort'] for h in hits]}"
+            )
+
+    bad = {
+        "sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "asc"}},
+        ]
+    }
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{ATTRIBUTE_INDEX}/_search",
+        data=json.dumps(bad).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    body = jbody("raw-sort-bad-sort", raw)
+    assert status == 400, f"unsupported sort HTTP {status}: {body}"
+    assert_opensearch_error(body, 400, "parsing_exception", "unsupported raw sort")
+    assert "hits" not in body, f"unsupported sort leaked hits: {body}"
+    return "; ".join(notes) + "; mismatched _doc direction -> 400 parsing_exception"
+
+
 def string_column(res, name):
     for frame in res["frames"]:
         fields = frame.get("schema", {}).get("fields", [])
@@ -1308,6 +1424,101 @@ def check_terms_grafana_panels():
     )
 
 
+def check_raw_data_grafana():
+    expected = {
+        "desc": {
+            "ids": [
+                "at-end",
+                "pair-beta",
+                "pair-alpha",
+                "unique-mid",
+                "tie-third",
+                "tie-second",
+                "tie-first",
+                "at-start",
+            ],
+            "times": [
+                1797768179999,
+                1797768120000,
+                1797768120000,
+                1797768090000,
+                1797768060000,
+                1797768060000,
+                1797768060000,
+                1797768000000,
+            ],
+        },
+        "asc": {
+            "ids": [
+                "at-start",
+                "tie-first",
+                "tie-second",
+                "tie-third",
+                "unique-mid",
+                "pair-alpha",
+                "pair-beta",
+                "at-end",
+            ],
+            "times": [
+                1797768000000,
+                1797768060000,
+                1797768060000,
+                1797768060000,
+                1797768090000,
+                1797768120000,
+                1797768120000,
+                1797768179999,
+            ],
+        },
+    }
+    notes = []
+    for order in ("desc", "asc"):
+        extras = {
+            "alias": "",
+            "luceneQueryType": "RawData",
+            "format": "time_series",
+            "timeField": "@timestamp",
+            "metrics": [
+                {
+                    "id": "1",
+                    "type": "raw_data",
+                    "settings": {"size": "500", "order": order, "useTimeRange": True},
+                }
+            ],
+            "bucketAggs": [
+                {
+                    "id": "2",
+                    "type": "date_histogram",
+                    "field": "@timestamp",
+                    "settings": {
+                        "interval": "auto",
+                        "min_doc_count": "0",
+                        "trimEdges": "0",
+                    },
+                }
+            ],
+        }
+        res = ds_query(
+            f"g6-raw-data-{order}", "*", extras, uid=RAW_SORT_DS_UID
+        )
+        frames = res["frames"]
+        assert len(frames) == 1, f"{order}: frames {frames!r}"
+        fields = {
+            field.get("name", field.get("type")): frames[0]["data"]["values"][i]
+            for i, field in enumerate(frames[0].get("schema", {}).get("fields", []))
+        }
+        assert fields["_id"] == expected[order]["ids"], (
+            f"{order}: _id {fields.get('_id')!r}"
+        )
+        assert fields["@timestamp"] == expected[order]["times"], (
+            f"{order}: @timestamp {fields.get('@timestamp')!r}"
+        )
+        notes.append(
+            f"raw-data {order}: ids={fields['_id']}, times={fields['@timestamp']}"
+        )
+    return "; ".join(notes)
+
+
 def collision_query_ids(q, dump_name):
     status, _, raw = http(
         "POST",
@@ -1445,6 +1656,7 @@ check("d.explore-logs", check_explore_logs)
 check("d.count-panel", check_counts)
 check("d.attribute-direct-fixtures", check_attribute_direct_fixtures)
 check("d.terms-direct-fixtures", check_terms_direct_fixtures)
+check("d.raw-sort-direct-fixtures", check_raw_sort_direct_fixtures)
 check("e.msearch-item-error", check_msearch_item_error)
 check("f.unknown-index-field-caps", check_unknown_index_field_caps)
 check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
@@ -1454,6 +1666,7 @@ check("f.over-item-cap-400", check_over_item_cap_msearch)
 check("f.recovery-after-failures", check_recovery_after_failures)
 check("g.attribute-grafana-filter-for-value", check_attribute_grafana_filter_for_value)
 check("g.terms-grafana-panels", check_terms_grafana_panels)
+check("g.raw-data-grafana", check_raw_data_grafana)
 check("g.collision-direct-http", check_collision_direct_http)
 check("g.collision-grafana", check_collision_grafana)
 

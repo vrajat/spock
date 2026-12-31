@@ -3687,6 +3687,15 @@ async fn timestamp_errors_fail_before_any_store_read() {
         json!({"sort": [{"@timestamp": {"unmapped_type": 1}}]}),
         json!({"sort": [{"@timestamp": {"order": "desc", "extra": 1}}]}),
         json!({"sort": [{"@timestamp": {"order": "desc"}, "title": {"order": "asc"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}, {"@timestamp": {"order": "asc", "unmapped_type": "boolean"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}, {"_doc": {"order": "asc"}}]}),
+        json!({"sort": [{"_doc": {"order": "desc"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}, {"_doc": {"order": "desc"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}, {"_doc": {}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"@timestamp": {"unmapped_type": "boolean"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "keyword"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}}, {"_doc": {"order": "desc", "unmapped_type": "boolean"}}]}),
         json!({"docvalue_fields": "..."}),
         json!({"docvalue_fields": [1]}),
         json!({"fields": {}}),
@@ -3727,10 +3736,10 @@ async fn timestamp_errors_fail_before_any_store_read() {
             "title",
         ),
         (
-            json!({"sort": [{"@timestamp": {"order": "desc"}}, {"@timestamp": {"order": "asc"}}]}),
+            json!({"sort": [{"_doc": {"order": "desc"}}]}),
             400,
             "parsing_exception",
-            "single field",
+            "_doc",
         ),
         (
             json!({"docvalue_fields": ["title"]}),
@@ -3983,6 +3992,805 @@ async fn attribute_fixture() -> TsFixture {
         it.collect(),
     ];
     TsFixture::build_segments(segs, &[]).await
+}
+
+fn without_took(mut v: Value) -> Value {
+    v.as_object_mut().unwrap().remove("took");
+    v
+}
+
+fn without_took_and_status(mut v: Value) -> Value {
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("took");
+    obj.remove("status");
+    v
+}
+
+fn raw_sort_ties_doc(id: &str, ts: i64, body: &str) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: "checkout".to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::from([("id".to_string(), Attr::Str(id.to_string()))]),
+        timestamp: Some(ts),
+    }
+}
+
+/// The eight-document `raw-sort-ties` corpus from
+/// `engg/grafana/stack/seed/raw-sort-ties-seed.ndjson`, in seed order.
+fn raw_sort_ties_docs() -> Vec<Doc> {
+    vec![
+        raw_sort_ties_doc(
+            "at-start",
+            1_797_768_000_000,
+            "sort tie row at the start of the window",
+        ),
+        raw_sort_ties_doc(
+            "tie-first",
+            1_797_768_060_000,
+            "sort tie row inserted first in the tie group",
+        ),
+        raw_sort_ties_doc(
+            "unique-mid",
+            1_797_768_090_000,
+            "sort tie row with a unique middle timestamp",
+        ),
+        raw_sort_ties_doc(
+            "tie-second",
+            1_797_768_060_000,
+            "sort tie row inserted second in the tie group",
+        ),
+        raw_sort_ties_doc(
+            "pair-alpha",
+            1_797_768_120_000,
+            "sort tie row inserted first in the pair group",
+        ),
+        raw_sort_ties_doc(
+            "tie-third",
+            1_797_768_060_000,
+            "sort tie row inserted third in the tie group",
+        ),
+        raw_sort_ties_doc(
+            "pair-beta",
+            1_797_768_120_000,
+            "sort tie row inserted second in the pair group",
+        ),
+        raw_sort_ties_doc(
+            "at-end",
+            1_797_768_179_999,
+            "sort tie row at the end of the window",
+        ),
+    ]
+}
+
+fn sort_doc_key(
+    lhs: &(String, Option<i64>, u64),
+    rhs: &(String, Option<i64>, u64),
+    asc: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let by_timestamp = match (lhs.1, rhs.1) {
+        (Some(a), Some(b)) => {
+            if asc {
+                a.cmp(&b)
+            } else {
+                b.cmp(&a)
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    let by_doc = if asc {
+        lhs.2.cmp(&rhs.2)
+    } else {
+        rhs.2.cmp(&lhs.2)
+    };
+    by_timestamp.then(by_doc)
+}
+
+/// Live docs' expected `(id, timestamp, composite _doc ordinal)` in view segment-URL order,
+/// with each segment's base the sum of preceding segments' `max_doc` (their indexed doc count,
+/// including deleted docs).
+fn expected_timestamp_doc_entries(f: &TsFixture, asc: bool) -> Vec<(String, Option<i64>, u64)> {
+    let mut ordered: Vec<&common::Seg> = f.segs.iter().collect();
+    ordered.sort_by(|a, b| a.file.file_path().cmp(b.file.file_path()));
+    let mut entries = vec![];
+    let mut base = 0u64;
+    for seg in &ordered {
+        for doc in &seg.docs {
+            let ordinal = base + u64::from(seg.doc_ids[&doc.id]);
+            if !f.deleted.contains(&doc.id) {
+                entries.push((doc.id.clone(), doc.timestamp, ordinal));
+            }
+        }
+        base += seg.docs.len() as u64;
+    }
+    entries.sort_by(|a, b| sort_doc_key(a, b, asc));
+    entries
+}
+
+fn doc_timestamp_doc(id: &str, ts: Option<i64>) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: "checkout".to_string(),
+        body: format!("timestamp-named-doc row {id}"),
+        url: None,
+        fields: BTreeMap::from([("id".to_string(), Attr::Str(id.to_string()))]),
+        timestamp: ts,
+    }
+}
+
+/// A fixture whose configured timestamp field is named `_doc`, created and persisted through
+/// the normal timestamp-contract creation path.
+async fn doc_timestamp_fixture(segments: Vec<Vec<Doc>>) -> TsFixture {
+    let dir = TempDir::new().unwrap();
+    let root = spock::catalog::Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    let analyzers = spock::format::analysis::AnalyzerConfig::legacy();
+    let timestamp = spock::format::schema::TimestampConfig::new("_doc");
+    spock::writer::Writer::create_index_with_timestamp(
+        &index,
+        &analyzers,
+        &Default::default(),
+        &timestamp,
+    )
+    .await
+    .unwrap();
+    let catalog = spock::catalog::SpockCatalog::new(root.clone());
+    let mut segs = vec![];
+    let mut snapshots = vec![];
+    for (n, docs) in segments.into_iter().enumerate() {
+        let seg = common::write_segment_with_timestamp(&index, docs, &analyzers, &timestamp).await;
+        let table = SnapshotBuilder::new(&catalog, &index)
+            .await
+            .unwrap()
+            .append(vec![seg.file.clone()], &batch(n as u64 + 1))
+            .await
+            .unwrap();
+        snapshots.push(table.metadata().current_snapshot().unwrap().snapshot_id());
+        segs.push(seg);
+    }
+    TsFixture {
+        dir,
+        catalog,
+        index,
+        segs,
+        deleted: Default::default(),
+        snapshots,
+        analyzers,
+        timestamp,
+    }
+}
+
+/// A timestamp contract may name `_doc`: the single-field sort path then accepts
+/// `[{"_doc": ...}]` as the ordinary timestamp sort with `[epoch_ms]` arrays, ascending
+/// DocAddress ties and missing timestamps last in both directions.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_field_named_doc_keeps_single_field_sort() {
+    const TIE: i64 = TS_BASE_MS + 5_000;
+    const EARLY: i64 = TS_BASE_MS - 1_000;
+    const LATE: i64 = TS_BASE_MS + 10_000;
+    let docs = vec![
+        doc_timestamp_doc("tie-b", Some(TIE)),
+        doc_timestamp_doc("early", Some(EARLY)),
+        doc_timestamp_doc("missing", None),
+        doc_timestamp_doc("late", Some(LATE)),
+        doc_timestamp_doc("tie-a", Some(TIE)),
+    ];
+    let f = doc_timestamp_fixture(vec![docs]).await;
+    assert_eq!(f.timestamp.field(), Some("_doc"));
+    let r = open_ts(&f).await;
+
+    // Single-field ties break by ascending DocAddress regardless of direction.
+    let seg = &f.segs[0];
+    let mut ties: Vec<(&String, u32)> = seg
+        .doc_ids
+        .iter()
+        .filter(|(id, _)| id.starts_with("tie-"))
+        .map(|(id, doc)| (id, *doc))
+        .collect();
+    ties.sort_by_key(|(_, doc)| *doc);
+    let tie_ids: Vec<&str> = ties.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(tie_ids.len(), 2);
+    let asc_expected = vec!["early", tie_ids[0], tie_ids[1], "late", "missing"];
+    let desc_expected = vec!["late", tie_ids[0], tie_ids[1], "early", "missing"];
+    let asc_ms = vec![Some(EARLY), Some(TIE), Some(TIE), Some(LATE), None];
+    let desc_ms = vec![Some(LATE), Some(TIE), Some(TIE), Some(EARLY), None];
+
+    for (order, expected, ms) in [
+        ("asc", asc_expected, asc_ms),
+        ("desc", desc_expected, desc_ms),
+    ] {
+        let body = json!({
+            "query": {"match_all": {}},
+            "sort": [{"_doc": {"order": order}}],
+            "size": 10,
+        });
+        let parsed = Request::parse(&body).unwrap();
+        let http = HttpSearchRequest::parse(&body).unwrap();
+        assert_eq!(parsed.sort.as_ref().unwrap().len(), 1);
+        assert_eq!(parsed.sort.as_ref().unwrap()[0].field, "_doc");
+        assert_eq!(http.request().sort, parsed.sort);
+
+        let resp = r.search_dsl(&parsed).await.unwrap();
+        assert_eq!(ids(&resp), expected, "order {order}");
+        let actual_ms: Vec<Option<i64>> = resp
+            .hits
+            .hits
+            .iter()
+            .map(|h| h.sort.clone().unwrap()[0])
+            .collect();
+        assert_eq!(actual_ms, ms, "order {order}");
+        assert!(
+            resp.hits
+                .hits
+                .iter()
+                .all(|h| h.sort.as_ref().unwrap().len() == 1),
+            "order {order}: single-field array shape"
+        );
+        assert!(
+            resp.hits.hits.iter().all(|h| h.score.is_none()),
+            "order {order}: sorted hits have no score"
+        );
+        let wire = serde_json::to_value(&resp).unwrap();
+        for (hit, want) in wire["hits"]["hits"].as_array().unwrap().iter().zip(&ms) {
+            let want_json = match want {
+                Some(v) => json!([v]),
+                None => json!([null]),
+            };
+            assert_eq!(hit["sort"], want_json, "order {order}");
+        }
+
+        // The HTTP request route accepts and executes the same single-field sort.
+        let view = r.view();
+        let (http_resp, _) = Counters::scope(search_http_response(
+            "idx",
+            view.searcher(),
+            view.timestamp(),
+            &http,
+        ))
+        .await;
+        let http_resp = http_resp.unwrap();
+        assert_eq!(ids(http_resp.response()), expected, "http order {order}");
+        assert_eq!(
+            http_resp.to_json()["hits"],
+            wire["hits"],
+            "http order {order}"
+        );
+    }
+
+    // A duplicate `_doc` two-entry request names the same field twice and stays rejected;
+    // it must not silently change the two-entry sort scope on a `_doc`-named timestamp.
+    let duplicate = json!({"sort": [
+        {"_doc": {"order": "desc", "unmapped_type": "boolean"}},
+        {"_doc": {"order": "desc"}},
+    ]});
+    for err in [
+        Request::parse(&duplicate).unwrap_err(),
+        HttpSearchRequest::parse(&duplicate).unwrap_err(),
+    ] {
+        assert_eq!(err.status, 400, "{err}");
+        assert_eq!(err.kind, "parsing_exception", "{err}");
+    }
+
+    // A directly constructed Request cannot bypass the same guard before any storage read.
+    let direct = Request {
+        sort: Some(vec![
+            spock::query::opensearch::SortSpec {
+                field: "_doc".to_string(),
+                order: spock::query::search::SortOrder::Desc,
+                unmapped_type: Some("boolean".to_string()),
+            },
+            spock::query::opensearch::SortSpec {
+                field: "_doc".to_string(),
+                order: spock::query::search::SortOrder::Desc,
+                unmapped_type: None,
+            },
+        ]),
+        ..Request::default()
+    };
+    let before = counts_ts(&f);
+    let e = r.search_dsl(&direct).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    let after = counts_ts(&f).since(&before);
+    assert_eq!(after.total_requests(), 0, "{}", describe_counts(&after));
+}
+
+/// On an ordinary `@timestamp` index, single-field `[{"_doc": ...}]` parses but is rejected
+/// by the timestamp-field contract validation before any storage read on both routes.
+#[tokio::test(flavor = "multi_thread")]
+async fn single_field_doc_sort_on_timestamp_index_rejects_before_reads() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let view = r.view();
+    let body = json!({"sort": [{"_doc": {"order": "desc"}}]});
+    let parsed = Request::parse(&body).unwrap();
+    let http = HttpSearchRequest::parse(&body).unwrap();
+    assert_eq!(http.request().sort, parsed.sort);
+
+    let before = counts_ts(&f);
+    let e = view.search_dsl(&parsed).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    assert!(e.reason.contains("_doc"), "{e}");
+    assert!(e.reason.contains(TS_FIELD), "{e}");
+    assert!(e.reason.contains("timestamp contract"), "{e}");
+    let after = counts_ts(&f).since(&before);
+    assert_eq!(after.total_requests(), 0, "{}", describe_counts(&after));
+
+    let before = counts_ts(&f);
+    let (res, _) = Counters::scope(search_http_response(
+        "attribute-logs",
+        view.searcher(),
+        view.timestamp(),
+        &http,
+    ))
+    .await;
+    let e = res.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "parsing_exception", "{e}");
+    assert!(e.reason.contains("_doc"), "{e}");
+    assert!(e.reason.contains(TS_FIELD), "{e}");
+    let after = counts_ts(&f).since(&before);
+    assert_eq!(after.total_requests(), 0, "{}", describe_counts(&after));
+}
+
+/// The captured `raw-data-sort` request (`@timestamp desc, _doc desc`) replays exactly on the
+/// seven-event attribute corpus: pinned hits, flattened `_source`, RFC3339 `fields` and
+/// `[timestamp_ms, _doc]` sort arrays, with a warm repeat reading nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn captured_raw_data_sort_matches_fixture_cold_and_warm() {
+    let f = TsFixture::build_segments(vec![attribute_docs()], &[]).await;
+    let body = fixture_request_body("raw-data-sort.json");
+    let request = HttpSearchRequest::parse(&body).unwrap();
+    let public = Request::parse(&body).unwrap();
+    assert_eq!(public.sort.as_ref().unwrap().len(), 2);
+    let expected = fixture_response("raw-data-sort.json");
+    let reader = open_ts(&f).await;
+    let view = reader.view();
+
+    let (resp, _cold) = Counters::scope(search_http_response(
+        "attribute-logs",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let resp = resp.unwrap();
+    let value = resp.to_json();
+    assert_eq!(
+        without_took(value.clone()),
+        without_took_and_status(expected.clone()),
+        "raw-data-sort captured response"
+    );
+    assert_eq!(
+        value["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["at-end", "success", "other-service", "retry", "at-start"]
+    );
+    assert_eq!(
+        value["hits"]["hits"][0]["sort"],
+        json!([1_797_768_179_999i64, 5])
+    );
+    assert_eq!(
+        value["hits"]["hits"][4]["sort"],
+        json!([1_797_768_000_000i64, 1])
+    );
+
+    let warmed = counts_ts(&f);
+    let (again, warm) = Counters::scope(search_http_response(
+        "attribute-logs",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let again = again.unwrap();
+    assert_eq!(without_took(again.to_json()), without_took(value));
+    assert_eq!(warm.total_requests(), 0, "warm repeat read: {warm:?}");
+    assert_eq!(warm.rounds(), 0);
+    assert_eq!(counts_ts(&f), warmed);
+
+    // Paging and size 0 keep the two-entry sort and exact total.
+    let mut page_body = body.clone();
+    page_body["from"] = json!(1);
+    page_body["size"] = json!(2);
+    let request = HttpSearchRequest::parse(&page_body).unwrap();
+    let page = view.search_dsl(request.request()).await.unwrap();
+    assert_eq!(ids(&page), ["success", "other-service"]);
+    assert_eq!(page.hits.total.value, 5);
+    assert_eq!(
+        serde_json::to_value(&page).unwrap()["hits"]["hits"][0]["sort"],
+        json!([1_797_768_105_000i64, 4])
+    );
+    let mut zero_body = body;
+    zero_body["size"] = json!(0);
+    let zero = run(&reader, zero_body).await;
+    assert_eq!(zero.hits.total.value, 5);
+    assert!(zero.hits.hits.is_empty());
+    assert_eq!(zero.hits.max_score, None);
+    assert_eq!(zero.to_count().count, 5);
+}
+
+/// The captured equal-timestamp tie fixture replays exactly for desc then asc:
+/// hit order, `_source`, `fields`, `[timestamp_ms, _doc]` sort arrays and null scores.
+#[tokio::test(flavor = "multi_thread")]
+async fn captured_raw_data_sort_ties_match_fixture_desc_and_asc() {
+    let f = TsFixture::build_segments(vec![raw_sort_ties_docs()], &[]).await;
+    let fixture = grafana_fixture_file("raw-data-sort-ties.json");
+    let exchanges = fixture["exchanges"].as_array().unwrap();
+    assert_eq!(exchanges.len(), 2);
+    for (index, exchange) in exchanges.iter().enumerate() {
+        let order = if index == 0 { "desc" } else { "asc" };
+        let body = exchange["request"]["body"]["ndjson"][1].clone();
+        let request = HttpSearchRequest::parse(&body).unwrap();
+        assert!(Request::parse(&body).is_ok());
+        let expected = exchange["response"]["body"]["responses"][0].clone();
+        let reader = open_ts(&f).await;
+        let view = reader.view();
+        let (resp, _cold) = Counters::scope(search_http_response(
+            "raw-sort-ties",
+            view.searcher(),
+            view.timestamp(),
+            &request,
+        ))
+        .await;
+        let resp = resp.unwrap();
+        let value = resp.to_json();
+        assert_eq!(
+            without_took(value.clone()),
+            without_took_and_status(expected),
+            "raw-data-sort-ties {order}"
+        );
+        let hits = value["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 8);
+        for hit in hits {
+            assert!(hit["_score"].is_null(), "{order}: {hit}");
+            assert_eq!(hit["sort"].as_array().unwrap().len(), 2);
+        }
+        let warmed = counts_ts(&f);
+        let (again, warm) = Counters::scope(search_http_response(
+            "raw-sort-ties",
+            view.searcher(),
+            view.timestamp(),
+            &request,
+        ))
+        .await;
+        assert_eq!(
+            without_took(again.unwrap().to_json()),
+            without_took(value),
+            "{order}: warm repeat"
+        );
+        assert_eq!(warm.total_requests(), 0, "{order}: {warm:?}");
+        assert_eq!(warm.rounds(), 0);
+        assert_eq!(counts_ts(&f), warmed);
+    }
+}
+
+/// Multi-segment equal timestamps break by the requested `_doc` direction over the composite
+/// view ordinal, with each segment based on `max_doc` in segment URL order; missing timestamps
+/// sort last in both directions with `[null, ordinal]` and follow the same tie direction.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_doc_sort_multi_segment_ties_missing_and_max_doc_bases() {
+    const T: i64 = TS_BASE_MS + 5_000;
+    let mut missing_a = checkout_doc("a-missing", 0, "checkout", "timeout missing a");
+    missing_a.timestamp = None;
+    let mut missing_b = checkout_doc("b-missing", 0, "checkout", "timeout missing b");
+    missing_b.timestamp = None;
+    let seg0 = vec![
+        checkout_doc("gone", TS_BASE_MS - 5_000, "checkout", "timeout deleted"),
+        checkout_doc("a-low", TS_BASE_MS - 10, "checkout", "timeout low"),
+        checkout_doc("a-tie-0", T, "checkout", "timeout tie a0"),
+        checkout_doc("a-tie-1", T, "checkout", "timeout tie a1"),
+        missing_a,
+    ];
+    let seg1 = vec![
+        checkout_doc("b-tie-0", T, "checkout", "timeout tie b0"),
+        checkout_doc("b-tie-1", T, "checkout", "timeout tie b1"),
+        checkout_doc("b-high", TS_BASE_MS + 90_000, "checkout", "timeout high"),
+        missing_b,
+    ];
+    let f = TsFixture::build_segments(vec![seg0, seg1], &["gone".to_string()]).await;
+    let r = open_ts(&f).await;
+
+    for (order, asc) in [("asc", true), ("desc", false)] {
+        let expected = expected_timestamp_doc_entries(&f, asc);
+        let body = json!({
+            "query": {"match_all": {}},
+            "sort": [
+                {"@timestamp": {"order": order, "unmapped_type": "boolean"}},
+                {"_doc": {"order": order}},
+            ],
+            "size": 100,
+        });
+        let resp = run(&r, body).await;
+        assert_eq!(resp.hits.total.value as usize, expected.len(), "{order}");
+        assert_eq!(resp.hits.max_score, None, "{order}");
+        assert_eq!(resp.hits.hits.len(), expected.len(), "{order}");
+        for (hit, (id, ts, ordinal)) in resp.hits.hits.iter().zip(&expected) {
+            assert_eq!(&hit.id, id, "{order}");
+            assert_eq!(hit.score, None, "{order}: {hit:?}");
+            assert_eq!(
+                hit.sort,
+                Some(vec![*ts, Some(i64::try_from(*ordinal).unwrap())]),
+                "{order}: {id}"
+            );
+        }
+        assert!(
+            expected[0].1.is_some() && expected.last().unwrap().1.is_none(),
+            "{order}: present timestamps precede missing ones"
+        );
+        let missing: Vec<_> = expected.iter().filter(|(_, ts, _)| ts.is_none()).collect();
+        assert_eq!(missing.len(), 2, "{order}");
+        let missing_ordinals: Vec<u64> = missing.iter().map(|(_, _, ord)| *ord).collect();
+        if asc {
+            assert!(
+                missing_ordinals[0] < missing_ordinals[1],
+                "{order}: missing timestamp tie order {missing_ordinals:?}"
+            );
+        } else {
+            assert!(
+                missing_ordinals[0] > missing_ordinals[1],
+                "{order}: missing timestamp tie order {missing_ordinals:?}"
+            );
+        }
+        let value = serde_json::to_value(&resp).unwrap();
+        let hits = value["hits"]["hits"].as_array().unwrap();
+        for (hit, (_, ts, ordinal)) in hits.iter().zip(&expected) {
+            if ts.is_none() {
+                assert!(hit["sort"][0].is_null(), "{order}: {hit}");
+                assert_eq!(hit["sort"][1].as_u64(), Some(*ordinal), "{order}: {hit}");
+            }
+        }
+    }
+}
+
+/// A tie group larger than the `from + size` window still selects the exact prefix at the
+/// collector: pages through a nine-document all-equal-timestamp group match the full order.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_doc_sort_top_k_pages_through_a_large_tie_group() {
+    const T: i64 = TS_BASE_MS + 7_000;
+    let seg0: Vec<Doc> = (0..5)
+        .map(|i| checkout_doc(&format!("g{i}"), T, "checkout", "timeout group"))
+        .collect();
+    let seg1: Vec<Doc> = (5..9)
+        .map(|i| checkout_doc(&format!("g{i}"), T, "checkout", "timeout group"))
+        .collect();
+    let f = TsFixture::build_segments(vec![seg0, seg1], &[]).await;
+    let r = open_ts(&f).await;
+
+    for (order, asc) in [("asc", true), ("desc", false)] {
+        let expected = expected_timestamp_doc_entries(&f, asc);
+        assert_eq!(expected.len(), 9);
+        for (from, size) in [(0usize, 2usize), (2, 3), (1, 4), (5, 4), (8, 5)] {
+            let body = json!({
+                "query": {"match_all": {}},
+                "sort": [
+                    {"@timestamp": {"order": order, "unmapped_type": "boolean"}},
+                    {"_doc": {"order": order}},
+                ],
+                "from": from,
+                "size": size,
+            });
+            let resp = run(&r, body).await;
+            assert_eq!(resp.hits.total.value, 9, "{order} {from}/{size}");
+            let got: Vec<(String, Option<Vec<Option<i64>>>)> = resp
+                .hits
+                .hits
+                .iter()
+                .map(|h| (h.id.clone(), h.sort.clone()))
+                .collect();
+            let want: Vec<(String, Option<Vec<Option<i64>>>)> = expected
+                .iter()
+                .skip(from)
+                .take(size)
+                .map(|(id, ts, ordinal)| {
+                    (
+                        id.clone(),
+                        Some(vec![*ts, Some(i64::try_from(*ordinal).unwrap())]),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{order} from={from} size={size}");
+        }
+        let zero = run(
+            &r,
+            json!({
+                "query": {"match_all": {}},
+                "sort": [
+                    {"@timestamp": {"order": order, "unmapped_type": "boolean"}},
+                    {"_doc": {"order": order}},
+                ],
+                "size": 0,
+            }),
+        )
+        .await;
+        assert_eq!(zero.hits.total.value, 9);
+        assert!(zero.hits.hits.is_empty());
+        assert_eq!(zero.hits.max_score, None);
+    }
+}
+
+/// Unsupported sort shapes are explicit 400 `parsing_exception`s before any store request,
+/// whether rejected while parsing or while resolving against the snapshot's timestamp contract.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_data_sort_rejects_unsupported_shapes_before_reads() {
+    let f = TsFixture::build_segments(vec![raw_sort_ties_docs()], &[]).await;
+    let r = open_ts(&f).await;
+    let view = r.view();
+    let shapes = [
+        json!({"sort": []}),
+        json!({"sort": [{"_doc": {"order": "desc"}}]}),
+        json!({"sort": [{"_doc": {"order": "desc"}}, {"@timestamp": {"order": "desc"}}]}),
+        json!({"sort": [{"title": {"order": "desc"}}, {"_doc": {"order": "desc"}}]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"title": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "asc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "extra": true, "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "keyword"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc", "unmapped_type": "boolean"}},
+        ]}),
+        json!({"sort": [
+            {"@timestamp": {"unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+        ]}),
+        json!({"sort": [{"@timestamp": {"order": "sideways"}}]}),
+        json!({"sort": [{"@timestamp": {"unmapped_type": 7}}]}),
+    ];
+    for body in shapes {
+        let before = counts_ts(&f);
+        let error = match HttpSearchRequest::parse(&body) {
+            Ok(request) => {
+                search_http_response("raw-sort-ties", view.searcher(), view.timestamp(), &request)
+                    .await
+                    .unwrap_err()
+            }
+            Err(e) => e,
+        };
+        assert_eq!(error.status, 400, "{body}: {error}");
+        assert_eq!(error.kind, "parsing_exception", "{body}: {error}");
+        let after = counts_ts(&f).since(&before);
+        assert_eq!(
+            after.total_requests(),
+            0,
+            "{body} read storage: {}",
+            describe_counts(&after)
+        );
+        assert_eq!(after.rounds(), 0, "{body} took rounds");
+    }
+}
+
+/// The two-entry Raw Data sort composes with the date histogram collector (including size 0)
+/// and the terms aggregation response path without changing their buckets or null scores.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_data_sort_composes_with_histogram_and_terms() {
+    let f = TsFixture::build_segments(vec![raw_sort_ties_docs()], &[]).await;
+    let r = open_ts(&f).await;
+    let body = json!({
+        "query": {"match_all": {}},
+        "size": 3,
+        "sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+        ],
+        "aggs": {"1": {"date_histogram": {
+            "field": "@timestamp",
+            "interval": "1m",
+            "min_doc_count": 0,
+            "extended_bounds": {
+                "min": TS_BASE_MS,
+                "max": TS_BASE_MS + 179_999,
+            },
+            "format": "epoch_millis",
+        }}},
+    });
+    let resp = run(&r, body.clone()).await;
+    assert_eq!(ids(&resp), ["at-end", "pair-beta", "pair-alpha"]);
+    assert_eq!(resp.hits.max_score, None);
+    assert!(resp.hits.hits.iter().all(|h| h.score.is_none()));
+    assert_eq!(
+        resp.hits.hits[0].sort,
+        Some(vec![Some(1_797_768_179_999), Some(7)])
+    );
+    let agg = &resp.aggregations.as_ref().unwrap()["1"];
+    let counts: Vec<u64> = agg.buckets.iter().map(|b| b.doc_count).collect();
+    assert_eq!(counts, [1, 4, 3]);
+    assert_eq!(resp.hits.total.value, 8);
+
+    let mut zero_body = body;
+    zero_body["size"] = json!(0);
+    let zero = run(&r, zero_body).await;
+    assert_eq!(zero.hits.total.value, 8);
+    assert!(zero.hits.hits.is_empty());
+    assert_eq!(zero.hits.max_score, None);
+    assert_eq!(
+        zero.aggregations.as_ref().unwrap()["1"]
+            .buckets
+            .iter()
+            .map(|b| b.doc_count)
+            .collect::<Vec<_>>(),
+        [1, 4, 3]
+    );
+
+    let attr = TsFixture::build_segments(vec![attribute_docs()], &[]).await;
+    let attr_reader = open_ts(&attr).await;
+    let terms_body = json!({
+        "query": {"bool": {"filter": [{"range": {
+            "@timestamp": {
+                "format": "epoch_millis",
+                "gte": TS_BASE_MS,
+                "lte": TS_BASE_MS + 179_999,
+            }
+        }}]}},
+        "size": 3,
+        "sort": [
+            {"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+            {"_doc": {"order": "desc"}},
+        ],
+        "aggs": {"3": {"terms": {
+            "field": "container",
+            "size": 10,
+            "order": {"_key": "desc"},
+            "min_doc_count": 1,
+        }}},
+    });
+    let terms = terms_search(&attr_reader, &terms_body).await.to_json();
+    assert_eq!(terms["hits"]["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        terms["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["at-end", "success", "other-service"]
+    );
+    assert_eq!(
+        terms["hits"]["hits"][0]["sort"],
+        json!([1_797_768_179_999i64, 5])
+    );
+    assert_eq!(
+        terms["aggregations"]["3"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["key"].as_str().unwrap(), b["doc_count"].as_u64().unwrap()))
+            .collect::<Vec<_>>(),
+        [("worker", 3), ("db", 1), ("api", 1)]
+    );
 }
 
 /// The captured Filter for value requests (`container:"api"` and built-in

@@ -1,0 +1,16 @@
+{"index":{"_index":"raw-sort-ties","_id":"at-start"}}
+{"id":"at-start","@timestamp":1797768000000,"title":"checkout","body":"sort tie row at the start of the window"}
+{"index":{"_index":"raw-sort-ties","_id":"tie-first"}}
+{"id":"tie-first","@timestamp":1797768060000,"title":"checkout","body":"sort tie row inserted first in the tie group"}
+{"index":{"_index":"raw-sort-ties","_id":"unique-mid"}}
+{"id":"unique-mid","@timestamp":1797768090000,"title":"checkout","body":"sort tie row with a unique middle timestamp"}
+{"index":{"_index":"raw-sort-ties","_id":"tie-second"}}
+{"id":"tie-second","@timestamp":1797768060000,"title":"checkout","body":"sort tie row inserted second in the tie group"}
+{"index":{"_index":"raw-sort-ties","_id":"pair-alpha"}}
+{"id":"pair-alpha","@timestamp":1797768120000,"title":"checkout","body":"sort tie row inserted first in the pair group"}
+{"index":{"_index":"raw-sort-ties","_id":"tie-third"}}
+{"id":"tie-third","@timestamp":1797768060000,"title":"checkout","body":"sort tie row inserted third in the tie group"}
+{"index":{"_index":"raw-sort-ties","_id":"pair-beta"}}
+{"id":"pair-beta","@timestamp":1797768120000,"title":"checkout","body":"sort tie row inserted second in the pair group"}
+{"index":{"_index":"raw-sort-ties","_id":"at-end"}}
+{"id":"at-end","@timestamp":1797768179999,"title":"checkout","body":"sort tie row at the end of the window"}
