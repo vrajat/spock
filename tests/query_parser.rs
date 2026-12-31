@@ -14,6 +14,7 @@ use common::cli::{Cli, exit_code, stderr};
 use common::{Fixture, assert_same_ranking, batch, scored, write_segment};
 use roaring::RoaringTreemap;
 use spock::format::schema::{Attr, Doc, SpockSchema, register_analyzer};
+use spock::query::opensearch::Request;
 use spock::query::search::{FuzzySetting, ParserOptions, SearchRequest, SearchResult};
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counts, Kind, Store};
@@ -744,6 +745,84 @@ async fn cli_negative_clauses_return_expected_ids() {
             "CLI query {q:?}: total"
         );
     }
+}
+
+/// Native `query_string` field resolution is unchanged: a bare unknown field is an error on
+/// the library/CLI parser, explicit `attrs.<key>` addresses the attribute, and only the
+/// OpenSearch `query_string` clause resolves the bare name to `attrs.<name>`.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_query_string_keeps_unknown_field_errors_while_opensearch_resolves_attributes() {
+    let docs = vec![
+        Doc {
+            id: "1".to_string(),
+            title: "checkout".to_string(),
+            body: "api row".to_string(),
+            url: None,
+            fields: BTreeMap::from([("container".to_string(), Attr::Str("api".to_string()))]),
+            timestamp: None,
+        },
+        Doc {
+            id: "2".to_string(),
+            title: "checkout".to_string(),
+            body: "worker row".to_string(),
+            url: None,
+            fields: BTreeMap::from([("container".to_string(), Attr::Str("worker".to_string()))]),
+            timestamp: None,
+        },
+    ];
+    let f = Fixture::build_with(
+        &[2],
+        None,
+        &spock::format::analysis::AnalyzerConfig::legacy(),
+        |_, _| docs.clone(),
+    )
+    .await;
+    let reader = Reader::open(&f.index, ReaderConfig::default())
+        .await
+        .unwrap();
+
+    // Native parser/library: bare unknown field still errors.
+    let err = reader
+        .search(&SearchRequest::new("container:\"api\"", 10))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, spock::Error::Invalid(_)), "{err}");
+    assert!(err.to_string().contains("Field does not exist"), "{err}");
+    assert!(err.to_string().contains("container"), "{err}");
+    let err = reader
+        .search(&SearchRequest::new("missing:\"x\"", 10))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, spock::Error::Invalid(_)), "{err}");
+
+    // Native explicit attrs.<key> already addresses the attribute.
+    let explicit = reader
+        .search(&SearchRequest::new("attrs.container:\"api\"", 10))
+        .await
+        .unwrap();
+    assert_eq!(explicit.total, 1);
+    assert_eq!(explicit.hits[0].id, "1");
+
+    // The OpenSearch query_string path resolves the bare field and lacks-matches missing.
+    let request = Request::parse(&serde_json::json!({
+        "query": {"query_string": {"analyze_wildcard": true, "query": "container:\"api\""}},
+        "size": 10
+    }))
+    .unwrap();
+    let resp = reader.search_dsl(&request).await.unwrap();
+    assert_eq!(resp.hits.total.value, 1);
+    assert_eq!(resp.hits.hits[0].id, "1");
+    assert_eq!(
+        resp.hits.hits[0].source.as_ref().unwrap()["container"],
+        "api"
+    );
+    let missing = Request::parse(&serde_json::json!({
+        "query": {"query_string": {"query": "missing:\"x\""}},
+        "size": 10
+    }))
+    .unwrap();
+    let resp = reader.search_dsl(&missing).await.unwrap();
+    assert_eq!(resp.hits.total.value, 0);
 }
 
 /// The same queries on a cold library reader: the sync collect step reads no storage

@@ -46,6 +46,27 @@ that does not match these fixtures fails before writing them; with the three
 normalized fields above, a passing regeneration is byte-identical to what is
 checked in.
 
+The attribute-filter fixtures (`filter-for-value`, `filter-for-value-title`)
+are captured separately with the same stack and a headless browser:
+
+```sh
+cd engg/grafana/stack
+./run.sh
+TMPDIR=/roomy/scratch NODE_PATH=/path/to/node_modules ./drive_attributes.sh
+python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
+```
+
+`drive_attributes.sh` seeds its own index `attribute-logs` (the seven-event
+attribute corpus in `seed/attribute-mapping.json` and
+`seed/attribute-seed.ndjson`) and adds the data source `spock-attributes`.
+Node must resolve `playwright` and have Chromium installed; set `TMPDIR` if
+`/tmp` is too small for the browser profile. Both flows assert the exact
+`query_string` clause and response hit ids, and each flow's capture segment
+starts at its marker so page-load traffic never reaches a fixture. Regenerate
+the checkout fixtures with `./drive.sh` (and sanitize) on a fresh stack or
+after deleting `attribute-logs`, because the `_cat/indices` capture lists
+every index in the cluster.
+
 ## The flows
 
 Each file is one labeled flow: a request exactly as sent (method, path, query
@@ -74,11 +95,56 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `mapping` | `_mapping`, kept by the server for older frontends |
 | `cat-indices` | The index picker: `GET /_cat/indices?format=json&h=index,status,health,docs.count` |
 | `explore-logs` | Explore Lucene logs: `_msearch` NDJSON — `query_string` (`analyze_wildcard: true`), epoch-millisecond `range` on `@timestamp`, `sort` desc with `unmapped_type`, `docvalue_fields`/`fields` echo, a log-volume `date_histogram` (interval auto), `size: 500` |
+| `filter-for-value` | Explore log row "Filter for value" on the `container` attribute: one `_msearch` pair with `query_string.query: container:"api"`, the same range/sort/`docvalue_fields`/`fields` and date-histogram envelope (`size: 500`, `interval: 500ms`); response hit `at-end` with flattened `_source` carrying top-level `container: api` |
+| `filter-for-value-title` | Collision reference: the same click on built-in field `title` emits `query_string.query: title:"checkout"`; response hits `at-end, success, retry, at-start` |
 | `count-panel` | Count metric, one-minute `date_histogram`: same filter, `size: 0`, buckets `2, 0, 1` including the empty minute |
 | `count-panel-body-timeout` | Same with query `body:timeout`: buckets `2, 1, 1` |
 | `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
 | `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
+
+## Filter for value (#31, #34)
+
+In stock Grafana 13.4.1 Explore logs, clicking a field row's stock
+`aria-label="Filter for value in query A"` button writes a bare field-scoped
+quoted literal into the pane's Lucene query:
+
+- `container` = `api` -> `container:"api"` (`filter-for-value`);
+- built-in `title` = `checkout` -> `title:"checkout"` (`filter-for-value-title`).
+
+The captured request is otherwise the same log query shape as `explore-logs`:
+`POST /_msearch?max_concurrent_shard_requests=5`, one NDJSON pair for index
+`attribute-logs`, `bool.filter` with the epoch-millisecond `@timestamp` range
+plus `query_string { analyze_wildcard: true, query }`, `size: 500`, descending
+sort with `unmapped_type`, `docvalue_fields`/`fields` echo, and a
+`date_histogram` aggregation. The 500ms interval comes from the pinned
+640x1200 Explore viewport; the rig collapses the Logs volume panel before
+clicking so the click emits one deterministic logs request instead of a
+concurrent logs-volume request. `_source` stays flattened: the `container`
+attribute is a top-level key beside `title`, `body`, `id` and `@timestamp`.
+
+### Built-in collision contract
+
+Stock OpenSearch's flat mapping cannot represent an attribute whose name
+collides with a built-in Spock field (`title`, `body`, `_id`, `attrs`, or the
+configured timestamp), so the rig captures the built-in `title` click and the
+collision requirement is recorded here for the implementation tests:
+
+- Bare field queries resolve to the built-in field first: `title:"..."`,
+  `body:"..."`, `_id:"..."`, `attrs:"..."`, and the configured timestamp field
+  must never fall through to an attribute with the same name.
+- Attributes are addressed explicitly with `attrs.<key>`:
+  `attrs.title:"..."` must query the attribute even when the field name
+  collides.
+- Implementation test fixture: a Spock document with top-level
+  `"title": "builtin-title"` and nested `"fields": {"title": "attr-title"}`
+  (plus the configured timestamp). Expected results:
+  - `title:"builtin-title"` matches the document (built-in wins);
+  - `title:"attr-title"` matches nothing (no fallback to the attribute);
+  - `attrs.title:"attr-title"` matches the document;
+  - `attrs.title:"builtin-title"` matches nothing.
+- Flattened `_source` stays unchanged; the captured `filter-for-value`
+  response pins the top-level attribute shape.
 
 ## What the capture proves
 

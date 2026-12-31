@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 # Verify stock Grafana 13.4.1 (grafana-opensearch-datasource 2.34.9) pointed
-# directly at a running `spock serve` (#23 task C). No OpenSearch server or
-# OpenSearch plugin is involved.
+# directly at a running `spock serve` (#23 task C, #34 attribute filter). No
+# OpenSearch server or OpenSearch plugin is involved.
 #
 #   bash engg/grafana/verify/verify.sh [--keep]
+#   NODE_PATH=/path/to/node_modules bash engg/grafana/verify/verify.sh [--keep]
 #
 # Run from anywhere (paths resolve from this file); usually from the repo root.
 # Builds spock with --features server, seeds a fresh file:// root with the
-# seven-event checkout corpus through the CLI, starts `spock serve` on
-# 127.0.0.1, runs Grafana (network host, bound to 127.0.0.1) with the pinned
-# data source plugin mounted read-only, creates the data source through the
-# admin API, and runs the checks below. Every check prints PASS/FAIL and the
-# script exits nonzero if any fails.
+# seven-event checkout corpus (#26), the seven-event attribute corpus
+# (#31/#34) and a built-in collision document through the CLI, starts
+# `spock serve` on 127.0.0.1, runs Grafana (network host, bound to 127.0.0.1)
+# with the pinned data source plugin mounted read-only, creates the data
+# sources through the admin API, and runs the checks below. Every check prints
+# PASS/FAIL and the script exits nonzero if any fails.
+#
+# When Node can resolve `playwright` (set NODE_PATH to a node_modules directory
+# containing it, or install it locally) and Chromium is available, the script
+# also drives stock Grafana Explore with a headless browser to click the stock
+# "Filter for value in query A" button on `container=api` and built-in
+# `title=checkout` against `spock serve`. Without Playwright, that live UI
+# check is skipped and the stock-Grafana `/api/ds/query` and direct spock HTTP
+# checks still cover the captured request; the click itself is pinned by the
+# checked-in capture fixture (`ee4072e`).
 #
 # Isolation:
 # - A non-blocking exclusive flock on .state/run.lock is held for this
@@ -39,7 +50,12 @@
 # run-private absolute path, so another checkout rebuilding in a shared target
 # cannot replace the binary this run is using.
 #
-# Requires: bash, docker, curl, python3, cargo, flock.
+# Set VERIFY_STATE_DIR to place the plugin cache, run roots and logs outside
+# the checkout (for example when the checkout's filesystem is small); it
+# defaults to engg/grafana/verify/.state.
+#
+# Requires: bash, docker, curl, python3, cargo, flock. Optional for the live UI
+# click check: node with `playwright` resolvable and Chromium installed.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -66,11 +82,18 @@ DS_VERSION=2.34.9
 DS_ID=grafana-opensearch-datasource
 DS_ZIP_URL="https://grafana.com/api/plugins/$DS_ID/versions/$DS_VERSION/download"
 DS_UID=spock-checkout
+ATTRIBUTE_DS_UID=spock-attributes
+COLLISION_DS_UID=spock-collision
 NAMESPACE=verify
 INDEX=checkout-logs
+ATTRIBUTE_INDEX=attribute-logs
+COLLISION_INDEX=collision-logs
 SEED="$REPO_ROOT/engg/grafana/stack/seed/seed.ndjson"
+ATTRIBUTE_SEED="$REPO_ROOT/engg/grafana/stack/seed/attribute-seed.ndjson"
+FIXTURES_DIR="$REPO_ROOT/fixtures/grafana"
+VERIFY_DIR="$SCRIPT_DIR"
 
-STATE="$SCRIPT_DIR/.state"
+STATE="${VERIFY_STATE_DIR:-$SCRIPT_DIR/.state}"
 PLUGIN_DIR="$STATE/plugins/$DS_ID"
 LOCK_FILE="$STATE/run.lock"
 RUNS_DIR="$STATE/runs"
@@ -276,6 +299,27 @@ ROOT_URL="file://$ROOT_DIR"
         load --batch "$SEED" --batch-id 1
 } >"$LOGS/seed.log" 2>&1
 
+echo ">> seeding $ATTRIBUTE_INDEX (seven-event attribute corpus)"
+{
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$ATTRIBUTE_INDEX" \
+        create --timestamp-field @timestamp
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$ATTRIBUTE_INDEX" \
+        load --batch "$ATTRIBUTE_SEED" --batch-id 1
+} >"$LOGS/seed-attribute.log" 2>&1
+
+echo ">> seeding $COLLISION_INDEX (built-in title/body collision documents)"
+COLLISION_SEED="$RUN_DIR/collision-seed.jsonl"
+cat >"$COLLISION_SEED" <<'EOF'
+{"op":"upsert","id":"title-collide","title":"builtin-title","body":"title collision row","@timestamp":1797768000000,"fields":{"title":"attr-title","_id":"attr-id","attrs":"attr-attrs"}}
+{"op":"upsert","id":"body-collide","title":"plain-title","body":"builtin-body","@timestamp":1797768001000,"fields":{"body":"attr-body"}}
+EOF
+{
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$COLLISION_INDEX" \
+        create --timestamp-field @timestamp
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$COLLISION_INDEX" \
+        load --batch "$COLLISION_SEED" --batch-id 1
+} >"$LOGS/seed-collision.log" 2>&1
+
 # --- 3. start spock serve and Grafana --------------------------------------
 pick_port() {
     python3 - <<'PY'
@@ -360,8 +404,13 @@ fi
 export SPOCK_URL="$SPOCK_BASE"
 export GRAFANA_URL="$GRAFANA_BASE"
 export DS_UID
+export ATTRIBUTE_DS_UID
+export COLLISION_DS_UID
 export SPOCK_VERSION
 export DUMPS
+export ATTRIBUTE_INDEX
+export COLLISION_INDEX
+export FIXTURES_DIR
 
 python3 - <<'PY'
 import base64
@@ -375,10 +424,15 @@ from pathlib import Path
 SPOCK = os.environ["SPOCK_URL"].rstrip("/")
 GRAFANA = os.environ["GRAFANA_URL"].rstrip("/")
 DS_UID = os.environ["DS_UID"]
+ATTRIBUTE_DS_UID = os.environ["ATTRIBUTE_DS_UID"]
+COLLISION_DS_UID = os.environ["COLLISION_DS_UID"]
 SPOCK_VERSION = os.environ["SPOCK_VERSION"]
 DUMPS = Path(os.environ["DUMPS"])
 DUMPS.mkdir(parents=True, exist_ok=True)
 AUTH = "Basic " + base64.b64encode(b"admin:admin").decode()
+ATTRIBUTE_INDEX = os.environ["ATTRIBUTE_INDEX"]
+COLLISION_INDEX = os.environ["COLLISION_INDEX"]
+FIXTURES_DIR = Path(os.environ["FIXTURES_DIR"])
 
 FROM_MS = 1797768000000
 TO_MS = 1797768179999
@@ -387,6 +441,13 @@ LOGS_BODIES_DESC = [
     "timeout writing confirmation",
     "timeout retrying inventory",
     "timeout contacting inventory",
+]
+ATTRIBUTE_API_BODY = "attribute row written by the api container"
+ATTRIBUTE_TITLE_BODIES_DESC = [
+    ATTRIBUTE_API_BODY,
+    "attribute row order completed in the worker",
+    "attribute row retrying in the worker",
+    "attribute row starting in the worker",
 ]
 MAX_REQUEST_BYTES = 1_048_576
 MAX_MSEARCH_ITEMS = 64
@@ -455,18 +516,26 @@ def check_seed_count():
     body = jbody("seed-checkout-count", raw)
     assert status == 200, f"HTTP {status}: {body}"
     assert body.get("count") == 7, f"expected count 7, got {body.get('count')!r}"
-    return "/checkout-logs/_count count=7"
+    status, _, raw = http("GET", f"{SPOCK}/{ATTRIBUTE_INDEX}/_count")
+    attr = jbody("seed-attribute-count", raw)
+    assert status == 200, f"attribute HTTP {status}: {attr}"
+    assert attr.get("count") == 7, f"expected 7 attribute docs, got {attr.get('count')!r}"
+    status, _, raw = http("GET", f"{SPOCK}/{COLLISION_INDEX}/_count")
+    coll = jbody("seed-collision-count", raw)
+    assert status == 200, f"collision HTTP {status}: {coll}"
+    assert coll.get("count") == 2, f"expected 2 collision docs, got {coll.get('count')!r}"
+    return "/checkout-logs/_count count=7; /attribute-logs/_count count=7; /collision-logs/_count count=2"
 
 
-def create_datasource():
+def create_generic_datasource(name, uid, database, dump_name):
     payload = {
-        "name": "Spock checkout logs",
-        "uid": DS_UID,
+        "name": name,
+        "uid": uid,
         "type": "grafana-opensearch-datasource",
         "access": "proxy",
         "url": SPOCK,
         "jsonData": {
-            "database": "checkout-logs",
+            "database": database,
             "timeField": "@timestamp",
             "flavor": "opensearch",
             "version": SPOCK_VERSION,
@@ -479,14 +548,33 @@ def create_datasource():
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
     )
-    body = jbody("datasource-create", raw)
+    body = jbody(dump_name, raw)
     assert status in (200, 201), f"HTTP {status}: {body}"
     ds = body.get("datasource") if isinstance(body, dict) else None
     if isinstance(ds, dict) and "uid" in ds:
-        assert ds["uid"] == DS_UID, f"created uid={ds.get('uid')!r}"
+        assert ds["uid"] == uid, f"created uid={ds.get('uid')!r}"
     elif isinstance(body, dict) and "uid" in body:
-        assert body["uid"] == DS_UID, f"created uid={body.get('uid')!r}"
-    return f"uid={DS_UID} url={SPOCK} database=checkout-logs timeField=@timestamp version={SPOCK_VERSION}"
+        assert body["uid"] == uid, f"created uid={body.get('uid')!r}"
+    return f"uid={uid} url={SPOCK} database={database} timeField=@timestamp version={SPOCK_VERSION}"
+
+
+def create_datasource():
+    summary = create_generic_datasource(
+        "Spock checkout logs", DS_UID, "checkout-logs", "datasource-create"
+    )
+    add = create_generic_datasource(
+        "Spock attribute logs",
+        ATTRIBUTE_DS_UID,
+        ATTRIBUTE_INDEX,
+        "datasource-create-attribute",
+    )
+    coll = create_generic_datasource(
+        "Spock collision logs",
+        COLLISION_DS_UID,
+        COLLISION_INDEX,
+        "datasource-create-collision",
+    )
+    return f"checkout: {summary}; attribute: {add}; collision: {coll}"
 
 
 def check_save_test():
@@ -570,10 +658,11 @@ def check_cat_indices():
     return f"checkout-logs docs.count=7 ({row})"
 
 
-def ds_query(name, query, extras):
+def ds_query(name, query, extras, uid=None, from_ms=FROM_MS, to_ms=TO_MS):
+    uid = uid or DS_UID
     target = {
         "refId": "A",
-        "datasource": {"type": "grafana-opensearch-datasource", "uid": DS_UID},
+        "datasource": {"type": "grafana-opensearch-datasource", "uid": uid},
         "query": query,
         "queryType": "lucene",
         "intervalMs": 60000,
@@ -583,7 +672,7 @@ def ds_query(name, query, extras):
     status, _, raw = http(
         "POST",
         f"{GRAFANA}/api/ds/query",
-        data=json.dumps({"queries": [target], "from": str(FROM_MS), "to": str(TO_MS)}).encode(),
+        data=json.dumps({"queries": [target], "from": str(from_ms), "to": str(to_ms)}).encode(),
         headers={"Content-Type": "application/json"},
     )
     body = jbody(name, raw)
@@ -591,7 +680,7 @@ def ds_query(name, query, extras):
     assert "results" in body and "A" in body["results"], f"no result A: {body}"
     res = body["results"]["A"]
     assert not res.get("error"), f"query error: {res.get('error')}"
-    assert res.get("frames"), f"no data frames: {res}"
+    assert isinstance(res.get("frames"), list), f"no data frames: {res}"
     return res
 
 
@@ -622,25 +711,33 @@ def count_extras():
     }
 
 
+def message_values(res):
+    candidates = []
+    for frame in res["frames"]:
+        schema = frame.get("schema", {}).get("fields", [])
+        for i, field in enumerate(schema):
+            vals = frame["data"]["values"][i]
+            if vals and all(isinstance(v, str) for v in vals if v is not None):
+                strings = [v for v in vals if v]
+                if not strings:
+                    continue
+                name = (field.get("name") or "").lower()
+                preferred = 1 if name in ("body", "message", "line", "log") else 0
+                candidates.append((preferred, len(strings), field.get("name"), strings))
+    assert candidates, "no message column in response frames"
+    best = max(candidates, key=lambda c: (c[0], c[1]))
+    return best[3], best[2]
+
+
 def check_explore_logs():
     res = ds_query(
         "d1-explore-logs",
         "title:checkout AND body:timeout",
         logs_extras(),
     )
-    best = None
-    for frame in res["frames"]:
-        schema = frame.get("schema", {}).get("fields", [])
-        for i, field in enumerate(schema):
-            vals = frame["data"]["values"][i]
-            if vals and all(isinstance(v, str) for v in vals if v is not None):
-                score = sum(1 for v in vals if v)
-                if best is None or score > best[1]:
-                    best = (vals, score, field.get("name"))
-    assert best is not None, "no message column in response frames"
-    got = [v for v in best[0] if v]
+    got, name = message_values(res)
     assert got == LOGS_BODIES_DESC, f"log order: got {got}, expected {LOGS_BODIES_DESC}"
-    return f"message column {best[2]!r} = {got} (newest first)"
+    return f"message column {name!r} = {got} (newest first)"
 
 
 def check_count_panel(name, query, expected):
@@ -825,6 +922,199 @@ def check_recovery_after_failures():
     return f"spock /checkout-logs/_count=7 in {elapsed * 1000:.1f}ms; grafana health OK"
 
 
+def check_attribute_direct_fixtures():
+    notes = []
+    fixtures = [
+        ("filter-for-value.json", ["at-end"]),
+        (
+            "filter-for-value-title.json",
+            ["at-end", "success", "retry", "at-start"],
+        ),
+    ]
+    for name, expected_ids in fixtures:
+        fixture = json.loads((FIXTURES_DIR / name).read_text())
+        request_item = fixture["exchanges"][0]["request"]["body"]["ndjson"][1]
+        expected = fixture["exchanges"][0]["response"]["body"]["responses"][0]
+        body = json.loads(json.dumps(request_item))
+        # The captured log-volume histogram uses a 500ms interval, outside this task's
+        # aggregation scope; the captured query/range/sort/fields/size stay exact.
+        body.pop("aggs", None)
+        status, _, raw = http(
+            "POST",
+            f"{SPOCK}/{ATTRIBUTE_INDEX}/_search",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = jbody(f"g1-{name}", raw)
+        assert status == 200, f"{name}: HTTP {status}: {resp}"
+        assert resp.get("hits") == expected["hits"], (
+            f"{name}: hits mismatch: got {resp.get('hits')!r}, expected {expected['hits']!r}"
+        )
+        ids = [h["_id"] for h in resp["hits"]["hits"]]
+        assert ids == expected_ids, f"{name}: ids={ids!r}, expected {expected_ids!r}"
+        if name == "filter-for-value.json":
+            source = resp["hits"]["hits"][0]["_source"]
+            assert source.get("container") == "api", f"flattened source: {source!r}"
+            assert "fields" not in source, f"nested fields leaked: {source!r}"
+            assert source.get("id") == "at-end", f"flattened source: {source!r}"
+            assert source.get("title") == "checkout", f"flattened source: {source!r}"
+        notes.append(f"{name} -> {ids}")
+    return "; ".join(notes) + " (flattened _source top-level container=api)"
+
+
+def check_attribute_grafana_filter_for_value():
+    res = ds_query(
+        "g2-attribute-filter-for-value",
+        'container:"api"',
+        logs_extras(),
+        uid=ATTRIBUTE_DS_UID,
+    )
+    got, msg_field = message_values(res)
+    assert got == [ATTRIBUTE_API_BODY], (
+        f"container:\"api\" messages: got {got!r}, expected {[ATTRIBUTE_API_BODY]!r}"
+    )
+    res_title = ds_query(
+        "g2-attribute-filter-for-value-title",
+        'title:"checkout"',
+        logs_extras(),
+        uid=ATTRIBUTE_DS_UID,
+    )
+    got_title, title_field = message_values(res_title)
+    assert got_title == ATTRIBUTE_TITLE_BODIES_DESC, (
+        f"title:\"checkout\" messages: got {got_title!r}, expected {ATTRIBUTE_TITLE_BODIES_DESC!r}"
+    )
+    return (
+        f"container:\"api\" -> {got} ({msg_field!r}); "
+        f"built-in title:\"checkout\" -> {got_title} newest first ({title_field!r})"
+    )
+
+
+def collision_query_ids(q, dump_name):
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{COLLISION_INDEX}/_search",
+        data=json.dumps(
+            {"query": {"query_string": {"analyze_wildcard": True, "query": q}}, "size": 10}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    body = jbody(dump_name, raw)
+    assert status == 200, f"{q}: HTTP {status}: {body}"
+    return [hit["_id"] for hit in body["hits"]["hits"]]
+
+
+def check_collision_direct_http():
+    cases = [
+        ('title:"builtin-title"', ["title-collide"]),
+        ('title:"attr-title"', []),
+        ('attrs.title:"attr-title"', ["title-collide"]),
+        ('attrs.title:"builtin-title"', []),
+        ('body:"builtin-body"', ["body-collide"]),
+        ('body:"attr-body"', []),
+        ('attrs.body:"attr-body"', ["body-collide"]),
+        ('attrs.body:"builtin-body"', []),
+        ('_id:"title-collide"', ["title-collide"]),
+        ('_id:"attr-id"', []),
+        ('attrs._id:"attr-id"', ["title-collide"]),
+        ('attrs._id:"title-collide"', []),
+        ('attrs.attrs:"attr-attrs"', ["title-collide"]),
+        ('attrs:"attr-attrs"', []),
+    ]
+    for i, (q, want) in enumerate(cases):
+        got = collision_query_ids(q, f"g3-collision-{i}")
+        assert got == want, f"{q}: ids={got!r}, expected {want!r}"
+
+    # Missing attributes match nothing in bool filter/query; configured timestamp wins.
+    for name, query in [
+        (
+            "g3-missing-filter",
+            {"bool": {"filter": [
+                {"query_string": {"analyze_wildcard": True, "query": 'missing:"x"'}}
+            ]}},
+        ),
+        (
+            "g3-missing-query",
+            {"bool": {"must": [
+                {"query_string": {"query": 'missing:"x"'}}
+            ]}},
+        ),
+        (
+            "g3-attrs-timestamp",
+            {"query_string": {"query": 'attrs.@timestamp:"x"'}},
+        ),
+    ]:
+        status, _, raw = http(
+            "POST",
+            f"{SPOCK}/{COLLISION_INDEX}/_search",
+            data=json.dumps({"query": query, "size": 10}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        body = jbody(name, raw)
+        assert status == 200, f"{name}: HTTP {status}: {body}"
+        assert body["hits"]["total"]["value"] == 0, f"{name}: {body}"
+    for name, q in [
+        ("g3-bare-timestamp", '@timestamp:"1797768000000"'),
+        ("g3-invalid-attrs-empty", 'attrs.:"x"'),
+        ("g3-invalid-attrs-dotted", 'attrs.a.b:"x"'),
+        ("g3-invalid-bare-dotted", 'missing.field:"x"'),
+    ]:
+        status, _, raw = http(
+            "POST",
+            f"{SPOCK}/{COLLISION_INDEX}/_search",
+            data=json.dumps(
+                {"query": {"query_string": {"query": q}}, "size": 10}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        body = jbody(name, raw)
+        assert status == 400, f"{q}: HTTP {status}: {body}"
+        assert body.get("error", {}).get("type") == "illegal_argument_exception", (
+            f"{q}: {body}"
+        )
+    return (
+        f"{len(cases)} built-in/attrs collision queries; missing attribute bool filter/query "
+        "zero hits; bare timestamp rejects, attrs.@timestamp zero"
+    )
+
+
+def check_collision_grafana():
+    def messages(name, q):
+        res = ds_query(name, q, logs_extras(), uid=COLLISION_DS_UID)
+        assert res.get("status", 200) == 200, f"{name}: result status={res.get('status')!r}: {res}"
+        assert not res.get("error"), f"{name}: Grafana query error: {res.get('error')!r}"
+        try:
+            got, _ = message_values(res)
+            return got
+        except AssertionError as exc:
+            # Only a legitimate empty hit list may have no message column; a Grafana or
+            # query error must fail rather than masquerade as zero hits.
+            frames = res.get("frames")
+            empty = isinstance(frames, list) and all(
+                not frame.get("schema", {}).get("fields")
+                and not any(frame.get("data", {}).get("values", []))
+                for frame in frames
+            )
+            assert empty, f"{name}: unexpected frame shape: {exc}: {res}"
+            return []
+
+    builtin = messages("g4-title-builtin", 'title:"builtin-title"')
+    assert builtin == ["title collision row"], f"title builtin: {builtin!r}"
+    bare_attr = messages("g4-title-attr-bare", 'title:"attr-title"')
+    assert bare_attr == [], f"bare title attr must match nothing: {bare_attr!r}"
+    explicit = messages("g4-attrs-title-attr", 'attrs.title:"attr-title"')
+    assert explicit == ["title collision row"], f"attrs.title attr: {explicit!r}"
+    explicit_builtin = messages(
+        "g4-attrs-title-builtin", 'attrs.title:"builtin-title"'
+    )
+    assert explicit_builtin == [], (
+        f"attrs.title builtin must match nothing: {explicit_builtin!r}"
+    )
+    return (
+        "title:\"builtin-title\" hits, bare title:\"attr-title\" 0, "
+        "attrs.title:\"attr-title\" hits, attrs.title:\"builtin-title\" 0"
+    )
+
+
 check("seed-count-7", check_seed_count)
 check("datasource-create", create_datasource)
 check("a.save-and-test", check_save_test)
@@ -834,6 +1124,7 @@ check("c.mapping", check_mapping)
 check("c.cat-indices", check_cat_indices)
 check("d.explore-logs", check_explore_logs)
 check("d.count-panel", check_counts)
+check("d.attribute-direct-fixtures", check_attribute_direct_fixtures)
 check("e.msearch-item-error", check_msearch_item_error)
 check("f.unknown-index-field-caps", check_unknown_index_field_caps)
 check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
@@ -841,6 +1132,9 @@ check("f.wildcard-mixed-msearch", check_msearch_wildcard_mixed)
 check("f.oversized-msearch-413", check_oversized_msearch)
 check("f.over-item-cap-400", check_over_item_cap_msearch)
 check("f.recovery-after-failures", check_recovery_after_failures)
+check("g.attribute-grafana-filter-for-value", check_attribute_grafana_filter_for_value)
+check("g.collision-direct-http", check_collision_direct_http)
+check("g.collision-grafana", check_collision_grafana)
 
 passed = sum(1 for _, ok, _ in results if ok)
 failed = len(results) - passed
@@ -851,5 +1145,21 @@ print(
 )
 raise SystemExit(0 if failed == 0 else 1)
 PY
+
+# --- 6. optional live stock Grafana UI click through spock serve -----------
+if command -v node >/dev/null 2>&1 && node -e "require('playwright')" >/dev/null 2>&1; then
+    echo ">> running live stock Grafana Filter for value click check (Playwright)"
+    mkdir -p "$RUN_DIR/tmp"
+    export TMPDIR="$RUN_DIR/tmp"
+    if GRAFANA_URL="$GRAFANA_BASE" DS_UID="$ATTRIBUTE_DS_UID" \
+        node "$VERIFY_DIR/verify_filter_for_value.js"; then
+        echo 'PASS ui.filter-for-value-click: container:"api" and built-in title:"checkout" clicks through stock Grafana to spock serve'
+    else
+        echo 'FAIL ui.filter-for-value-click: Playwright UI click check failed'
+        exit 1
+    fi
+else
+    echo 'SKIP ui.filter-for-value-click: Node with playwright is not resolvable (set NODE_PATH=...); the click request is pinned by fixture capture ee4072e and covered by d.attribute-direct-fixtures and g.attribute-grafana-filter-for-value'
+fi
 
 echo ">> verify complete"

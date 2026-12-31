@@ -20,7 +20,7 @@ use tantivy::query::{
     QueryParser, TermQuery,
 };
 use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputBound, UserInputLeaf};
-use tantivy::schema::{Field, FieldType};
+use tantivy::schema::{Field, FieldType, Schema};
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
 use tantivy::{
     DateTime, DocAddress, DocSet, Index, InvertedIndexReader, Order, Score, Searcher, TERMINATED,
@@ -632,6 +632,46 @@ pub(crate) struct LoadedHit {
     pub(crate) addr: DocAddress,
 }
 
+/// How a query string resolves field names against the schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldResolution {
+    /// Native parser and CLI/library: only schema fields resolve.
+    Native,
+    /// OpenSearch `query_string`: bare unknown fields resolve to `attrs.<field>` when
+    /// `<field>` is a valid attribute key.
+    OpenSearch,
+}
+
+/// Resolves one OpenSearch query-string field name.
+///
+/// - Explicit `attrs.<key>` addresses the attribute; an empty or dotted key is invalid and
+///   rejected as `Error::Invalid` (400 `illegal_argument_exception`), matching the
+///   OpenSearch attribute-key rule. This strict check applies only to the OpenSearch entry
+///   point; the native parser path is unchanged.
+/// - Any schema field (`title`, `body`, `_id`, `attrs`, `_source`, the configured timestamp,
+///   and structured paths like `attrs.title` or `title.x`) wins on collisions and stays as-is.
+/// - A bare name that is a valid attribute key (non-empty, no `.`) resolves to `attrs.<name>`.
+/// - Other dotted or empty unknown names stay as-is so the native parser reports its normal
+///   `FieldDoesNotExist` error; they never become nested attribute paths.
+fn resolve_opensearch_field(schema: &Schema, name: String, rewritten: &mut bool) -> Result<String> {
+    if let Some(key) = name.strip_prefix("attrs.") {
+        if key.is_empty() || key.contains('.') {
+            return Err(Error::Invalid(format!(
+                "attribute {key:?} in field name {name:?} must be non-empty and have no '.'"
+            )));
+        }
+        return Ok(name);
+    }
+    if schema.find_field(&name).is_some() {
+        return Ok(name);
+    }
+    if name.is_empty() || name.contains('.') {
+        return Ok(name);
+    }
+    *rewritten = true;
+    Ok(format!("attrs.{name}"))
+}
+
 impl SnapshotSearcher {
     pub fn new(index: Index, searcher: Searcher, fields: SpockSchema, store: Store) -> Self {
         SnapshotSearcher {
@@ -718,12 +758,38 @@ impl SnapshotSearcher {
 
     /// Parses `q` with the native `QueryParser` and the snapshot's synonyms, returning the
     /// query and the term-dictionary ranges its warm-up needs. This is the shared core of
-    /// [`SnapshotSearcher::query_with`] and the OpenSearch `query_string` clause, so grammar,
-    /// synonym expansion, parser options and warm-range collection compose identically.
+    /// [`SnapshotSearcher::query_with`], so grammar, synonym expansion, parser options and
+    /// warm-range collection compose identically. Native field resolution is unchanged.
     pub(crate) fn parse_query_string(
         &self,
         q: &str,
         options: &ParserOptions,
+    ) -> Result<(Box<dyn Query>, Vec<RangeWarm>)> {
+        self.parse_query_string_with_resolution(q, options, FieldResolution::Native)
+    }
+
+    /// The OpenSearch `query_string` entry point: identical to
+    /// [`SnapshotSearcher::parse_query_string`] with the default parser options, except that
+    /// a bare field name which is not a schema field resolves to the `attrs.<field>` attribute
+    /// when `<field>` is a valid attribute key (non-empty, no `.`). Built-in/schema fields win
+    /// on collisions, explicit `attrs.<key>` stays attribute-addressed, and dotted/empty
+    /// field names are left to the native errors rather than becoming nested attributes.
+    pub(crate) fn parse_query_string_opensearch(
+        &self,
+        q: &str,
+    ) -> Result<(Box<dyn Query>, Vec<RangeWarm>)> {
+        self.parse_query_string_with_resolution(
+            q,
+            &ParserOptions::default(),
+            FieldResolution::OpenSearch,
+        )
+    }
+
+    fn parse_query_string_with_resolution(
+        &self,
+        q: &str,
+        options: &ParserOptions,
+        resolution: FieldResolution,
     ) -> Result<(Box<dyn Query>, Vec<RangeWarm>)> {
         if q.trim().is_empty() {
             return Ok((Box::new(AllQuery), vec![]));
@@ -733,7 +799,11 @@ impl SnapshotSearcher {
         // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
         // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
         // succeeds there, but both should surface as the clearer errors below.
-        let ast = query_grammar::parse_query(q).ok();
+        let mut rewritten = false;
+        let ast = query_grammar::parse_query(q)
+            .ok()
+            .map(|ast| self.resolve_query_fields(ast, resolution, &mut rewritten))
+            .transpose()?;
         if let Some(ast) = &ast {
             self.collect_warm_ranges(ast, options, &mut ranges)?;
         }
@@ -749,6 +819,18 @@ impl SnapshotSearcher {
                         parser
                             .build_query_from_user_input_ast(normalized)
                             .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?
+                    }
+                } else if rewritten {
+                    // A field was rewritten (OpenSearch bare attribute resolution), so the
+                    // original query text no longer names the resolved fields: build from the
+                    // resolved AST instead of re-parsing `q`.
+                    let parsed = parser
+                        .build_query_from_user_input_ast(ast.clone())
+                        .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
+                    if self.ast_expands(&ast, options)? {
+                        self.build_synonym_query(q, ast, &parser, options)?
+                    } else {
+                        parsed
                     }
                 } else {
                     let parsed = parser
@@ -766,6 +848,61 @@ impl SnapshotSearcher {
                 .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?,
         };
         Ok((query, ranges))
+    }
+
+    /// Resolves field names in a grammar AST. Native resolution leaves the AST untouched.
+    /// OpenSearch resolution rewrites a bare unknown field that is a valid attribute key to
+    /// `attrs.<field>`; schema fields and explicit `attrs.<key>` are unchanged, and invalid
+    /// `attrs.` paths are rejected before warming.
+    fn resolve_query_fields(
+        &self,
+        ast: UserInputAst,
+        resolution: FieldResolution,
+        rewritten: &mut bool,
+    ) -> Result<UserInputAst> {
+        if resolution == FieldResolution::Native {
+            return Ok(ast);
+        }
+        let schema = self.index.schema();
+        match ast {
+            UserInputAst::Clause(children) => {
+                let mut out = Vec::with_capacity(children.len());
+                for (occur, child) in children {
+                    out.push((
+                        occur,
+                        self.resolve_query_fields(child, resolution, rewritten)?,
+                    ));
+                }
+                Ok(UserInputAst::Clause(out))
+            }
+            UserInputAst::Boost(child, boost) => Ok(UserInputAst::Boost(
+                Box::new(self.resolve_query_fields(*child, resolution, rewritten)?),
+                boost,
+            )),
+            UserInputAst::Leaf(mut leaf) => {
+                let mut resolve = |name: String| resolve_opensearch_field(&schema, name, rewritten);
+                match leaf.as_mut() {
+                    UserInputLeaf::Literal(literal) => {
+                        if let Some(name) = literal.field_name.take() {
+                            literal.field_name = Some(resolve(name)?);
+                        }
+                    }
+                    UserInputLeaf::Range { field, .. }
+                    | UserInputLeaf::Set { field, .. }
+                    | UserInputLeaf::Regex { field, .. } => {
+                        if let Some(name) = field.take() {
+                            *field = Some(resolve(name)?);
+                        }
+                    }
+                    UserInputLeaf::Exists { field } => {
+                        let name = std::mem::take(field);
+                        *field = resolve(name)?;
+                    }
+                    UserInputLeaf::All => {}
+                }
+                Ok(UserInputAst::Leaf(leaf))
+            }
+        }
     }
 
     /// Whether any text literal in `ast` would be expanded by the snapshot's dictionary.

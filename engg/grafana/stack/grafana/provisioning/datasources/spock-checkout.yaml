@@ -30,3 +30,18 @@ datasources:
       version: "3.10.1"
       timeField: "@timestamp"
       logMessageField: body
+
+  # The attribute-filter capture (#31/#34): a second index carrying a
+  # `container` attribute so stock Grafana's Explore log row "Filter for value"
+  # can be clicked. Additive: the checkout corpus and its flows are unchanged.
+  - name: Spock attribute logs
+    uid: spock-attributes
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://capture:9200
+    jsonData:
+      database: attribute-logs
+      flavor: opensearch
+      version: "3.10.1"
+      timeField: "@timestamp"
+      logMessageField: body

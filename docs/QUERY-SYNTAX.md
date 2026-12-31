@@ -19,8 +19,36 @@ explicit options. The CLI `spock query <q>` exposes the same settings.
 | `allow_regexes: bool` | `false` | `--allow-regex` | Let `/pattern/` parse (execution remains unsupported; see below) |
 | `fuzzy: BTreeMap<String, FuzzySetting>` | empty | `--fuzzy FIELD=DISTANCE[,prefix][,transpose]` (repeatable) | Make single-token literals on the field fuzzy (execution unsupported) |
 
-Boost scores must be finite and non-negative. Field names name a schema field (`title`, `body`,
-`attrs`, `_id`), not a JSON path.
+Boost scores must be finite and non-negative. `ParserOptions` field names (`--boost`/`--fuzzy`)
+name a schema field (`title`, `body`, `attrs`, `_id`), not a JSON path.
+
+## OpenSearch `query_string` field resolution
+
+The OpenSearch `query_string` clause uses the same grammar, parser options, warm-range plan and
+synonym expansion, with one field-resolution difference: a bare field name that is not a schema
+field resolves to the attribute `attrs.<field>` when `<field>` is a valid attribute key
+(non-empty and without `.`). This is what makes stock Grafana's “Filter for value” clause
+`container:"api"` match an attribute carried in the flattened `_source`; the response shape stays
+flattened and unchanged.
+
+Resolution follows the schema first: `title`, `body`, `_id`, `attrs`, `_source` and the configured
+timestamp field (plus structured schema paths) win on collisions, so a bare field never falls
+through to an attribute with the same name. Explicit `attrs.<key>` always addresses the attribute,
+including on a collision; for example, with a document whose top-level `title` is `builtin-title`
+and whose `fields` contains `"title": "attr-title"`, bare `title:"builtin-title"` matches,
+`title:"attr-title"` matches nothing, `attrs.title:"attr-title"` matches, and
+`attrs.title:"builtin-title"` matches nothing. A valid bare field naming an attribute no document
+carries matches nothing rather than returning a field error. Unknown dotted bare names never
+become nested attribute paths and keep the parser's field error. In the OpenSearch path an
+explicit `attrs.<key>` key follows the DSL's attribute-key rule (non-empty and no `.`), so
+`attrs.` and `attrs.a.b` are rejected with 400 `illegal_argument_exception` instead of executing
+as raw JSON paths; the native parser's own behavior for such names is unchanged.
+
+This resolution is OpenSearch-only: the native parser, library and CLI are unchanged — unknown
+bare field names still fail and no implicit `attrs.` prefix is added. Field-name rewriting happens
+before warm-range collection, all-negative repair and synonym expansion, so cold queries keep the
+same zero-store-read sync step. The captured stock Grafana request and collision contract are pinned in
+[`fixtures/grafana/README.md`](../fixtures/grafana/README.md).
 
 ## Supported syntax
 

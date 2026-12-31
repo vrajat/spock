@@ -27,8 +27,8 @@ use tantivy::schema::{Field, IndexRecordOption, Term};
 use crate::format::schema::{Attr, MAX_TIMESTAMP_MS, TimestampConfig, date_time_from_millis};
 use crate::query::search::{
     DateHistogramPlan, Filter, HistogramFruit, MAX_BUCKETS, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS,
-    ParserOptions, RangeWarm, SnapshotSearcher, SortField, SortOrder, filter_term,
-    histogram_buckets, planned_query, prefix_bounds,
+    RangeWarm, SnapshotSearcher, SortField, SortOrder, filter_term, histogram_buckets,
+    planned_query, prefix_bounds,
 };
 
 /// Default `size` of a `_search`.
@@ -342,20 +342,25 @@ pub enum Clause {
         id: String,
         boost: Option<f32>,
     },
-    /// A Lucene query string mapped onto the native parser
-    /// ([`SnapshotSearcher::parse_query_string`]).
+    /// A Lucene query string mapped onto the OpenSearch parser entry point
+    /// ([`SnapshotSearcher::parse_query_string_opensearch`]), which shares the native
+    /// parser.
     ///
     /// The supported subset is the native syntax documented in `docs/QUERY-SYNTAX.md`:
     /// field-scoped terms (`title:`, `body:`, `_id:`, `attrs.<key>:`), default-field terms
     /// on `title` and `body`, boolean `AND`/`OR`/`NOT`/`+`/`-`, parentheses, phrases with
     /// slop, phrase prefixes (`"two words"*`), boosts (`term^2`), `IN [..]` term sets, text
-    /// ranges, match-all `*`, and query-time synonym expansion. Wildcards in query text,
-    /// `field:*` exists, regex and fuzzy literals surface the native path's errors; JSON
-    /// ranges and phrase/phrase-prefix on `attrs` fail as unsupported. `default_field` and
-    /// `fields` are rejected: the shared parser's default fields are fixed to `title` and
-    /// `body`, and naming fields in the query text is supported. `analyze_wildcard` is
-    /// accepted as true/false and is a no-op because the supported subset has no wildcard
-    /// terms.
+    /// ranges, match-all `*`, and query-time synonym expansion. In the OpenSearch path a
+    /// bare field name that is not a schema field resolves to the `attrs.<key>` attribute
+    /// when it is a valid attribute key; built-in/schema fields win on collisions and
+    /// explicit `attrs.<key>` stays attribute-addressed. An explicit `attrs.` key that is
+    /// empty or contains `.` is rejected as 400 `illegal_argument_exception` here. Wildcards
+    /// in query text, `field:*` exists, regex and fuzzy literals surface the native path's
+    /// errors; JSON ranges and phrase/phrase-prefix on `attrs` fail as unsupported.
+    /// `default_field` and `fields` are rejected: the shared parser's default fields are
+    /// fixed to `title` and `body`, and naming fields in the query text is supported.
+    /// `analyze_wildcard` is accepted as true/false and is a no-op because the supported
+    /// subset has no wildcard terms.
     QueryString {
         query: String,
         analyze_wildcard: bool,
@@ -2152,7 +2157,7 @@ impl Clause {
                 analyze_wildcard,
             } => {
                 let _ = analyze_wildcard;
-                let (q, string_ranges) = s.parse_query_string(query, &ParserOptions::default())?;
+                let (q, string_ranges) = s.parse_query_string_opensearch(query)?;
                 ranges.extend(string_ranges);
                 Ok(q)
             }

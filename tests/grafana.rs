@@ -73,6 +73,63 @@ const CHECKOUT_CORPUS: [(&str, i64, &str, &str); 7] = [
     ),
 ];
 
+/// The captured attribute index name.
+const ATTRIBUTE_INDEX: &str = "attribute-logs";
+
+/// The seven-event attribute corpus from `engg/grafana/stack/seed/attribute-seed.ndjson`:
+/// `(id, epoch_ms, title, body, container_attribute)`.
+const ATTRIBUTE_CORPUS: [(&str, i64, &str, &str, &str); 7] = [
+    (
+        "before-window",
+        1_797_767_999_000,
+        "checkout",
+        "attribute row before the window",
+        "worker",
+    ),
+    (
+        "at-start",
+        1_797_768_000_000,
+        "checkout",
+        "attribute row starting in the worker",
+        "worker",
+    ),
+    (
+        "retry",
+        1_797_768_042_000,
+        "checkout",
+        "attribute row retrying in the worker",
+        "worker",
+    ),
+    (
+        "other-service",
+        1_797_768_065_000,
+        "payments",
+        "attribute row from the database container",
+        "db",
+    ),
+    (
+        "success",
+        1_797_768_105_000,
+        "checkout",
+        "attribute row order completed in the worker",
+        "worker",
+    ),
+    (
+        "at-end",
+        1_797_768_179_999,
+        "checkout",
+        "attribute row written by the api container",
+        "api",
+    ),
+    (
+        "after-window",
+        1_797_768_180_000,
+        "checkout",
+        "attribute row after the window",
+        "worker",
+    ),
+];
+
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/grafana")
 }
@@ -176,6 +233,31 @@ async fn checkout_root() -> (TempDir, TempDir, Namespace, IndexRef) {
     create_index(&index, Some(TS_FIELD)).await;
     let bulk = bulk_lines(INDEX, &CHECKOUT_CORPUS);
     load_bulk(&index, batch_dir.path(), "seed.ndjson", &bulk, 1).await;
+    (root_dir, batch_dir, ns, index)
+}
+
+fn attribute_bulk_lines(index: &str) -> String {
+    let mut out = String::new();
+    for (id, ms, title, body, container) in ATTRIBUTE_CORPUS {
+        let action = json!({"index": {"_index": index, "_id": id}});
+        let source = json!({
+            "id": id, "@timestamp": ms, "title": title, "body": body, "container": container
+        });
+        out.push_str(&format!("{action}\n{source}\n"));
+    }
+    out
+}
+
+/// A fresh root with `attribute-logs` carrying `spock.timestamp-field = @timestamp` and the
+/// seven-event attribute corpus from the capture rig.
+async fn attribute_root() -> (TempDir, TempDir, Namespace, IndexRef) {
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(ATTRIBUTE_INDEX).unwrap();
+    create_index(&index, Some(TS_FIELD)).await;
+    let bulk = attribute_bulk_lines(ATTRIBUTE_INDEX);
+    load_bulk(&index, batch_dir.path(), "attribute-seed.ndjson", &bulk, 1).await;
     (root_dir, batch_dir, ns, index)
 }
 
@@ -1843,5 +1925,212 @@ async fn negative_query_string_clauses_return_expected_ids() {
             want.len(),
             "query {q:?}: total"
         );
+    }
+}
+
+/// The captured Filter for value clicks on the attribute corpus: `container:"api"` returns
+/// `at-end` with flattened `_source` carrying top-level `container: api`, and built-in
+/// `title:"checkout"` returns the four captured title hits. Checked through `_search` and
+/// the captured `_msearch` envelope, cold and warm.
+#[tokio::test]
+async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
+    let (_root, _batches, ns, index) = attribute_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    let body = without_aggs(fixture_request_body("filter-for-value.json"));
+    assert_eq!(
+        body["query"]["bool"]["filter"][1]["query_string"]["query"],
+        "container:\"api\""
+    );
+    let first = server.search(ATTRIBUTE_INDEX, body.clone()).await;
+    assert_eq!(
+        first["hits"],
+        fixture_pinned_hits("filter-for-value.json"),
+        "{first}"
+    );
+    assert_eq!(hit_ids(&first), ["at-end"]);
+    let source = &first["hits"]["hits"][0]["_source"];
+    assert_eq!(
+        source,
+        &json!({
+            "id": "at-end",
+            "@timestamp": 1_797_768_179_999i64,
+            "title": "checkout",
+            "body": "attribute row written by the api container",
+            "container": "api",
+        }),
+        "flattened _source must carry the container attribute top-level"
+    );
+    assert!(source.get("fields").is_none(), "{source}");
+
+    // Warm repeat: same pinned hits and no additional storage reads.
+    let warmed = store.counters().snapshot();
+    let again = server.search(ATTRIBUTE_INDEX, body).await;
+    assert_eq!(again["hits"], first["hits"]);
+    assert_eq!(
+        store.counters().snapshot(),
+        warmed,
+        "warm repeat read storage"
+    );
+
+    // Built-in title: bare `title` stays the built-in field, not an attribute.
+    let title_body = without_aggs(fixture_request_body("filter-for-value-title.json"));
+    let title = server.search(ATTRIBUTE_INDEX, title_body).await;
+    assert_eq!(
+        title["hits"],
+        fixture_pinned_hits("filter-for-value-title.json"),
+        "{title}"
+    );
+    assert_eq!(hit_ids(&title), ["at-end", "success", "retry", "at-start"]);
+
+    // The captured `_msearch` NDJSON envelope (without the out-of-scope 500ms histogram).
+    let mut lines = fixture("filter-for-value.json")["exchanges"][0]["request"]["body"]["ndjson"]
+        .as_array()
+        .unwrap()
+        .clone();
+    lines[1].as_object_mut().unwrap().remove("aggs");
+    let ndjson = format!(
+        "{}\n",
+        lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let (status, ctype, v) = server
+        .send(
+            "POST",
+            "/_msearch?max_concurrent_shard_requests=5",
+            Some(&Value::String(ndjson)),
+        )
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    let item = &v["responses"][0];
+    assert_eq!(item["status"], 200, "{item}");
+    assert_eq!(item["hits"], fixture_pinned_hits("filter-for-value.json"));
+    assert_eq!(item["hits"]["hits"][0]["_id"], "at-end");
+    assert_eq!(
+        item["hits"]["hits"][0]["_source"]["container"], "api",
+        "{item}"
+    );
+
+    // Missing attributes match nothing without a field-exists error, in bool filter and
+    // bool query (a bool query clause still reports a score).
+    for query in [
+        json!({"bool": {"filter": [
+            {"query_string": {"analyze_wildcard": true, "query": "missing:\"x\""}}
+        ]}}),
+        json!({"bool": {"must": [
+            {"query_string": {"query": "missing:\"x\""}}
+        ]}}),
+    ] {
+        let v = server
+            .search(ATTRIBUTE_INDEX, json!({"query": query, "size": 10}))
+            .await;
+        assert_eq!(v["hits"]["total"]["value"], 0, "{v}");
+        assert_eq!(v["hits"]["hits"], json!([]), "{v}");
+    }
+    let bool_query = server
+        .search(
+            ATTRIBUTE_INDEX,
+            json!({
+                "query": {"bool": {"should": [
+                    {"query_string": {"query": "container:\"api\""}}
+                ]}},
+                "size": 10
+            }),
+        )
+        .await;
+    assert_eq!(hit_ids(&bool_query), ["at-end"], "{bool_query}");
+    assert!(
+        bool_query["hits"]["hits"][0]["_score"].as_f64().unwrap() > 0.0,
+        "{bool_query}"
+    );
+}
+
+/// The built-in collision contract through the server HTTP `_search` path: bare built-ins
+/// (`title`, `body`, `_id`, `attrs`, configured timestamp) win, explicit `attrs.<key>`
+/// addresses the colliding attribute, and invalid `attrs.` paths stay 400 errors.
+#[tokio::test]
+async fn bare_field_collision_contract_through_http() {
+    const COLLISION_INDEX: &str = "collision-logs";
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(COLLISION_INDEX).unwrap();
+    create_index(&index, Some(TS_FIELD)).await;
+    let jsonl = concat!(
+        r#"{"op":"upsert","id":"collide","title":"builtin-title","body":"builtin-body","#,
+        r#""@timestamp":1797768000000,"fields":{"title":"attr-title","body":"attr-body","#,
+        "\"_id\":\"attr-id\",\"attrs\":\"attr-attrs\"}}\n"
+    );
+    load_bulk(&index, batch_dir.path(), "collision.jsonl", jsonl, 1).await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    let query = |q: &str| {
+        json!({
+            "query": {"query_string": {"analyze_wildcard": true, "query": q}},
+            "size": 10
+        })
+    };
+    for q in [
+        "title:\"builtin-title\"",
+        "attrs.title:\"attr-title\"",
+        "body:\"builtin-body\"",
+        "attrs.body:\"attr-body\"",
+        "_id:\"collide\"",
+        "attrs._id:\"attr-id\"",
+        "attrs.attrs:\"attr-attrs\"",
+    ] {
+        let v = server.search(COLLISION_INDEX, query(q)).await;
+        assert_eq!(hit_ids(&v), ["collide"], "{q}: {v}");
+    }
+    for q in [
+        "title:\"attr-title\"",
+        "attrs.title:\"builtin-title\"",
+        "body:\"attr-body\"",
+        "attrs.body:\"builtin-body\"",
+        "_id:\"attr-id\"",
+        "attrs._id:\"collide\"",
+        "attrs:\"attr-attrs\"",
+    ] {
+        let v = server.search(COLLISION_INDEX, query(q)).await;
+        assert_eq!(v["hits"]["total"]["value"], 0, "{q}: {v}");
+    }
+
+    // Bare configured timestamp targets the timestamp field (not indexed for term queries).
+    let (status, _, v) = server
+        .send(
+            "POST",
+            &format!("/{COLLISION_INDEX}/_search"),
+            Some(&query("@timestamp:\"1797768000000\"")),
+        )
+        .await;
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["error"]["type"], "illegal_argument_exception", "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(TS_FIELD) && reason.contains("indexed"),
+        "{reason}"
+    );
+
+    // Explicit attrs.<timestamp> addresses the attribute (no such value here: zero hits).
+    let v = server
+        .search(COLLISION_INDEX, query("attrs.@timestamp:\"x\""))
+        .await;
+    assert_eq!(v["hits"]["total"]["value"], 0, "{v}");
+
+    for q in ["attrs.:\"x\"", "attrs.a.b:\"x\"", "missing.field:\"x\""] {
+        let (status, _, v) = server
+            .send(
+                "POST",
+                &format!("/{COLLISION_INDEX}/_search"),
+                Some(&query(q)),
+            )
+            .await;
+        assert_eq!(status, 400, "{q}: {v}");
+        assert_eq!(v["error"]["type"], "illegal_argument_exception", "{q}: {v}");
     }
 }

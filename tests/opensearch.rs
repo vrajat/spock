@@ -3445,12 +3445,13 @@ async fn query_string_matches_native_inside_filter_and_with_synonyms() {
     use spock::writer::{Writer, WriterConfig};
     let cfg = AnalyzerConfig::new("en_stem", "en_stem");
     let syn_fixture = Fixture::build_with(&[2, 2], None, &cfg, |prefix, _| {
+        let container = if prefix == "s0" { "api" } else { "worker" };
         let id = |name: &str, body: &str| Doc {
             id: name.to_string(),
             title: String::new(),
             body: body.to_string(),
             url: None,
-            fields: BTreeMap::new(),
+            fields: BTreeMap::from([("container".to_string(), Attr::Str(container.to_string()))]),
             timestamp: None,
         };
         if prefix == "s0" {
@@ -3530,6 +3531,26 @@ async fn query_string_matches_native_inside_filter_and_with_synonyms() {
         assert_eq!(got.hits.total.value, native.total, "{q}");
         assert_same_ranking(&scored(&got), &native_scored(&native), 100, q);
     }
+
+    // Bare attribute resolution composes with synonym expansion and bool operators.
+    let bare = run(
+        &r,
+        json!({"query": {"query_string": {
+            "analyze_wildcard": true,
+            "query": "container:\"api\" AND body:sneakers"
+        }}, "size": 100}),
+    )
+    .await;
+    let explicit = run(
+        &r,
+        json!({"query": {"query_string": {
+            "query": "attrs.container:\"api\" AND body:sneakers"
+        }}, "size": 100}),
+    )
+    .await;
+    assert_eq!(sorted(ids(&bare)), ["s0-red", "s0-rs"]);
+    assert_eq!(sorted(ids(&explicit)), sorted(ids(&bare)));
+    assert_eq!(bare.hits.total.value, explicit.hits.total.value);
 }
 
 /// Every new unsupported shape is a named 400 (or 501 for a timestamp range without the
@@ -3742,6 +3763,507 @@ async fn sort_places_missing_timestamps_last_with_null_sort_value() {
             "order {order}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// OpenSearch query_string bare-field resolution (issue #34)
+
+fn grafana_fixture_file(name: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/grafana")
+        .join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn fixture_request_body(name: &str) -> Value {
+    grafana_fixture_file(name)["exchanges"][0]["request"]["body"]["ndjson"][1].clone()
+}
+
+fn fixture_response(name: &str) -> Value {
+    grafana_fixture_file(name)["exchanges"][0]["response"]["body"]["responses"][0].clone()
+}
+
+/// The seven-event attribute corpus from `engg/grafana/stack/seed/attribute-seed.ndjson`,
+/// with the seed's `id` and `container` keys as attributes and the configured timestamp.
+fn attribute_doc(id: &str, ts: i64, title: &str, body: &str, container: &str) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::from([
+            ("id".to_string(), Attr::Str(id.to_string())),
+            ("container".to_string(), Attr::Str(container.to_string())),
+        ]),
+        timestamp: Some(ts),
+    }
+}
+
+fn attribute_docs() -> Vec<Doc> {
+    vec![
+        attribute_doc(
+            "before-window",
+            1_797_767_999_000,
+            "checkout",
+            "attribute row before the window",
+            "worker",
+        ),
+        attribute_doc(
+            "at-start",
+            1_797_768_000_000,
+            "checkout",
+            "attribute row starting in the worker",
+            "worker",
+        ),
+        attribute_doc(
+            "retry",
+            1_797_768_042_000,
+            "checkout",
+            "attribute row retrying in the worker",
+            "worker",
+        ),
+        attribute_doc(
+            "other-service",
+            1_797_768_065_000,
+            "payments",
+            "attribute row from the database container",
+            "db",
+        ),
+        attribute_doc(
+            "success",
+            1_797_768_105_000,
+            "checkout",
+            "attribute row order completed in the worker",
+            "worker",
+        ),
+        attribute_doc(
+            "at-end",
+            1_797_768_179_999,
+            "checkout",
+            "attribute row written by the api container",
+            "api",
+        ),
+        attribute_doc(
+            "after-window",
+            1_797_768_180_000,
+            "checkout",
+            "attribute row after the window",
+            "worker",
+        ),
+    ]
+}
+
+async fn attribute_fixture() -> TsFixture {
+    let mut it = attribute_docs().into_iter();
+    let segs = vec![
+        it.by_ref().take(3).collect(),
+        it.by_ref().take(2).collect(),
+        it.collect(),
+    ];
+    TsFixture::build_segments(segs, &[]).await
+}
+
+/// The captured Filter for value requests (`container:"api"` and built-in
+/// `title:"checkout"`) match the attribute corpus with pinned hits and flattened `_source`
+/// on cold and warm views, without adding a read to the sync collect step.
+#[tokio::test(flavor = "multi_thread")]
+async fn captured_filter_for_value_matches_attribute_corpus() {
+    let f = attribute_fixture().await;
+    for name in ["filter-for-value.json", "filter-for-value-title.json"] {
+        let mut body = fixture_request_body(name);
+        // The captured request's log-volume histogram uses a 500ms (sub-second) interval,
+        // which is outside this task's aggregation scope; the fixture's query, range, sort,
+        // fields, docvalue_fields and size remain exactly as captured.
+        body.as_object_mut().unwrap().remove("aggs");
+        let request = Request::parse(&body).unwrap();
+        let expected = fixture_response(name);
+        let expected_hits = &expected["hits"];
+
+        // Cold path: warm, collect and fetch; the sync collect step reads no storage.
+        let reader = open_ts(&f).await;
+        let view = reader.view();
+        let s = view.searcher().unwrap();
+        let query = request
+            .query
+            .translate(s)
+            .unwrap_or_else(|e| panic!("{name}: translate: {e}"));
+        let before_warm = counts_ts(&f);
+        let warmed = s.warm(query, 500).await.unwrap();
+        let warm = counts_ts(&f).since(&before_warm);
+        let before_sync = counts_ts(&f);
+        let collected = warmed.collect().await.unwrap();
+        let sync = counts_ts(&f).since(&before_sync);
+        assert_eq!(
+            sync.total_requests(),
+            0,
+            "{name}: the sync step read: {} (warm {})",
+            describe_counts(&sync),
+            describe_counts(&warm)
+        );
+        let result = warmed.hits_page(collected, 0, 500).await.unwrap();
+        assert_eq!(
+            result.total,
+            expected_hits["total"]["value"].as_u64().unwrap()
+        );
+
+        // Full response through `search_dsl`; normalize the index name for the fixture
+        // comparison (`_index` is the test index here, `attribute-logs` in the capture).
+        let resp = reader
+            .search_dsl(&request)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: search_dsl: {e}"));
+        let value = serde_json::to_value(&resp).unwrap();
+        let mut want = expected_hits.clone();
+        for hit in want["hits"].as_array_mut().unwrap() {
+            hit["_index"] = json!("idx");
+        }
+        assert_eq!(value["hits"], want, "{name}: {value}");
+        assert!(resp.aggregations.is_none(), "{name}");
+        if name == "filter-for-value.json" {
+            assert_eq!(ids(&resp), ["at-end"]);
+            let source = resp.hits.hits[0].source.as_ref().unwrap();
+            assert_eq!(
+                source,
+                &json!({
+                    "id": "at-end",
+                    "@timestamp": 1_797_768_179_999i64,
+                    "title": "checkout",
+                    "body": "attribute row written by the api container",
+                    "container": "api",
+                }),
+                "{name}: flattened _source"
+            );
+            assert!(
+                source.get("fields").is_none(),
+                "{name}: nested fields leaked"
+            );
+        }
+
+        // Warm repeat returns the same hits and reads no storage.
+        let warmed_before = counts_ts(&f);
+        let (again, counts) = reader.search_dsl_with_counts(&request).await.unwrap();
+        assert_eq!(again.hits, resp.hits, "{name}: warm repeat hits");
+        assert_eq!(
+            counts.total_requests(),
+            0,
+            "{name}: the warm repeat read: {}",
+            describe_counts(&counts)
+        );
+        assert_eq!(counts_ts(&f), warmed_before, "{name}: warm repeat counters");
+    }
+}
+
+fn typed_attribute_doc(
+    id: &str,
+    title: &str,
+    body: &str,
+    container: &str,
+    count: i64,
+    active: bool,
+    ratio: f64,
+) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::from([
+            ("container".to_string(), Attr::Str(container.to_string())),
+            (
+                "count".to_string(),
+                Attr::Num(serde_json::Number::from(count)),
+            ),
+            ("active".to_string(), Attr::Bool(active)),
+            (
+                "ratio".to_string(),
+                Attr::Num(serde_json::Number::from_f64(ratio).unwrap()),
+            ),
+        ]),
+        timestamp: None,
+    }
+}
+
+fn typed_attribute_fixture() -> Vec<Doc> {
+    vec![
+        typed_attribute_doc("1", "checkout", "api service", "api", 7, true, 1.5),
+        typed_attribute_doc("2", "checkout", "worker service", "worker", 8, false, 2.5),
+        typed_attribute_doc("3", "payments", "database service", "db", 7, true, 1.5),
+    ]
+}
+
+/// Bare fields in OpenSearch `query_string` resolve like explicit `attrs.<key>` for strings,
+/// numbers, floats and bools, compose with bool operators, and match nothing (no 400) when
+/// the attribute is absent. The sync step reads nothing on cold storage.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_string_bare_attributes_resolve_like_explicit_attrs() {
+    let f = Fixture::build_with(
+        &[3],
+        None,
+        &spock::format::analysis::AnalyzerConfig::legacy(),
+        |_, _| typed_attribute_fixture(),
+    )
+    .await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let cases = [
+        ("container:\"api\"", "attrs.container:\"api\""),
+        ("container:api", "attrs.container:api"),
+        ("count:7", "attrs.count:7"),
+        ("active:true", "attrs.active:true"),
+        ("ratio:1.5", "attrs.ratio:1.5"),
+        (
+            "container:\"api\" OR container:\"db\"",
+            "attrs.container:\"api\" OR attrs.container:\"db\"",
+        ),
+        ("missing:\"x\"", "attrs.missing:\"x\""),
+        (
+            "container:\"api\" OR missing:\"x\"",
+            "attrs.container:\"api\" OR attrs.missing:\"x\"",
+        ),
+        ("container:\"worker\"", "attrs.container:\"worker\""),
+    ];
+    for (q, native) in cases {
+        let dsl = json!({"query_string": {"query": q, "analyze_wildcard": true}});
+        check_cold_dsl(&f, &reference, &dsl, Some(native), None, 10, q).await;
+    }
+
+    let r = open(&f).await;
+
+    // Nested `AND NOT` uses the spock parser's all-negative normalization on both
+    // sides, so compare against the native explicit-attrs query rather than Tantivy's
+    // bare reference parser.
+    for (bare_q, explicit_q) in [
+        (
+            "container:\"api\" AND NOT title:payments",
+            "attrs.container:\"api\" AND NOT title:payments",
+        ),
+        (
+            "container:\"api\" AND NOT missing:\"x\"",
+            "attrs.container:\"api\" AND NOT attrs.missing:\"x\"",
+        ),
+    ] {
+        let got = run(
+            &r,
+            json!({"query": {"query_string": {
+                "analyze_wildcard": true,
+                "query": bare_q
+            }}, "size": 10}),
+        )
+        .await;
+        let want = r.search(&SearchRequest::new(explicit_q, 10)).await.unwrap();
+        assert_eq!(got.hits.total.value, want.total, "{bare_q}");
+        assert_same_ranking(&scored(&got), &native_scored(&want), 10, bare_q);
+    }
+
+    // Pure NOT over a missing attribute composes with the all-negative normalization.
+    for q in ["NOT missing:\"x\"", "NOT attrs.missing:\"x\""] {
+        let resp = run(
+            &r,
+            json!({"query": {"query_string": {"query": q}}, "size": 10}),
+        )
+        .await;
+        assert_eq!(sorted(ids(&resp)), ["1", "2", "3"], "{q}");
+    }
+
+    // Explicit attrs.<key> and the resolved bare field are the same query.
+    let bare = run(
+        &r,
+        json!({"query": {"query_string": {"query": "container:\"api\"", "analyze_wildcard": true}}, "size": 10}),
+    )
+    .await;
+    let explicit = run(
+        &r,
+        json!({"query": {"query_string": {"query": "attrs.container:\"api\""}}, "size": 10}),
+    )
+    .await;
+    assert_eq!(ids(&bare), ["1"]);
+    assert_eq!(
+        serde_json::to_value(&bare).unwrap()["hits"],
+        serde_json::to_value(&explicit).unwrap()["hits"]
+    );
+
+    // A missing attribute works in bool filter and bool query without error.
+    let missing_filter = json!({"bool": {"filter": [
+        {"query_string": {"analyze_wildcard": true, "query": "missing:\"x\""}}
+    ]}});
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &missing_filter,
+        None,
+        None,
+        10,
+        "missing filter",
+    )
+    .await;
+    assert_eq!(resp.hits.total.value, 0);
+    assert!(resp.hits.hits.is_empty());
+
+    let missing_query = json!({"bool": {"must": [
+        {"query_string": {"query": "missing:\"x\""}}
+    ]}});
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &missing_query,
+        None,
+        None,
+        10,
+        "missing query",
+    )
+    .await;
+    assert_eq!(resp.hits.total.value, 0);
+    assert!(resp.hits.hits.is_empty());
+
+    let attr_query = json!({"bool": {"should": [
+        {"query_string": {"query": "container:\"api\""}},
+        {"query_string": {"query": "container:\"db\""}}
+    ]}});
+    let resp = check_cold_dsl(
+        &f,
+        &reference,
+        &attr_query,
+        None,
+        None,
+        10,
+        "attr bool query",
+    )
+    .await;
+    assert_eq!(sorted(ids(&resp)), ["1", "3"]);
+    assert!(
+        resp.hits
+            .hits
+            .iter()
+            .all(|h| h.score.is_some_and(|s| s > 0.0))
+    );
+
+    // Invalid attribute paths and unknown dotted fields stay errors, not nested attributes.
+    for (q, needle) in [
+        ("attrs.:\"x\"", "non-empty"),
+        ("attrs.a.b:\"x\"", "non-empty"),
+        ("missing.field:\"x\"", "Field does not exist"),
+    ] {
+        let e = r
+            .search_dsl(&req(json!({"query": {"query_string": {"query": q}}})))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, 400, "{q}: {e}");
+        assert_eq!(e.kind, "illegal_argument_exception", "{q}: {e}");
+        assert!(e.reason.contains(needle), "{q}: {e}");
+    }
+
+    // Wildcard and multi-word phrase handling matches the explicit attrs path.
+    let e = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": "container:api*", "analyze_wildcard": true}}
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("single-word wildcard literal"), "{e}");
+
+    let bare_err = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": "container:\"api worker\""}}
+        })))
+        .await
+        .unwrap_err();
+    let explicit_err = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": "attrs.container:\"api worker\""}}
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bare_err.status, explicit_err.status,
+        "{bare_err} vs {explicit_err}"
+    );
+    assert_eq!(
+        bare_err.kind, explicit_err.kind,
+        "{bare_err} vs {explicit_err}"
+    );
+    assert_eq!(bare_err.status, 501, "{bare_err}");
+    assert!(bare_err.reason.contains("JSON"), "{bare_err}");
+}
+
+/// Built-in/schema fields win collisions with attributes: bare `title`, `body`, `_id`,
+/// `attrs` and the configured timestamp address the schema field, while explicit
+/// `attrs.<key>` addresses the colliding attribute.
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_fields_collide_with_builtins_and_timestamp() {
+    let doc = Doc {
+        id: "collide".to_string(),
+        title: "builtin-title".to_string(),
+        body: "builtin-body".to_string(),
+        url: None,
+        fields: BTreeMap::from([
+            ("title".to_string(), Attr::Str("attr-title".to_string())),
+            ("body".to_string(), Attr::Str("attr-body".to_string())),
+            ("_id".to_string(), Attr::Str("attr-id".to_string())),
+            ("attrs".to_string(), Attr::Str("attr-attrs".to_string())),
+        ]),
+        timestamp: Some(TS_BASE_MS),
+    };
+    let f = TsFixture::build_segments(vec![vec![doc]], &[]).await;
+    let r = open_ts(&f).await;
+    for q in [
+        "title:\"builtin-title\"",
+        "attrs.title:\"attr-title\"",
+        "body:\"builtin-body\"",
+        "attrs.body:\"attr-body\"",
+        "_id:\"collide\"",
+        "attrs._id:\"attr-id\"",
+        "attrs.attrs:\"attr-attrs\"",
+    ] {
+        assert_eq!(query_string_hits(&r, q).await, ["collide"], "{q}");
+    }
+    for q in [
+        "title:\"attr-title\"",
+        "attrs.title:\"builtin-title\"",
+        "body:\"attr-body\"",
+        "attrs.body:\"builtin-body\"",
+        "_id:\"attr-id\"",
+        "attrs._id:\"collide\"",
+        "attrs:\"attr-attrs\"",
+    ] {
+        assert!(query_string_hits(&r, q).await.is_empty(), "{q}");
+    }
+
+    // A document cannot carry an attribute colliding with the configured timestamp on a
+    // contracted index: ingest rejects nested attributes named after the timestamp field.
+    // The asymmetry still proves precedence: bare `@timestamp` targets the schema timestamp
+    // field (not indexed here, so a 400), while explicit `attrs.@timestamp` addresses the
+    // attribute and matches nothing.
+    let e = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": "@timestamp:\"1797768000000\""}}
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains(TS_FIELD), "{e}");
+    assert!(e.reason.contains("indexed"), "{e}");
+    let explicit = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": "attrs.@timestamp:\"x\""}}
+        })))
+        .await
+        .unwrap();
+    assert_eq!(explicit.hits.total.value, 0);
+    assert!(explicit.hits.hits.is_empty());
+}
+
+async fn query_string_hits(r: &Reader, q: &str) -> Vec<String> {
+    let resp = r
+        .search_dsl(&req(json!({
+            "query": {"query_string": {"query": q, "analyze_wildcard": true}},
+            "size": 10
+        })))
+        .await
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    sorted(ids(&resp))
 }
 
 /// A directly constructed `Request` cannot bypass the timestamp bound check in translation.
