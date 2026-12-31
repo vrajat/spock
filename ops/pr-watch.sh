@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Watch a Forgejo pull request for new comments and reviews, and wake an
-# OpenCode or Codex session when either arrives. Implements the protocol in AGENTS.md,
-# "Forgejo PR coordination". Tested with fj on git.alum.rkvv.in.
+# Watch a Forgejo issue for comments or a pull request for comments and reviews.
+# Wake an OpenCode or Codex session when new activity arrives. See AGENTS.md,
+# "Forgejo issue and PR coordination". Tested with fj on git.alum.rkvv.in.
 #
 # Usage:
 #   ops/pr-watch.sh --repo RKVV/spock --pr 5 --session <id> [options]
+#   ops/pr-watch.sh --repo RKVV/spock --issue 31 --session <id> [options]
 #
 # Options:
 #   --codex-remote ADDR  wake Codex via the app server that owns the thread
-#   --state-dir DIR      state directory (default /tmp/<repo>-pr<pr>-<session>)
+#   --state-dir DIR      state directory (default /tmp/<repo>-<kind><number>-<session>)
 #   --host HOST          Forgejo host (default git.alum.rkvv.in)
 #   --interval SECS      poll interval (default 90)
 #   --wake-timeout SECS  wake timeout (default 600)
@@ -51,7 +52,7 @@
 # intervening reply, and both sides may post as the same Forgejo account.
 #
 # The watcher drains its pending records and any final activity before it
-# retires, with one final wake, when the pull request reports a state other
+# retires, with one final wake, when the issue or pull request reports a state other
 # than open; a drain that cannot complete retires with an error and leaves
 # the records for manual recovery.
 set -u
@@ -59,6 +60,7 @@ set -u
 HOST=git.alum.rkvv.in
 REPO=
 PR=
+ISSUE=
 SESSION=
 CODEX_REMOTE=
 STATE=
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --repo) REPO=$2; shift 2 ;;
     --pr) PR=$2; shift 2 ;;
+    --issue) ISSUE=$2; shift 2 ;;
     --session) SESSION=$2; shift 2 ;;
     --codex-remote) CODEX_REMOTE=${2:?--codex-remote requires an app-server address}; shift 2 ;;
     --state-dir) STATE=$2; shift 2 ;;
@@ -83,9 +86,23 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -z "$REPO" ] || [ -z "$PR" ] || [ -z "$SESSION" ]; then
-  echo "usage: pr-watch.sh --repo OWNER/NAME --pr N --session ID [options]" >&2
+if [ -z "$REPO" ] || [ -z "$SESSION" ] ||
+   { [ -z "$PR" ] && [ -z "$ISSUE" ]; } ||
+   { [ -n "$PR" ] && [ -n "$ISSUE" ]; }; then
+  echo "usage: pr-watch.sh --repo OWNER/NAME (--pr N | --issue N) --session ID [options]" >&2
   exit 2
+fi
+
+if [ -n "$ISSUE" ]; then
+  NUMBER=$ISSUE
+  KIND=issue
+  STATE_ENDPOINT="/repos/$REPO/issues/$NUMBER"
+  THREAD="$REPO issue #$NUMBER ($HOST/$REPO/issues/$NUMBER)"
+else
+  NUMBER=$PR
+  KIND=pr
+  STATE_ENDPOINT="/repos/$REPO/pulls/$NUMBER"
+  THREAD="$REPO PR #$NUMBER ($HOST/$REPO/pulls/$NUMBER)"
 fi
 if [ -n "$CODEX_REMOTE" ]; then
   WAKE_COMMAND=(codex exec resume --remote "$CODEX_REMOTE" "$SESSION")
@@ -94,10 +111,10 @@ else
 fi
 
 # The default state directory includes the recipient session, so two sides
-# watching the same PR never share cursors, pending records, or own ids.
+# watching the same thread never share cursors, pending records, or own ids.
 # Run one watcher per session: the state directory is not locked against a
 # second concurrent instance.
-[ -n "$STATE" ] || STATE="/tmp/${REPO//\//-}-pr$PR-${SESSION//\//-}"
+[ -n "$STATE" ] || STATE="/tmp/${REPO//\//-}-$KIND$NUMBER-${SESSION//\//-}"
 
 CCUR="$STATE/comments.cursor"
 RCUR="$STATE/reviews.cursor"
@@ -139,7 +156,7 @@ ids_json() {
 json_is_array() { printf '%s' "$1" | jq -e 'type == "array"' >/dev/null 2>&1; }
 is_num() { [[ "$1" =~ ^[0-9]+$ ]]; }
 
-fetch_comments() { api --paginate "/repos/$REPO/issues/$PR/comments?limit=50"; }
+fetch_comments() { api --paginate "/repos/$REPO/issues/$NUMBER/comments?limit=50"; }
 fetch_reviews() { api --paginate "/repos/$REPO/pulls/$PR/reviews?limit=50"; }
 fetch_inline() { api "/repos/$REPO/pulls/$PR/reviews/$1/comments"; }
 
@@ -191,6 +208,11 @@ collect() {
     .[] | select(.id > $last) | select(.id as $i | ($own | index($i)) | not) |
     "#\(.id) @\(.user.login) \(.html_url)\n\(.body)\n"')
   [ -n "$cmsg" ] && WATCH_MSG+="$cmsg"$'\n'
+
+  if [ "$KIND" = issue ]; then
+    NEW_RMAX=0
+    return 0
+  fi
 
   page=$(fetch_reviews)
   if ! json_is_array "$page"; then
@@ -298,7 +320,10 @@ $msg
 baseline() {
   local cpage rpage
   cpage=$(fetch_comments)
-  rpage=$(fetch_reviews)
+  rpage='[]'
+  if [ "$KIND" = pr ]; then
+    rpage=$(fetch_reviews)
+  fi
   if ! json_is_array "$cpage" || ! json_is_array "$rpage"; then
     echo "baseline: the comments or reviews fetch failed; cursors unchanged" >&2
     log "baseline failed; cursors unchanged"
@@ -322,7 +347,7 @@ baseline() {
   return 0
 }
 
-log "pr-watch started: repo $REPO pr $PR session $SESSION state $STATE dry-run $DRY_RUN"
+log "pr-watch started: repo $REPO $KIND $NUMBER session $SESSION state $STATE dry-run $DRY_RUN"
 WATCH_MSG=""
 NEW_CMAX=0
 NEW_RMAX=0
@@ -334,7 +359,7 @@ if [ "$BASELINE" -eq 1 ]; then
 fi
 
 # drain: deliver every pending record and any final activity before the
-# watcher retires, so closing the PR never strands an undelivered
+# watcher retires, so closing the thread never strands an undelivered
 # notification. Pending records go first, oldest first; then one final
 # collect delivers whatever arrived since. Bounded to three rounds; a drain
 # that still cannot complete returns 1 with the records left in place for
@@ -355,7 +380,7 @@ drain() {
     if [ "$PENDING_HELD" -eq 0 ]; then
       if collect; then
         if [ -n "$WATCH_MSG" ]; then
-          deliver "Final activity on $REPO PR #$PR ($HOST/$REPO/pulls/$PR); the watcher is retiring after this delivery. Handle each item and reply with fj if a reply is due. The final activity:
+          deliver "Final activity on $THREAD; the watcher is retiring after this delivery. Handle each item and reply with fj if a reply is due. The final activity:
 
 $WATCH_MSG" "$NEW_CMAX" "$NEW_RMAX" || PENDING_HELD=1
         fi
@@ -373,9 +398,9 @@ $WATCH_MSG" "$NEW_CMAX" "$NEW_RMAX" || PENDING_HELD=1
 }
 
 while true; do
-  state=$(api "/repos/$REPO/pulls/$PR" | jq -r '.state // empty')
+  state=$(api "$STATE_ENDPOINT" | jq -r '.state // empty')
   if [ -n "$state" ] && [ "$state" != "open" ]; then
-    log "pr state is $state; draining pending and final activity before retiring"
+    log "$KIND state is $state; draining pending and final activity before retiring"
     if ! drain; then
       log "drain incomplete; $(ls -1 "$PENDING" 2>/dev/null | wc -l) pending record(s) remain under $PENDING and any undelivered final activity is in this log; exiting with error"
       echo "pr-watch: could not drain the pending activity before retiring; see $STATE (pending records and watch.log)" >&2
@@ -386,8 +411,8 @@ while true; do
       exit 0
     fi
     log "retirement notice follows:
-The $REPO PR #$PR watcher retired itself: the pull request state is now $state. No further monitoring."
-    if ! wake "The $REPO PR #$PR watcher retired itself: the pull request state is now $state. No further monitoring."; then
+The watcher for $THREAD retired because its state is $state. No further monitoring."
+    if ! wake "The watcher for $THREAD retired because its state is $state. No further monitoring."; then
       log "retirement notice failed to deliver"
       echo "pr-watch: the retirement notice failed to deliver; the pull request is $state and watching has stopped" >&2
       exit 1
@@ -407,7 +432,7 @@ The $REPO PR #$PR watcher retired itself: the pull request state is now $state. 
     continue
   fi
   if [ -n "$WATCH_MSG" ]; then
-    deliver "New activity on $REPO PR #$PR ($HOST/$REPO/pulls/$PR). The watcher treats these as delivered to you by this wake; handle each, and reply with fj if a reply is due. Pending records, if any, carry their own retry note. The new activity:
+    deliver "New activity on $THREAD. The watcher treats these as delivered to you by this wake; handle each, and reply with fj if a reply is due. Pending records, if any, carry their own retry note. The new activity:
 
 $WATCH_MSG" "$NEW_CMAX" "$NEW_RMAX"
   fi

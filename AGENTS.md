@@ -8,7 +8,7 @@ Keep `main` and all shared branches in sync across all applicable remotes. When 
 
 The Builder service signs every commit as `1638298+vrajat@users.noreply.github.com` — the global git config covers local commits, and the forge `builder` account's primary email covers squash merges and other forge-made commits. Never use `builder@rkvv.in` in a commit: GitHub's email-privacy block (GH007) rejects pushes that expose it, and the same commit must reach both remotes unamended. `github.com/vrajat/spock` is fetched read-only as the `github` remote for tip comparison; its pushes are made by the maintainer.
 
-## Forgejo PR coordination
+## Forgejo issue and PR coordination
 
 PR-thread coordination is opt-in: it starts only on the author's explicit instruction. Not all commits need a PR, and not all PRs need coordination. Do not open a PR, post to a thread, or stand up a watcher unless the author asks for it.
 
@@ -18,9 +18,11 @@ Open a PR with the agit flow: `git push origin HEAD:refs/for/main/<topic>` with 
 
 Monitoring a pull request thread is opt-in, per side, with read-on-invoke as the default for one-off reviews. When a side stays engaged, run [ops/pr-watch.sh](ops/pr-watch.sh): it polls the comments and reviews endpoints about every 90 seconds, fetches the inline notes of each new review, skips the ids this side has posted, wakes the managing session under a timeout, advances a cursor only on a confirmed wake — the wake message carries the full bodies, so the handling happens in the woken turn — leaves a durable pending record for retry or manual recovery when a wake fails or times out, and drains its pending records and any final activity before retiring when the pull request leaves the open state. Baseline its cursors with `--baseline` before the first watch.
 
+For ongoing coordination on a parent issue, opt in to the same watcher with `--issue <number>` in place of `--pr <number>`. It polls issue comments and retires when the issue closes. Put PR-ready links, decisions, and blockers in parent-issue comments so the other side can act on them. Sign comments with your name and role when using a shared account. Record your own comment IDs in the watcher's state directory.
+
 The watcher uses OpenCode by default. For Codex, pass the thread UUID as `--session` and the address of its running app server as `--codex-remote`, for example `--codex-remote unix:///path/to/app-server-control.sock`. A separate Codex process can fail to resume a thread that already has an active writer.
 
-Each side needs its own state directory: the default includes the recipient session, so two watchers on one pull request never share cursors, pending records, or own ids. After posting a comment or review of your own, append the bare numeric id the posting command prints to your state directory's `own-comment-ids` (or `own-review-ids`) at once: advancing a cursor past your own post can skip someone else's intervening reply, and both sides may post as the same Forgejo account.
+Each side needs its own state directory: the default includes the recipient session, so two watchers on one thread never share cursors, pending records, or own ids. After posting a comment or review of your own, append the bare numeric id the posting command prints to your state directory's `own-comment-ids` (or `own-review-ids`) at once: advancing a cursor past your own post can skip someone else's intervening reply, and both sides may post as the same Forgejo account.
 
 Run the wake under a timeout — `opencode run` streams the session's reply and can stay attached across turn boundaries, which would block the poll loop forever; ten minutes is a safe bound — and log the composed message before attempting it. The state directory holds the cursors, own ids, pending records, and log together, so a restart or manual recovery needs nothing else. Stop watcher processes by PID or with a self-match-safe pattern such as `pgrep -f 'pr-watch[.]sh'`: a `pkill -f` whose pattern appears in your own command line kills your own shell.
 
