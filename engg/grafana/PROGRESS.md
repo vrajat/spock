@@ -4,6 +4,77 @@ Entries are newest first. Each heading names the date, the kind of entry, and th
 
 Acceptance criteria are canonical on the forge (#22 parent; #23–#26 children); the pinned stack, traffic model, capture approach and routing decision live in [DESIGN.md](DESIGN.md).
 
+## 2026-12-31 RCA — elapsed time for GitHub #2 (Trial/issue 2)
+
+**Question.** GitHub #2 was filed at 12:41:35 IST and the last customer-facing fix merged at 21:04:32 (`691003c`; acceptance 21:05:33, GitHub update 21:05:39). That is **8h23m from report** and **8h07m from the root session start at 12:58:07**. This RCA reconstructs the elapsed time from Forgejo #31 comments 822–1140, git commit times, and OpenCode session/tool logs (44 sessions in the window).
+
+### Verdict
+
+The work itself was substantial: six customer-visible #2 changes (Filter for value, 500 ms short-range histogram, terms dashboard, Raw Data sort, trailing-prefix wildcard, prefix-equivalent regex), plus the #33 pure-NOT/AND-NOT parser fix and one capture PR — eight merged PRs in eight hours, with exact-ID tests, stock Grafana 13.4.1 verification, and docs. Most of that time was productive engineering.
+
+That said, **about 2h20m of critical-path elapsed time was avoidable**, from three process/reliability defects rather than implementation difficulty: a watcher timeout that killed running work and left a 63-minute dead interval, four PRs that needed post-review compatibility fixes (55 minutes from product review to corrected acceptance), and serial scope approval/shared-file ownership that idled available work. The same scope should have taken about **5h45–6h**, not 8h+.
+
+### Timeline and where the time went
+
+| Period (IST) | Elapsed | Delivered / state | What dominated |
+|---|---:|---|---|
+| 12:41–12:58 | 17m | Report filed → #31 created, manager starts | Intake/tracking gap before execution |
+| 12:58–13:43 | 45m | Orientation, #33 AND NOT/pure NOT open, accepted, merged `b37d234` | Initial orientation (~8m incl. two 120s broad state-directory greps); one test-policy correction at 13:22; engineer 20m and lead 12m overlapped |
+| 13:43–14:53 | 70m | Attribute-filter capture → PR #35 → accepted → merged `e802312` | Capture 16m, implementation 39m, lead review 18m (overlapped); product lead responded in 4m |
+| 14:53–15:40 | 47m | #38 capture, #39 terms prototype, #40 500 ms histogram accepted/merged `050fb74` | Three captures competed for one Grafana stack lock; watcher log shows wake failure at 14:43:58 and blocked wake ticks 14:53–15:16 (~22m) |
+| 15:40–18:31 | 2h51m | #41 terms production → lead review → Request compatibility fix → accepted/merged `fcc7ac7` | Critical-path bottleneck: implementation/verify ~56m; benchmark window 16:44–18:06 (only ~20m actual work, ~63m dead after cancellation); docs/review/15m compatibility rework. #42 and #43 finished disjoint work at 16:30/17:56, then waited for #41 because shared files were single-owned |
+| 18:31–19:17 | 46m | #42 Raw Data sort integration → lead review → `_doc` compatibility fix → accepted/merged `f8197c3` | 10m product-review-to-fix window plus targeted retest |
+| 19:17–20:12 | 55m | #43 bounded wildcard integration → lead review fix (set/range stars) → product-review classifier fix (quoted phrase prefix) → accepted/merged `7380133` | Two review rounds; 13m product-review-to-acceptance window plus lead rework/verify |
+| 20:12–21:05 | 53m | #47 regex design/approval → #49 implementation → lead review → slash/enum compatibility fix → accepted/merged `691003c` | Regex could only start after wildcard merged (50m tail after 20:12); 17m product-review-to-acceptance window plus re-review |
+
+The product lead was not the bottleneck: handoff-to-first-response was typically 1–4 minutes (11m on the first PR), and fixes were reviewed promptly. The elapsed time came from work not running or running on the wrong critical path.
+
+### Root causes
+
+1. **Watcher timeout killed active turns and subagents (direct critical-path waste ~1h03m plus recovery).**
+   - The #31 watcher automation ran `opencode run` under `timeout 600` while engineers were still working. OpenCode stays attached to background subagents, so at 16:08:17 the 600s timeout cancelled three engineer sessions mid-task; they were resumed at 16:12:39 after cleanup.
+   - At 16:48:46 the same timeout cancelled the #41 MinIO benchmark and #43 wildcard-module session. The root session then had **no activity from 16:48:47 until 17:51:36 (62.8m)** — it resumed only after the user noticed and wrote “cancelled again”. The benchmark/module were relaunched at 17:51 and finished at 18:06/17:56.
+   - Earlier, `/tmp/spock-issue-watch/state/watch.log` records a failed wake at 14:43:58 and 16 consecutive “wake already running; pending comments left” ticks from 14:53:46 to 15:16:16; delivery was unreliable until the watcher was fixed at 18:50 to detach `wake.sh` (`setsid nohup`) and keep 90s polling non-blocking.
+   - **Fix that must stick:** never wrap an agent wake turn in a timeout shorter than a legitimate long turn; test the watcher while a long subagent is running; auto-resume or retry interrupted work rather than waiting for a human; alert when the watcher is blocked or a session goes idle with pending comments.
+
+2. **Shared-file ownership + benchmark serialized three workstreams (~1h30m of idle parallel capacity on the critical path).**
+   - #42 completed capture at 16:17 and its disjoint collector at 16:30; #43 completed capture at 16:37 and its disjoint module at 17:56. Both were forbidden from touching shared query/warm/test/verify files until #41 merged at 18:31 — roughly two hours of ready work for #42 and 35 minutes for #43 held behind one PR.
+   - #41 spent 16:44–18:06 on the MinIO/proxy `MAX_POSTINGS_WARM_BYTES` benchmark. The experiment itself was a reasonable product requirement and took only ~20m of tool work; the problem was starting it while holding exclusive ownership of all shared integration files, magnified by the 63m cancellation gap.
+   - **Fix that must stick:** separate optional/perf benchmark evidence from the functional merge path when the product allows it, or allocate disjoint ownership / a shared integration branch up front; plan the ownership handoff before capture, not after the first PR opens; never leave two completed modules blocked behind an unrelated benchmark.
+
+3. **Compatibility regressions found only after lead “merge-ready” reviews (direct critical-path waste ~55m plus extra lead/verify rounds).**
+   - Four PRs needed product-requested compatibility corrections: #44 added a public `terms` field to exhaustive `Request` (15m review→accept), #45 rejected `_doc` when it was the configured timestamp field (10m), #46 rejected ordinary quoted phrase-prefixes and `IN`/range stars in `query_string` (13m after an earlier lead-review fix round), and #49 added public `WildcardQueryOutcome::Regex` and rejected ordinary slash literals like `body:/api/v1` (17m plus 5m re-review).
+   - Common cause: briefs and tests focused on the new behavior; no mandatory pre-implementation compatibility contract and no differential test against existing accepted syntax/public surface. The lead review is not a substitute for preserving existing semantics when the PR itself changes the classifier/API.
+   - **Fix that must stick:** every task brief carries a “surface to preserve” checklist (public structs/enums/request shapes, configured names, previously accepted `query_string` forms, default behavior). Add compile-time pre-change exhaustive-match tests and a pre-existing query corpus differential test as part of the first implementation, not as review follow-up.
+
+4. **Serial approval staging and late scope approval lengthened the tail (~20–50m avoidable).**
+   - Independent slices were generally approved only after the prior slice merged; regex capture existed at 16:37 but bounded regex design/approval started at 20:14/20:20, creating a 50m tail after wildcard merged.
+   - Product review latency was small, so the issue is sequencing, not responsiveness. **Fix that must stick:** when #31-style triage identifies independent slices, approve design/capture investigations together and let independent PRs merge concurrently; do not wait for one slice’s merge to start the next slice’s design.
+
+5. **Verification and capture process overhead, plus mid-run process corrections (~30–45m subcritical, visible in logs).**
+   - The session logs contain **157 `cargo test` shell invocations totaling ~93 tool-minutes** (overlapping across engineer sessions, including targeted reruns/compile waits), 416 capture/stack shell calls (~60 tool-minutes), and 161 commands touching `verify.sh` (~37 tool-minutes). Individual stock-Grafana verify runs took 3–4m and were repeated after fixes; full tests could take 8.5m.
+   - Three capture engineers launched at 15:59 all used the single `/tmp/spock-grafana-stack.lock`; after the 16:08 cancellation, the wildcard capture alone took 26m to finish (16:12–16:38), including 8.1m in one lock-holding command. One long-lived stack session should have captured the related requests together.
+   - Process corrections also cost minutes and churn: single-test-owner policy at 13:22, moving worktrees out of `/tmp` at 15:32, PROGRESS visibility questions at 15:35–15:37, and the watcher complaints. The initial root orientation also started from the wrong branch/dirty tree and burned two ~120s broad greps over OpenCode state directories.
+   - **Fix that must stick:** batch related captures in one stack session; run the full suite/verify once at the final PR head and reuse recorded logs for unchanged paths after targeted fixes; keep AGENTS test/worktree/PROGRESS rules in the initial manager brief; preflight branch/worktree and avoid broad scans of agent state directories.
+
+### Quantified avoidable time and target
+
+| Item | Critical-path estimate | Evidence |
+|---|---:|---|
+| Watcher cancellation dead interval + recovery | ~1h07m | 62.8m idle 16:48:47–17:51:36; ~4m first recovery; killed/relaunched sessions and cleanup |
+| Post-review compatibility fixes on #44/#45/#46/#49 | ~55m | Product review→corrected acceptance: 15m + 10m + 13m + 17m; plus #46 earlier lead round and extra targeted verify |
+| Serial approval / late regex design tail + early gate waits | ~15–20m | 50m regex tail could overlap wildcard design/integration; first PR/product gates ~1–11m each on critical path |
+| **Total conservative avoidable critical path** | **~2h15m–2h20m** | 8h23m report-to-merge minus this ≈ **6h00–6h10**; removing capture/verify contention could approach **5h30–5h45** |
+
+The remaining ~6h is not all coding on one bug: it is six customer-visible behaviors, the shared parser fix, capture/verification evidence, stock Grafana runs, and documentation. The goal is not to cut verification or ship without evidence; it is to eliminate dead time, rework and serialization while keeping the exact-ID/stock-Grafana quality gates.
+
+### Immediate checks for the next trial/task
+
+- Watcher runs detached with 90s non-blocking polling, no sub-turn timeout, auto-resume on cancellation, and a visible idle/blocked warning. No human should have to discover a cancelled run.
+- Manager brief includes compatibility-preservation checklist, single test owner, worktree path, and PROGRESS checkpoint; independent slices get design/capture approval in parallel.
+- Capture work shares one live stack session; full verification runs once per final head and unchanged-path logs are explicitly reused.
+- Before handoff, engineer proves pre-change public matches/compiles and a differential corpus of existing accepted queries still behaves identically.
+
 ## 2026-12-31 #31 #49 regex compatibility correction after product review (regex-design@cb039df + uncommitted)
 
 Product review of PR #49 at `ee68c84` (#31 comment 1120) accepted the captured regex and warm path scope but required two compatibility fixes. Main was three site-only commits ahead (`97a8c7b`), linear/fast-forwarded on Forgejo and verified matching GitHub; `regex-design` was rebased onto `97a8c7b` (`bc6158e` design, `940759a` implementation, `41e440f` docs, `89ae8aa` review nits) and the correction committed on top.
