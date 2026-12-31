@@ -1,67 +1,72 @@
 # The background merger
 
-At 10:35, the index holds one 2 GB segment and seven 50 MB segments. A new segment arrives every five minutes. The merge worker is idle.
+At 10:35 an index holds one 2 GB segment with 2 million documents, and seven 50 MB segments with 50,000 documents each. At 10:40 another 50 MB segment arrives, and a merge starts. If that segment had held 90,000 documents, nothing would have happened.
 
-- **Merge Trigger** asks what makes a merge worth doing now.
-- **Merge Selection** asks which segments are worth rewriting together.
-
-We’ll follow the eighth arrival, compare what other policies would weigh, and see what Spock does with the same inventory.
+A background merger makes two decisions. The **trigger** decides whether a merge is worth doing now. The **selection** decides which segments to rewrite together.
 
 <figure>
   <img src="assets/background-merger-inventory.png" width="720" height="594" alt="Three inventory rows. Top, 10:35: one 2 GB segment and seven 50 MB segments. Middle, 10:40 with a fifty-thousand-document arrival: the eight small segments are filled solid black as the chosen inputs; a check mark labels merging the eight at 400 MB of inputs for two segments and a cross marks the rejected alternative, merging all nine at 2.4 GB for one. Bottom, 10:40 with a ninety-thousand-document arrival: nothing is chosen, and the larger arrival is textured; labels 90K starts a group and below 54K starts another, groups labeled seven of eight and one of eight, and no eligible merge.">
-  <figcaption><strong>Figure 1.</strong> The same inventory at 10:35, and at 10:40 under a 50K and a 90K eighth arrival. Sizes are illustrative.</figcaption>
+  <figcaption><strong>Figure 1.</strong> The eighth 50K segment completes a group of eight. A 90K segment starts a group of its own instead. Sizes are illustrative.</figcaption>
 </figure>
 
-## Merge Trigger
+## Group segments by size
 
-Tantivy’s default [log merge policy](https://github.com/quickwit-oss/tantivy/blob/0.27.0/src/indexer/log_merge_policy.rs) picks its merges with three rules.
+Tantivy's default [log merge policy](https://github.com/quickwit-oss/tantivy/blob/0.27.0/src/indexer/log_merge_policy.rs) looks for eight segments of similar size.
 
-1. **Start with the biggest segment.** Put the segments in order by document count. The biggest starts the first group.
-2. **Compare with the segment that started the group.** A segment joins if it has at least about 60% as many live documents as that first segment. A smaller segment starts the next group. Tantivy calls each group a level.
-3. **Merge when a group reaches eight.** Pick the segments in that group. The other groups wait.
+1. **Sort the segments by document count, largest first.** The largest starts the first group.
+2. **Compare each segment with the one that started the current group.** It joins if it has at least about 60% as many documents. Otherwise it starts a new group.
+3. **Merge any group that has at least eight segments.** The others wait.
 
-The rows of Figure 1 walk through the rules. The first 50K segment is far smaller than the original 2M segment and starts a new group. The eighth 50K segment joins the seven that were waiting. Tantivy picks all eight for a merge. With a 90K arrival, it comes before the 50Ks in sorted order and starts its own group. The cutoff for that group is about 54K documents, so the seven 50Ks form a group of their own and no group reaches eight. The worker can be idle even as the total segment count rises.
+Here are both arrivals at 10:40.
 
-Two details matter for other inventories. The sort uses total document count, including deletes. The comparison uses live counts, and each live count is clipped up to a 10,000-document floor.
+| Arrival | Group starts with | Smallest that can join | Members | Merge? |
+| --- | ---: | ---: | ---: | --- |
+| 50K | 2M | 1.19M | 1 | No |
+| | 50K | 30K | 8 | Yes |
+| 90K | 2M | 1.19M | 1 | No |
+| | 90K | 54K | 1 | No |
+| | 50K | 30K | 7 | No |
 
-With no deletes, eight 50K segments form a 400K segment, and the same grouping can form a 3.2M segment. Tantivy’s default policy excludes inputs above 10M live documents, a ceiling that applies to inputs and not to what they produce.
+With the 90K arrival the index has nine segments and the worker is idle, because the trigger depends on how many segments are similar in size and not on the total.
 
-In the all-50K stream, seven 3.2M outputs can form a level with the original 2M segment. 2M is 62.5% of 3.2M, above the cutoff. Tantivy merges the original 2M segment with the seven 3.2M segments. The result holds 24.4M live documents. Tantivy’s default policy leaves it alone because it exceeds the 10M limit for merge inputs.
+Three limits affect other inventories. Segments under 10,000 documents are treated as if they had 10,000, so tiny ones group together. Segments above 10 million live documents are left out. With the default settings, a group is not merged just because many of its documents are deleted.
 
-## Merge Selection
+## Why similar sizes?
 
-Including the 2 GB segment adds 2 GB of input reads and more bytes to write. It saves readers one segment. The [Ingestion benchmark](ingestion.md) prices what each extra segment adds to a cold query.
+The policy could have merged all nine segments at 10:40. That leaves one segment instead of two and saves readers about [six GETs per cold query](ingestion.md), but the merge reads 2.4 GB instead of 400 MB. Repeated every forty minutes, it would rewrite the same 2 GB 36 times a day.
 
-- **Deletes:** a rewrite can be worth it even when the segment count stays the same. Segments are immutable, and a delete is the only change an old segment takes, so the rewrite reclaims its dead bytes and postings. Lucene scores deletes reclaimed as a cost term, and Spock’s pick rule rewrites a single segment once enough of its documents are deleted ([Merging segments](merging.md)).
+With groups of similar size, a document is rewritten far less often. Eight 50K segments make a 400K segment, and eight of those make a 3.2M segment. A document in the 3.2M segment has been rewritten twice, while 64 batches arrived.
 
-- **Time range:** two same-size segments far apart in time pair poorly. One holds January’s documents and one March’s, so a February query skips both. When the reader has file-level date bounds in its metadata, it skips both originals before opening a file. Plain Tantivy reads its date bounds through an already-open segment reader, as [Metadata for large search indexes](metadata.md) explains.
+The large segment gets its turn too. Once seven 3.2M segments exist, the original 2M segment is big enough to join their group, because the cutoff is 1.9M. The merge produces 24.4 million documents. That is over the 10 million limit, so the default policy leaves it alone unless deletes bring it back under 10 million live documents.
+
+## Other reasons to pick a segment
+
+**Deletes.** A large segment with many deleted documents wastes space and slows queries, and a new merge partner may not arrive for weeks. A policy can rewrite it alone to drop the deleted documents. Lucene counts reclaimed deletes in a merge's favor. [Lucene's tiered policy](https://lucene.apache.org/core/8_10_0/core/org/apache/lucene/index/TieredMergePolicy.html)
+
+**Time range.** Suppose one segment holds January and another holds March. A search for February skips both if the reader can see their [date bounds in metadata](metadata.md). Merge them and the new segment runs from January to March, so the same search has to open it and finds nothing.
 
 <figure>
   <img src="assets/background-merger-bounds.png" width="720" height="352" alt="A month axis with a January segment bar and a March segment bar, both lightly dotted and skipped, on either side of a dashed February filter band; below them, a merged January to March segment bar crosses the band and is opened.">
-  <figcaption><strong>Figure 2.</strong> The merged January to March range overlaps February even though it contains no February rows.</figcaption>
+  <figcaption><strong>Figure 2.</strong> The merged range covers February, though no document in it is from February.</figcaption>
 </figure>
 
-Merging that pair widens recorded bounds, so the merged range passes a bounds check the originals failed. The point transfers even when another mechanism still avoids opening the file. The wider range is a cost to weigh, not always a hard veto, so a policy can prefer a different pair. A merge that broadens an output’s bounds can undo useful locality. One defense is Quickwit’s ingestion partition key, which keeps services in separate splits that its merges do not mix, as [Partitioning a search index](partitioning.md) introduces.
+For data that is usually filtered by time, merging neighbors keeps the ranges narrow. A partition key has a similar effect. Quickwit does not merge splits from different partitions, so [a split for one service](partitioning.md) stays that way.
 
-## Comparing merge policies
+## How engines differ
 
-- **Whole-index re-merge:** triggers on every flush and selects the whole index. Lester, Moffat, and Zobel’s [geometric partitioning](https://people.eng.unimelb.edu.au/jzobel/fulltext/cikm05lmz.pdf#page=7) grows segment capacities by a fixed ratio. It can still rewrite the whole index when merges carry into a larger partition, but does so less often.
-- **Tantivy:** triggers when a size group holds eight segments. It selects that group by the level rule above.
-- **Lucene’s [tiered policy](https://lucene.apache.org/core/8_10_0/core/org/apache/lucene/index/TieredMergePolicy.html):** triggers when the index exceeds its segment budget. It selects by scoring eligible merges on size skew, total size, and deletes reclaimed, and runs the least costly.
-- **Quickwit’s [stable log policy](https://quickwit.io/docs/configuration/index-config#stable-log-merge-policy):** triggers when a new split publishes, then checks its immature splits for enough eligible inputs ([indexing docs](https://quickwit.io/docs/overview/concepts/indexing)). It favors similar sizes and nearby times.
+| Policy | Merges when | Picks |
+| --- | --- | --- |
+| Merge everything | Every new batch | The whole index |
+| Tantivy, log | A size group reaches eight | That group |
+| Lucene, tiered | The index has more segments than its budget | The best-scoring set by size balance, total size, and deletes |
+| Quickwit, [stable log](https://quickwit.io/docs/configuration/index-config#stable-log-merge-policy) | A new split is published and enough similar ones are waiting | Splits of similar size and nearby time |
 
-Lester, Moffat, and Zobel compared two ways to build a searchable index for a 100 GB web collection. Re-merging rewrote the whole index for each batch. Geometric partitioning kept parts of the index separate and merged them as they grew. It built the index in about a quarter of the time. [Figure 4](https://people.eng.unimelb.edu.au/jzobel/fulltext/cikm05lmz.pdf#page=7)
+Lester, Moffat, and Zobel measured both ends of this trade on a 100 GB web collection. Their geometric partitioning keeps segments in a series of increasing sizes. It built the index in about a quarter of the time that rewriting the whole index for each batch took. Queries got slower, because they had more partitions to search: up to about 40% slower with as many as four partitions, and within 20% with at most two. [Geometric partitioning, Figures 4 and 5](https://people.eng.unimelb.edu.au/jzobel/fulltext/cikm05lmz.pdf#page=7)
 
-The authors also ran 10,000 queries from the Excite search log against the partially built index. Compared with searching a single partition, queries took up to about 40% longer with four partitions. When the policy limited the index to two partitions, query time stayed within 20% of the single-partition baseline. [Figure 5](https://people.eng.unimelb.edu.au/jzobel/fulltext/cikm05lmz.pdf#page=7)
+## In Spock, the operator is the policy
 
-An eligible merge can wait for a worker. [Merging segments](merging.md) carries the worker timeline and the publication mechanics.
+Spock turns off Tantivy's merge policy across loads. Each load adds one segment, and `spock info` lists the segments with their bytes, documents, and deleted documents. The operator decides when the count is worth a merge.
 
-## The operator schedules Spock’s merges
+`spock merge` makes the selection, and it is simple: with two or more segments, it takes them all. At 10:40 that is the 2.4 GB merge that Tantivy avoided. It works for an index that loads a few batches a day and merges at night. For a batch every five minutes, a size-based policy would rewrite far less.
 
-Tantivy makes the merge decision inside the engine while writing. Spock turns that off and leaves merges across loads to the operator. The per-load builder consolidates a load’s flushed segments before upload, so a load with new or updated documents adds one segment.
-
-Under the same five-minute workload, the operator watches the segment list grow one per load in `spock info`, each entry with its bytes, documents and deleted documents.
-
-Spock’s decision has the same two parts. The operator decides when, judging that searching that many segments costs more than merging them and running the merge while traffic is low. The current command decides which by picking all live segments when there are several.
-
-At the opening inventory with the 50K arrival, `spock merge` takes the 2.4 GB branch if the operator runs it at 10:40. It merges all nine at once, the concrete reason to watch the byte count as well as the segment count. `expire` reclaims the replaced files once no retained snapshot references them. [Merging segments](merging.md) covers the operation.
+[Merging segments](merging.md) covers what happens once the inputs are chosen, and what happens when merges take longer than the time between them.

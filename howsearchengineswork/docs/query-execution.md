@@ -1,28 +1,55 @@
 # Query Execution
 
-Search execution turns a request into ranked documents. Each step works with a different representation, starting with query text, then postings and document IDs, and finally the source documents returned to the caller.
+Search the [three-document collection](index.md) for `iceberg OR storage` and ask for two results. All three documents match. The engine returns A and B, and never reads the text of C.
 
-Use the [three-document collection](index.md) and ask for the top two results in the `body` field for `iceberg OR storage`.
+It can do that because each stage passes on something smaller than the documents: terms, then document IDs, then scores.
 
-| Step | What passes to the next step |
-| --- | --- |
-| **[Analyze and build the query](analyze-query.md)** | Two fielded terms, `body:iceberg` and `body:storage`, joined by OR. The field analyzer normalizes the text so the terms can be looked up in the index. |
-| **Find matches** | Document IDs from the union of the two postings lists within each segment. A and C match in the first segment, and B matches in the second. [Deletion vectors](deletes.md) hide deleted documents, and a filter such as `lang = 'en'` can further restrict eligible matches. |
-| **Score and collect** | Scored document references. As Tantivy scores matches, the collector keeps up to two hits from each segment. It merges those lists and keeps the best two across the index. |
-| **Fetch** | Spock fetches `_source` for A and B from the doc store. `title` and `body` are indexed but not stored. Each winning reference names a segment and a document ID within that segment. |
+## Follow the query
 
-## Follow the request through Spock
+A and C are in segment 1, and B is in segment 2.
 
-Spock passes the query to Tantivy, whose searcher scores and collects hits across the open segments. A and B have the highest scores. Spock uses their document references to fetch `_source` from the doc store after collection. [Spock’s search path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)
+1. **[Analyze and build the query](analyze-query.md).** Turn the text into two terms, `body:iceberg` and `body:storage`, joined by OR.
+2. **Find matches.** Look up both terms in each segment and take the union of their postings. Skip any document that has been [deleted](deletes.md).
+3. **Score and collect.** Compute a [BM25 score](bm25.md) for each match, and keep the best two in each segment.
+4. **Merge.** Combine the lists from the segments and keep the best two overall.
+5. **Fetch.** Read the stored text of those two documents.
+
+| Stage | Segment 1 | Segment 2 |
+| --- | --- | --- |
+| Postings for `iceberg` | A | B |
+| Postings for `storage` | A, C | B |
+| Matches | A, C | B |
+| Best two in the segment | A 0.759, C 0.134 | B 0.677 |
+| Best two overall | A 0.759 | B 0.677 |
+| Text fetched | A | B |
 
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/query-execution.png">
     <img src="assets/query-execution.gif" width="720" height="352" alt="Spock analyzes iceberg OR storage for the body field. Tantivy reads postings, matches A and C in segment 1 and B in segment 2, and collects the highest-scoring references by segment and local document ID. A at 0.759 and B at 0.677 are the global top two. Spock fetches their stored source documents.">
   </picture>
-  <figcaption><strong>Figure 1.</strong> Spock fetches stored source after Tantivy combines the highest-scoring references across segments.</figcaption>
+  <figcaption><strong>Figure 1.</strong> C leaves the search when the segment results are merged, before any text is read.</figcaption>
 </figure>
 
-The scores decide which documents survive collection. [BM25](bm25.md) works out those scores from the same three documents. [How search engines skip scoring](pruning.md) is the next step, showing how a reader collects the exact top hits while skipping most scoring.
+Segment 1 has to report C. It cannot know that segment 2 holds something better. With ten segments and `k = 2`, the merge step sees up to twenty candidates and the fetch still reads two.
 
-If the caller also adds `lang = 'en'`, Spock requires an exact match on the language attribute alongside the text match. If C has no `lang` attribute, the filter excludes it even though its body contains `storage`. The filter leaves the scores of A and B unchanged. [Spock’s filter clauses](https://spock.vrajat.com/opensearch/#query-clauses)
+## Add a filter
+
+Add `lang = 'en'` and suppose A and B have that value while C has no language set. C still contains `storage`, but it no longer matches. The filter is another list of documents to intersect with, so it takes effect in step 2.
+
+A filter decides who is eligible and adds nothing to the score. A and B keep 0.759 and 0.677.
+
+## Where the time goes
+
+| Change | Stage that does more work |
+| --- | --- |
+| A common term, such as `storage` | Matching and scoring, because the postings list is longer |
+| A larger `k` | Collecting and fetching |
+| More segments | Lookups, which repeat in each segment |
+| Larger documents | Fetching |
+
+Scoring is often the part worth avoiding. A common term can match millions of documents when only ten are wanted. [How search engines skip scoring](pruning.md) shows how the engine returns the same top ten without scoring all of them.
+
+## In Spock
+
+Tantivy does steps 2 to 4 across the open segments. Spock then uses the segment and local ID of each winner to fetch its `_source`, the original JSON. On object storage a query takes three rounds of requests: dictionary blocks, then postings, then stored documents. Scoring and merging run on bytes already fetched. Reading text only for the winners keeps the last round small. [Spock's search path](https://spock.vrajat.com/how-it-works/reads/#reader-rounds)

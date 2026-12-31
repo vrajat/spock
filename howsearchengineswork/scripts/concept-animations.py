@@ -24,10 +24,10 @@ diagram(
     "phrase-positions", 'phrase match · body:"iceberg storage"',
     ("read or check", "segment 1", "segment 2"), (2, 24, 42),
     (
-        ("iceberg", "A [1]", "B [1, 2]"),
-        ("storage", "A [2], C [1]", "B [3]"),
+        ("iceberg", "A [0]", "B [0, 1]"),
+        ("storage", "A [1], C [0]", "B [2]"),
         ("shared docs", "A", "B"),
-        ("adjacent in order", "A: 1 → 2", "B: 2 → 3"),
+        ("adjacent in order", "A: 0 → 1", "B: 1 → 2"),
     ),
     (
         ((0, 1), 2, "Read postings and positions for the two terms."),
@@ -41,7 +41,7 @@ diagram(
     ("component", "purpose", "example"), (2, 22, 38),
     (
         ("dictionary", "look up terms", "iceberg, storage"),
-        ("postings+positions", "match phrase", "A: 1 → 2"),
+        ("postings+positions", "match phrase", "A: 0 → 1"),
         ("field norms", "score (BM25)", "A: 2 body tokens"),
         ("stored fields", "fetch the hit", "Iceberg storage"),
     ),

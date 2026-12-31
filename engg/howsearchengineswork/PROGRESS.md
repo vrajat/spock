@@ -4,6 +4,21 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-31 Partitioning introduction, squash-merged to main from learn-editorial-pass@de4532b
+
+The maintainer found the `checkout` log example too abrupt. The lesson now introduces the store and five sample log lines, and each section says which lines its check leaves. The build passed, and the page was checked at 1440 and 390 px.
+
+## 2026-12-31 Editorial pass on 12 lessons, squash-merged to main from learn-editorial-pass@de4532b
+
+Every lesson outside [Analyze and build the query](../../howsearchengineswork/docs/analyze-query.md) was rewritten to match that page and its three child lessons, which are unchanged. AGENTS.md now names those four as the voice reference.
+
+- Each lesson opens on a concrete input, follows it in numbered steps, and shows a result the reader can check. Long lists of Spock internals became short walkthroughs with links.
+- Positions now count from 0 everywhere, as in Tantivy. The phrase and segment figures were redrawn.
+- Corrected: Spock can have a date fast field (`spock.timestamp-field`), a query takes three rounds of requests, and Tantivy's block bounds are close but not strict.
+- A separate review recomputed the worked examples and checked claims against Tantivy 0.27 and Spock's source. Its findings were applied. The GOV2, Ding and Suel, and Lester numbers and the OpenSearch, Loki, and Lucene claims were compared only with the previous text.
+- `make learn-figures` and `make learn-build` ran with no issues. Headless Chrome loaded all 16 pages at 1440 and 390 px in light mode and found no page overflow or broken images. Dark mode was not rechecked.
+- Next: the maintainer pushes main.
+
 ## 2026-12-31 Project site restyle, website-terminal-theme@c7757d0 + this commit
 
 `website/` now uses the learning site's theme and grid, following [UI-DESIGN.md](../../howsearchengineswork/UI-DESIGN.md).

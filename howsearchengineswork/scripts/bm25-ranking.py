@@ -29,7 +29,7 @@ def render(stage):
         for row, doc in enumerate(docs):
             grid.text(4, y + 1 + row, f"{doc}  {SCORES[doc]:.3f}", bold=shade == "solid")
             grid.fill(14, y + 1.1 + row, round(SCORES[doc] * 54), 0.8, shade)
-    grid.text(2, 16, "Scores are illustrative and use exact counts.")
+    grid.text(2, 16, "Scores use the statistics above.")
     grid.caption(caption)
     return grid
 

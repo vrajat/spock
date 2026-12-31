@@ -11,8 +11,8 @@ CAPTIONS = (
     "OR takes the union of live matches within each segment.",
 )
 SEGMENTS = (
-    (2, "segment 1", ("iceberg  A [1]", "storage  A [2], C [1]"), "A, C"),
-    (31, "segment 2", ("iceberg  B [1, 2]", "storage  B [3]"), "B"),
+    (2, "segment 1", ("iceberg  A [0]", "storage  A [1], C [0]"), "A, C"),
+    (31, "segment 2", ("iceberg  B [0, 1]", "storage  B [2]"), "B"),
 )
 
 
