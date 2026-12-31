@@ -418,7 +418,7 @@ pub struct DateHistogramBounds {
 pub struct DateHistogramRequest {
     pub name: String,
     pub field: String,
-    /// Fixed interval in milliseconds (`N` followed by `s`, `m`, `h` or `d`).
+    /// Fixed interval in milliseconds (`N` followed by `ms`, `s`, `m`, `h` or `d`).
     pub interval_ms: i64,
     pub min_doc_count: u64,
     pub extended_bounds: Option<DateHistogramBounds>,
@@ -705,7 +705,7 @@ fn parse_date_histogram(name: &str, body: &Map<String, Value>) -> Parsed<DateHis
         };
         return Err(OsError::parsing(format!(
             "[date_histogram] on aggregation [{name}] does not support [{bad}]: {alternative}; \
-             use a fixed interval string (N followed by s, m, h or d) in [interval]"
+             use a fixed interval string (N followed by ms, s, m, h or d) in [interval]"
         )));
     }
     if let Some(bad) = body
@@ -744,7 +744,7 @@ fn parse_date_histogram(name: &str, body: &Map<String, Value>) -> Parsed<DateHis
         .ok_or_else(|| {
             OsError::parsing(format!(
                 "[date_histogram] on aggregation [{name}] needs a string [interval] such as \
-                 \"60s\" or \"1m\""
+                 \"500ms\", \"60s\" or \"1m\""
             ))
         })?;
     let interval_ms = parse_fixed_interval(interval)?;
@@ -788,19 +788,22 @@ fn parse_date_histogram(name: &str, body: &Map<String, Value>) -> Parsed<DateHis
     })
 }
 
-/// A fixed time-unit interval: a positive integer `N` followed by `s`, `m`, `h` or `d`
-/// (`1m` and `60s` are both 60,000 ms). Calendar and sub-second units are rejected by name.
+/// A fixed time-unit interval: a positive integer `N` followed by `ms`, `s`, `m`, `h` or `d`
+/// (`500ms` is 500 ms; `1m` and `60s` are both 60,000 ms). Calendar units and sub-millisecond
+/// units (`us`, `ns`, `micros`, `nanos`) are rejected by name; `millis`/`milliseconds` are
+/// rejected in favor of `ms`.
 fn parse_fixed_interval(s: &str) -> Parsed<i64> {
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (digits, suffix) = s.split_at(split);
     if suffix.is_empty() {
         return Err(OsError::parsing(format!(
             "[date_histogram] interval [{s}] is malformed; expected a positive integer followed \
-             by s, m, h or d (for example \"60s\" or \"1m\")"
+             by ms, s, m, h or d (for example \"500ms\", \"60s\" or \"1m\")"
         )));
     }
     let suffix_lower = suffix.to_ascii_lowercase();
     let multiplier: u64 = match suffix {
+        "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
@@ -822,38 +825,38 @@ fn parse_fixed_interval(s: &str) -> Parsed<i64> {
         {
             return Err(OsError::parsing(format!(
                 "[date_histogram] interval [{s}] is a calendar interval, which is not supported; \
-                 use a fixed time unit (a positive integer followed by s, m, h or d, for \
-                 example \"60s\" or \"1m\")"
+                 use a fixed time unit (a positive integer followed by ms, s, m, h or d, for \
+                 example \"500ms\", \"60s\" or \"1m\")"
             )));
         }
         _ if matches!(
             suffix_lower.as_str(),
-            "ms" | "millis"
-                | "milliseconds"
-                | "us"
-                | "micros"
-                | "microseconds"
-                | "ns"
-                | "nanos"
-                | "nanoseconds"
+            "us" | "micros" | "microseconds" | "ns" | "nanos" | "nanoseconds"
         ) =>
         {
             return Err(OsError::parsing(format!(
-                "[date_histogram] interval [{s}] is sub-second, which is not supported; the \
-                 smallest interval unit is s (1s = 1000 ms)"
+                "[date_histogram] interval [{s}] is sub-millisecond, which is not supported; \
+                 timestamps have millisecond precision and the smallest interval unit is ms \
+                 (1ms)"
+            )));
+        }
+        _ if matches!(suffix_lower.as_str(), "millis" | "milliseconds") => {
+            return Err(OsError::parsing(format!(
+                "[date_histogram] interval [{s}] is not supported; use the [ms] suffix \
+                 (for example \"500ms\")"
             )));
         }
         _ => {
             return Err(OsError::parsing(format!(
                 "[date_histogram] interval [{s}] is not supported; use a positive integer \
-                 followed by s, m, h or d (for example \"60s\" or \"1m\")"
+                 followed by ms, s, m, h or d (for example \"500ms\", \"60s\" or \"1m\")"
             )));
         }
     };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(OsError::parsing(format!(
             "[date_histogram] interval [{s}] is malformed; expected a positive integer followed \
-             by s, m, h or d (for example \"60s\" or \"1m\")"
+             by ms, s, m, h or d (for example \"500ms\", \"60s\" or \"1m\")"
         )));
     }
     let n: u64 = digits

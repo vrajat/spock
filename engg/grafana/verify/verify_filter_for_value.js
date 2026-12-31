@@ -7,13 +7,12 @@
 //     NODE_PATH=<node_modules with playwright> \
 //     node verify_filter_for_value.js
 //
-// The Explore range is widened to one hour around the corpus so Grafana's
-// computed log-volume histogram interval is a supported whole-second interval.
-// The default 640x1200 three-minute capture emits a 500ms sub-second histogram,
-// which is outside this task's aggregation scope; the captured click itself
-// (`container:"api"`, `title:"checkout"`) is pinned by fixtures/grafana and
-// `ee4072e`. The assertions here are the emitted pane/query-string and the log
-// rows Grafana renders from spock's response.
+// The Explore range is the captured three-minute window
+// (1797768000000..1797768179999) so the same 640x1200 viewport emits the
+// captured 500ms date_histogram alongside the logs query. The assertions here
+// are the emitted pane/query-string, the exact log rows/hit ids Grafana renders
+// from spock's response, and that the 500ms query/response succeeds without a
+// Grafana error.
 
 'use strict';
 
@@ -24,10 +23,10 @@ if (!GRAFANA) {
 }
 const DS_UID = process.env.DS_UID || 'spock-attributes';
 
-// 11:30Z to 12:30Z around the 2026-12-20 12:00-12:03 corpus, so the computed
-// log-volume interval stays >= 1s (supported by spock).
-const FROM_MS = process.env.VERIFY_FROM_MS || '1797766200000';
-const TO_MS = process.env.VERIFY_TO_MS || '1797769800000';
+// 12:00:00.000Z to 12:02:59.999Z: the captured three-minute Explore range that
+// makes stock Grafana emit the captured 500ms log-volume histogram.
+const FROM_MS = process.env.VERIFY_FROM_MS || '1797768000000';
+const TO_MS = process.env.VERIFY_TO_MS || '1797768179999';
 
 const ROW_BODY = 'attribute row written by the api container';
 
@@ -37,7 +36,8 @@ const FLOWS = [
     field: 'container',
     value: 'api',
     query: 'container:"api"',
-    // Only at-end has container=api, independent of the widened range.
+    // Only at-end has container=api in the captured three-minute range.
+    ids: ['at-end'],
     messages: ['attribute row written by the api container'],
   },
   {
@@ -45,16 +45,15 @@ const FLOWS = [
     field: 'title',
     value: 'checkout',
     query: 'title:"checkout"',
-    // All built-in title=checkout rows in the widened range, newest first.
-    // (other-service has title=payments; attribute keys colliding with title
-    // are covered by the collision fixture and tests.)
+    // The four built-in title=checkout rows in the captured three-minute range,
+    // newest first. (other-service has title=payments; attribute keys colliding
+    // with title are covered by the collision fixture and tests.)
+    ids: ['at-end', 'success', 'retry', 'at-start'],
     messages: [
-      'attribute row after the window',
       'attribute row written by the api container',
       'attribute row order completed in the worker',
       'attribute row retrying in the worker',
       'attribute row starting in the worker',
-      'attribute row before the window',
     ],
   },
 ];
@@ -140,6 +139,17 @@ function requestHasQuery(postData, expected) {
   }
 }
 
+function columnValues(body, name) {
+  for (const frame of body?.results?.A?.frames || []) {
+    const fields = frame.schema?.fields || [];
+    const values = frame.data?.values || [];
+    for (let i = 0; i < Math.min(fields.length, values.length); i++) {
+      if (fields[i].name === name) return values[i];
+    }
+  }
+  return null;
+}
+
 function messageValues(body) {
   const frames = body?.results?.A?.frames || [];
   const candidates = [];
@@ -182,7 +192,8 @@ async function runFlow(browser, flow) {
     const listener = (resp) => {
       if (!resp.url().includes('/api/ds/query')) return;
       if (resp.request().method() !== 'POST') return;
-      if (requestHasQuery(resp.request().postData(), flow.query)) matched.push(resp);
+      const postData = resp.request().postData();
+      if (requestHasQuery(postData, flow.query)) matched.push({ resp, postData });
     };
     page.on('response', listener);
 
@@ -198,7 +209,8 @@ async function runFlow(browser, flow) {
     const seen = new WeakSet();
     const deadline = Date.now() + 20000;
     while (Date.now() < deadline && !chosen) {
-      for (const resp of matched) {
+      for (const entry of matched) {
+        const { resp, postData } = entry;
         if (seen.has(resp)) continue;
         seen.add(resp);
         if (resp.status() !== 200) {
@@ -211,6 +223,10 @@ async function runFlow(browser, flow) {
           lastSeen = `Grafana error: ${body.results.A.error}`;
           continue;
         }
+        if (body.results?.A?.status && body.results.A.status !== 200) {
+          lastSeen = `Grafana result status ${body.results.A.status}`;
+          continue;
+        }
         const msg = messageValues(body);
         if (!msg) {
           lastSeen = 'no string message column';
@@ -220,6 +236,30 @@ async function runFlow(browser, flow) {
           lastSeen = `messages ${JSON.stringify(msg.values)} expected ${JSON.stringify(flow.messages)}`;
           continue;
         }
+        const ids = columnValues(body, '_id');
+        if (JSON.stringify(ids) !== JSON.stringify(flow.ids)) {
+          lastSeen = `ids ${JSON.stringify(ids)} expected ${JSON.stringify(flow.ids)}`;
+          continue;
+        }
+        const parsedRequest = JSON.parse(postData || '{}');
+        const targets = (parsedRequest.queries || []).filter(
+          (q) => q.query === flow.query,
+        );
+        if (!targets.length) {
+          lastSeen = 'no /api/ds/query target matched the clicked query';
+          continue;
+        }
+        const target = targets[0];
+        // The stock OpenSearch backend derives the logs-volume date_histogram from
+        // the Explore interval: 500ms over the captured three-minute range.
+        const intervalMs = parsedRequest.intervalMs ?? target.intervalMs;
+        if (Number(intervalMs) !== 500) {
+          lastSeen = `Explore intervalMs ${JSON.stringify(intervalMs)} is not 500 for the captured 500ms histogram`;
+          continue;
+        }
+        const explicitHistogram = (target.bucketAggs || []).find(
+          (b) => b && b.type === 'date_histogram',
+        );
         let hasContainerField = false;
         for (const frame of body.results?.A?.frames || []) {
           for (let i = 0; i < (frame.schema?.fields || []).length; i++) {
@@ -229,13 +269,19 @@ async function runFlow(browser, flow) {
             }
           }
         }
-        chosen = { body, name: msg.name, hasContainerField };
+        chosen = {
+          body,
+          name: msg.name,
+          hasContainerField,
+          intervalMs: Number(intervalMs),
+          explicitHistogram: Boolean(explicitHistogram),
+        };
       }
       if (!chosen) await sleep(200);
     }
     if (!chosen) {
       throw new Error(
-        `${flow.name}: no /api/ds/query response matched ${JSON.stringify(flow.query)} messages ${JSON.stringify(flow.messages)} (last: ${lastSeen})`,
+        `${flow.name}: no /api/ds/query response matched ${JSON.stringify(flow.query)} ids ${JSON.stringify(flow.ids)} messages ${JSON.stringify(flow.messages)} (last: ${lastSeen})`,
       );
     }
     return {
@@ -243,7 +289,9 @@ async function runFlow(browser, flow) {
       query: flow.query,
       messageField: chosen.name,
       messages: flow.messages,
+      ids: flow.ids,
       containerField: chosen.hasContainerField,
+      intervalMs: chosen.intervalMs,
     };
   } finally {
     await page.close();
@@ -271,7 +319,7 @@ async function main() {
     }
     for (const r of results) {
       console.log(
-        `  ui flow ${r.name}: query=${JSON.stringify(r.query)} messageField=${JSON.stringify(r.messageField)} rows=${r.messages.length} containerField=${r.containerField}`,
+        `  ui flow ${r.name}: query=${JSON.stringify(r.query)} messageField=${JSON.stringify(r.messageField)} rows=${r.messages.length} ids=${r.ids.join(',')} intervalMs=${r.intervalMs} containerField=${r.containerField}`,
       );
     }
   } finally {

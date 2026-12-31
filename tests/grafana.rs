@@ -150,6 +150,11 @@ fn fixture_pinned_hits(name: &str) -> Value {
     fixture(name)["exchanges"][0]["response"]["body"]["responses"][0]["hits"].clone()
 }
 
+/// The `aggregations` object of the fixture's captured response item.
+fn fixture_pinned_aggregations(name: &str) -> Value {
+    fixture(name)["exchanges"][0]["response"]["body"]["responses"][0]["aggregations"].clone()
+}
+
 /// Expected `{"<name>": {"buckets": [...]}}` for the capture window's three one-minute keys.
 fn pinned_histogram(name: &str, counts: [u64; 3]) -> Value {
     let mut out = serde_json::Map::new();
@@ -1928,17 +1933,20 @@ async fn negative_query_string_clauses_return_expected_ids() {
     }
 }
 
-/// The captured Filter for value clicks on the attribute corpus: `container:"api"` returns
-/// `at-end` with flattened `_source` carrying top-level `container: api`, and built-in
-/// `title:"checkout"` returns the four captured title hits. Checked through `_search` and
-/// the captured `_msearch` envelope, cold and warm.
+/// The captured Filter for value clicks on the attribute corpus replay the full captured
+/// requests including the 500ms `date_histogram`: `container:"api"` returns `at-end` with
+/// flattened `_source` carrying top-level `container: api`, and built-in `title:"checkout"`
+/// returns the four captured title hits. Both include the exact captured 360-bucket
+/// three-minute aggregations. Checked through `_search` and the captured `_msearch`
+/// envelope, cold and warm.
 #[tokio::test]
 async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
     let (_root, _batches, ns, index) = attribute_root().await;
     let store = index.store().clone();
     let server = Server::start(ns, config(Duration::from_secs(3600))).await;
 
-    let body = without_aggs(fixture_request_body("filter-for-value.json"));
+    let body = fixture_request_body("filter-for-value.json");
+    assert_eq!(body["aggs"]["1"]["date_histogram"]["interval"], "500ms");
     assert_eq!(
         body["query"]["bool"]["filter"][1]["query_string"]["query"],
         "container:\"api\""
@@ -1949,6 +1957,21 @@ async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
         fixture_pinned_hits("filter-for-value.json"),
         "{first}"
     );
+    assert_eq!(
+        first["aggregations"],
+        fixture_pinned_aggregations("filter-for-value.json"),
+        "{first}"
+    );
+    let first_buckets = first["aggregations"]["1"]["buckets"]
+        .as_array()
+        .expect("captured buckets");
+    assert_eq!(first_buckets.len(), 360);
+    assert_eq!(first_buckets[0]["key"], 1_797_768_000_000i64);
+    assert_eq!(first_buckets[0]["key_as_string"], "1797768000000");
+    assert_eq!(first_buckets[0]["doc_count"], 0);
+    assert_eq!(first_buckets[359]["key"], 1_797_768_179_500i64);
+    assert_eq!(first_buckets[359]["key_as_string"], "1797768179500");
+    assert_eq!(first_buckets[359]["doc_count"], 1);
     assert_eq!(hit_ids(&first), ["at-end"]);
     let source = &first["hits"]["hits"][0]["_source"];
     assert_eq!(
@@ -1964,10 +1987,11 @@ async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
     );
     assert!(source.get("fields").is_none(), "{source}");
 
-    // Warm repeat: same pinned hits and no additional storage reads.
+    // Warm repeat: same pinned hits and aggregations and no additional storage reads.
     let warmed = store.counters().snapshot();
     let again = server.search(ATTRIBUTE_INDEX, body).await;
     assert_eq!(again["hits"], first["hits"]);
+    assert_eq!(again["aggregations"], first["aggregations"]);
     assert_eq!(
         store.counters().snapshot(),
         warmed,
@@ -1975,21 +1999,47 @@ async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
     );
 
     // Built-in title: bare `title` stays the built-in field, not an attribute.
-    let title_body = without_aggs(fixture_request_body("filter-for-value-title.json"));
+    let title_body = fixture_request_body("filter-for-value-title.json");
     let title = server.search(ATTRIBUTE_INDEX, title_body).await;
     assert_eq!(
         title["hits"],
         fixture_pinned_hits("filter-for-value-title.json"),
         "{title}"
     );
+    assert_eq!(
+        title["aggregations"],
+        fixture_pinned_aggregations("filter-for-value-title.json"),
+        "{title}"
+    );
+    let title_buckets = title["aggregations"]["1"]["buckets"]
+        .as_array()
+        .expect("captured title buckets");
+    assert_eq!(title_buckets.len(), 360);
+    assert_eq!(title_buckets[0]["key"], 1_797_768_000_000i64);
+    assert_eq!(title_buckets[0]["doc_count"], 1);
+    assert_eq!(title_buckets[359]["key"], 1_797_768_179_500i64);
+    assert_eq!(title_buckets[359]["doc_count"], 1);
+    let nonzero: Vec<(i64, u64)> = title_buckets
+        .iter()
+        .filter(|b| b["doc_count"].as_u64().unwrap() > 0)
+        .map(|b| (b["key"].as_i64().unwrap(), b["doc_count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        nonzero,
+        [
+            (1_797_768_000_000, 1),
+            (1_797_768_042_000, 1),
+            (1_797_768_105_000, 1),
+            (1_797_768_179_500, 1),
+        ]
+    );
     assert_eq!(hit_ids(&title), ["at-end", "success", "retry", "at-start"]);
 
-    // The captured `_msearch` NDJSON envelope (without the out-of-scope 500ms histogram).
-    let mut lines = fixture("filter-for-value.json")["exchanges"][0]["request"]["body"]["ndjson"]
+    // The captured `_msearch` NDJSON envelope, including the captured 500ms histogram.
+    let lines = fixture("filter-for-value.json")["exchanges"][0]["request"]["body"]["ndjson"]
         .as_array()
         .unwrap()
         .clone();
-    lines[1].as_object_mut().unwrap().remove("aggs");
     let ndjson = format!(
         "{}\n",
         lines
@@ -2010,6 +2060,18 @@ async fn filter_for_value_fixtures_return_pinned_hits_and_flat_source() {
     let item = &v["responses"][0];
     assert_eq!(item["status"], 200, "{item}");
     assert_eq!(item["hits"], fixture_pinned_hits("filter-for-value.json"));
+    assert_eq!(
+        item["aggregations"],
+        fixture_pinned_aggregations("filter-for-value.json"),
+        "{item}"
+    );
+    assert_eq!(
+        item["aggregations"]["1"]["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        360
+    );
     assert_eq!(item["hits"]["hits"][0]["_id"], "at-end");
     assert_eq!(
         item["hits"]["hits"][0]["_source"]["container"], "api",

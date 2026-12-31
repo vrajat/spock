@@ -2425,11 +2425,16 @@ async fn date_histogram_pins_buckets_for_both_filter_shapes() {
     );
 }
 
-/// The fixed `s|m|h|d` interval family parses to milliseconds (`1m` == `60s` == 60,000).
+/// The fixed `ms|s|m|h|d` interval family parses to milliseconds (`500ms` == 500,
+/// `1000ms` == `1s`, `1m` == `60s` == 60,000).
 #[test]
 fn date_histogram_accepts_the_fixed_interval_family() {
     let range = (TS_BASE_MS, TS_BASE_MS + 1_000);
     for (interval, ms) in [
+        ("1ms", 1),
+        ("500ms", 500),
+        ("1000ms", 1_000),
+        ("1500ms", 1_500),
         ("1s", 1_000),
         ("30s", 30_000),
         ("1m", 60_000),
@@ -2455,6 +2460,85 @@ fn date_histogram_accepts_the_fixed_interval_family() {
             "interval {interval}"
         );
     }
+}
+
+/// A 500ms interval floors non-aligned bounds across millisecond timestamps, assigns each
+/// document to its 500ms bucket, and keeps the 10,000-bucket request cap before any read.
+#[tokio::test(flavor = "multi_thread")]
+async fn date_histogram_500ms_aligns_the_grid_and_caps_the_span() {
+    let base = TS_BASE_MS;
+    assert_eq!(base % 500, 0);
+    let docs = vec![
+        checkout_doc("a", base + 100, "checkout", "timeout in the first bucket"),
+        checkout_doc("b", base + 600, "checkout", "timeout in the second bucket"),
+        checkout_doc("c", base + 1_199, "checkout", "timeout in the third bucket"),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+
+    // Non-aligned bounds floor to base, base+500 and base+1000 (three buckets).
+    let body = histogram_request(
+        "2",
+        "500ms",
+        0,
+        Some((base + 1, base + 1_199)),
+        (base, base + 2_000),
+        "body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(resp.hits.total.value, 3);
+    let key = |i: i64| base + i * 500;
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap()["aggregations"],
+        json!({
+            "2": {"buckets": [
+                {"key_as_string": key(0).to_string(), "key": key(0), "doc_count": 1},
+                {"key_as_string": key(1).to_string(), "key": key(1), "doc_count": 1},
+                {"key_as_string": key(2).to_string(), "key": key(2), "doc_count": 1},
+            ]}
+        })
+    );
+
+    // The 10,000-bucket cap counts 500ms buckets, rejects 10,001 before any store read.
+    let at_limit = (base, base + (MAX_BUCKETS as i64 - 1) * 500);
+    let body = histogram_request(
+        "2",
+        "500ms",
+        0,
+        Some(at_limit),
+        (base, base + 500),
+        "body:timeout",
+        0,
+    );
+    let resp = run(&r, body).await;
+    assert_eq!(
+        resp.aggregations.as_ref().unwrap()["2"].buckets.len(),
+        MAX_BUCKETS
+    );
+    let over_limit = (base, base + MAX_BUCKETS as i64 * 500);
+    let body = histogram_request(
+        "2",
+        "500ms",
+        0,
+        Some(over_limit),
+        (base, base + 500),
+        "body:timeout",
+        0,
+    );
+    let before = counts_ts(&f);
+    let parsed = Request::parse(&body).unwrap();
+    let e = r.search_dsl(&parsed).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("500ms"), "{e}");
+    assert!(e.reason.contains(&(MAX_BUCKETS + 1).to_string()), "{e}");
+    assert!(e.reason.contains(&MAX_BUCKETS.to_string()), "{e}");
+    assert_eq!(
+        counts_ts(&f).since(&before).total_requests(),
+        0,
+        "500ms bucket-bound rejection read storage"
+    );
 }
 
 /// Without `extended_bounds` the histogram spans the timestamp range filter's bounds;
@@ -3029,21 +3113,54 @@ async fn date_histogram_unsupported_shapes_are_explicit_errors() {
             "calendar",
         ));
     }
-    // Sub-second and malformed intervals.
+    // Sub-millisecond units are rejected by name: timestamps are millisecond precision.
     for interval in [
-        "500ms", "1ms", "ms", "100us", "1ns", "2millis", "3micros", "4nanos",
+        "100us",
+        "1ns",
+        "3micros",
+        "4nanos",
+        "1microseconds",
+        "2nanoseconds",
     ] {
         parse_bad.push((
             aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
-            "sub-second",
+            "sub-millisecond",
         ));
     }
+    // Long-form millisecond spellings are rejected in favor of the `ms` suffix.
+    for interval in ["2millis", "3milliseconds"] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "use the [ms] suffix",
+        ));
+    }
+    // Malformed, bare-unit, zero and unsupported-suffix intervals.
     for interval in [
-        "1", "0s", "-1s", "1x", "s", "abc", "60 s", "1m2", "1.5s", "+5s", "",
+        "ms", "us", "1", "-1s", "-500ms", "1x", "s", "abc", "60 s", "1m2", "1.5s", "1.5ms", "+5s",
+        "", "500MS",
     ] {
         parse_bad.push((
             aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
             "[date_histogram] interval",
+        ));
+    }
+    for interval in ["0s", "0ms", "000ms"] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "must be positive",
+        ));
+    }
+    // Overflowing millisecond and second intervals are rejected at parse time.
+    for interval in [
+        "9223372036854775808ms",
+        "18446744073709551615ms",
+        "999999999999999999999ms",
+        "9223372036854775808s",
+        "18446744073709551615s",
+    ] {
+        parse_bad.push((
+            aggs_one("2", date_histogram_spec(&[("interval", json!(interval))])),
+            "too large",
         ));
     }
     parse_bad.push((
@@ -3865,61 +3982,94 @@ async fn attribute_fixture() -> TsFixture {
 }
 
 /// The captured Filter for value requests (`container:"api"` and built-in
-/// `title:"checkout"`) match the attribute corpus with pinned hits and flattened `_source`
-/// on cold and warm views, without adding a read to the sync collect step.
+/// `title:"checkout"`) are replayed in full, including the captured 500ms `date_histogram`,
+/// and match the attribute corpus with pinned hits, exact 360-bucket aggregations and
+/// flattened `_source` on cold and warm views, without adding a read to the sync collect
+/// step.
 #[tokio::test(flavor = "multi_thread")]
 async fn captured_filter_for_value_matches_attribute_corpus() {
     let f = attribute_fixture().await;
     for name in ["filter-for-value.json", "filter-for-value-title.json"] {
-        let mut body = fixture_request_body(name);
-        // The captured request's log-volume histogram uses a 500ms (sub-second) interval,
-        // which is outside this task's aggregation scope; the fixture's query, range, sort,
-        // fields, docvalue_fields and size remain exactly as captured.
-        body.as_object_mut().unwrap().remove("aggs");
+        let body = fixture_request_body(name);
         let request = Request::parse(&body).unwrap();
+        let agg = request.aggs.as_ref().expect("captured request has aggs");
+        assert_eq!(agg.field, TS_FIELD, "{name}: aggregation field");
+        assert_eq!(agg.interval_ms, 500, "{name}: captured 500ms interval");
         let expected = fixture_response(name);
         let expected_hits = &expected["hits"];
+        let expected_aggs = &expected["aggregations"];
 
-        // Cold path: warm, collect and fetch; the sync collect step reads no storage.
+        // Cold path: the full captured request (hits and 500ms histogram) on a fresh reader.
         let reader = open_ts(&f).await;
-        let view = reader.view();
-        let s = view.searcher().unwrap();
-        let query = request
-            .query
-            .translate(s)
-            .unwrap_or_else(|e| panic!("{name}: translate: {e}"));
-        let before_warm = counts_ts(&f);
-        let warmed = s.warm(query, 500).await.unwrap();
-        let warm = counts_ts(&f).since(&before_warm);
-        let before_sync = counts_ts(&f);
-        let collected = warmed.collect().await.unwrap();
-        let sync = counts_ts(&f).since(&before_sync);
-        assert_eq!(
-            sync.total_requests(),
-            0,
-            "{name}: the sync step read: {} (warm {})",
-            describe_counts(&sync),
-            describe_counts(&warm)
-        );
-        let result = warmed.hits_page(collected, 0, 500).await.unwrap();
-        assert_eq!(
-            result.total,
-            expected_hits["total"]["value"].as_u64().unwrap()
-        );
-
-        // Full response through `search_dsl`; normalize the index name for the fixture
-        // comparison (`_index` is the test index here, `attribute-logs` in the capture).
-        let resp = reader
-            .search_dsl(&request)
+        let (resp, cold) = reader
+            .search_dsl_with_counts(&request)
             .await
             .unwrap_or_else(|e| panic!("{name}: search_dsl: {e}"));
+        assert!(cold.rounds() <= 3, "{name}: cold rounds: {cold:?}");
         let value = serde_json::to_value(&resp).unwrap();
         let mut want = expected_hits.clone();
         for hit in want["hits"].as_array_mut().unwrap() {
             hit["_index"] = json!("idx");
         }
         assert_eq!(value["hits"], want, "{name}: {value}");
-        assert!(resp.aggregations.is_none(), "{name}");
+        assert_eq!(
+            &value["aggregations"], expected_aggs,
+            "{name}: captured aggregations"
+        );
+
+        // The captured three-minute window 1797768000000..1797768179999 at 500ms is
+        // exactly 360 floor-aligned buckets whose keys and doc counts match the capture;
+        // at-end (1797768179999) floors into the last bucket 1797768179500.
+        let (start, end) = (1_797_768_000_000i64, 1_797_768_179_999i64);
+        let last_key = 1_797_768_179_500i64;
+        assert_eq!(start % 500, 0);
+        assert_eq!(end.div_euclid(500) * 500, last_key);
+        let buckets = &resp.aggregations.as_ref().unwrap()["1"].buckets;
+        assert_eq!(buckets.len(), 360, "{name}: bucket count");
+        let mut expected_key = start;
+        let expected_counts = if name == "filter-for-value.json" {
+            vec![(last_key, 1)]
+        } else {
+            vec![
+                (1_797_768_000_000, 1),
+                (1_797_768_042_000, 1),
+                (1_797_768_105_000, 1),
+                (last_key, 1),
+            ]
+        };
+        let captured = expected_aggs["1"]["buckets"].as_array().unwrap();
+        assert_eq!(captured.len(), 360, "{name}: captured bucket count");
+        let mut nonzero = vec![];
+        for (bucket, captured_bucket) in buckets.iter().zip(captured) {
+            assert_eq!(bucket.key, expected_key, "{name}: bucket key");
+            assert_eq!(
+                bucket.key,
+                captured_bucket["key"].as_i64().unwrap(),
+                "{name}: captured key"
+            );
+            assert_eq!(
+                bucket.key_as_string,
+                captured_bucket["key_as_string"].as_str().unwrap(),
+                "{name}: captured key_as_string"
+            );
+            let count = captured_bucket["doc_count"].as_u64().unwrap();
+            assert_eq!(bucket.doc_count, count, "{name}: captured doc_count");
+            if count > 0 {
+                nonzero.push((bucket.key, count));
+            }
+            expected_key += 500;
+        }
+        assert_eq!(expected_key - 500, last_key);
+        assert_eq!(
+            nonzero, expected_counts,
+            "{name}: pinned non-empty captured buckets"
+        );
+        assert_eq!(
+            nonzero.last().unwrap().0,
+            last_key,
+            "{name}: at-end lands in the last bucket"
+        );
+
         if name == "filter-for-value.json" {
             assert_eq!(ids(&resp), ["at-end"]);
             let source = resp.hits.hits[0].source.as_ref().unwrap();
@@ -3940,17 +4090,50 @@ async fn captured_filter_for_value_matches_attribute_corpus() {
             );
         }
 
-        // Warm repeat returns the same hits and reads no storage.
+        // Warm repeat returns the same hits and buckets, read nothing and uses zero rounds.
         let warmed_before = counts_ts(&f);
         let (again, counts) = reader.search_dsl_with_counts(&request).await.unwrap();
         assert_eq!(again.hits, resp.hits, "{name}: warm repeat hits");
+        assert_eq!(
+            again.aggregations, resp.aggregations,
+            "{name}: warm repeat aggregations"
+        );
         assert_eq!(
             counts.total_requests(),
             0,
             "{name}: the warm repeat read: {}",
             describe_counts(&counts)
         );
+        assert_eq!(counts.rounds(), 0, "{name}: warm repeat rounds: {counts:?}");
         assert_eq!(counts_ts(&f), warmed_before, "{name}: warm repeat counters");
+
+        // Cold query path: warm, collect and fetch; the sync collect step reads no storage.
+        let sync_reader = open_ts(&f).await;
+        let view = sync_reader.view();
+        let s = view.searcher().unwrap();
+        let query = request
+            .query
+            .translate(s)
+            .unwrap_or_else(|e| panic!("{name}: translate: {e}"));
+        let before_warm = counts_ts(&f);
+        let warmed = s.warm(query, 500).await.unwrap();
+        let warm = counts_ts(&f).since(&before_warm);
+        let before_sync = counts_ts(&f);
+        let collected = warmed.collect().await.unwrap();
+        let sync = counts_ts(&f).since(&before_sync);
+        assert_eq!(
+            sync.total_requests(),
+            0,
+            "{name}: the sync step read: {} (warm {})",
+            describe_counts(&sync),
+            describe_counts(&warm)
+        );
+        assert_eq!(sync.rounds(), 0, "{name}: sync rounds: {sync:?}");
+        let result = warmed.hits_page(collected, 0, 500).await.unwrap();
+        assert_eq!(
+            result.total,
+            expected_hits["total"]["value"].as_u64().unwrap()
+        );
     }
 }
 

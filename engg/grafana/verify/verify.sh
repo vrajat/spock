@@ -925,20 +925,32 @@ def check_recovery_after_failures():
 def check_attribute_direct_fixtures():
     notes = []
     fixtures = [
-        ("filter-for-value.json", ["at-end"]),
+        (
+            "filter-for-value.json",
+            ["at-end"],
+            [(1797768179500, 1)],
+        ),
         (
             "filter-for-value-title.json",
             ["at-end", "success", "retry", "at-start"],
+            [
+                (1797768000000, 1),
+                (1797768042000, 1),
+                (1797768105000, 1),
+                (1797768179500, 1),
+            ],
         ),
     ]
-    for name, expected_ids in fixtures:
+    max_buckets = 10_000
+    for name, expected_ids, expected_nonzero in fixtures:
         fixture = json.loads((FIXTURES_DIR / name).read_text())
         request_item = fixture["exchanges"][0]["request"]["body"]["ndjson"][1]
         expected = fixture["exchanges"][0]["response"]["body"]["responses"][0]
+        # Replay the full captured request including the 500ms date_histogram.
         body = json.loads(json.dumps(request_item))
-        # The captured log-volume histogram uses a 500ms interval, outside this task's
-        # aggregation scope; the captured query/range/sort/fields/size stay exact.
-        body.pop("aggs", None)
+        assert body["aggs"]["1"]["date_histogram"]["interval"] == "500ms", (
+            f"{name}: request aggs={body.get('aggs')!r}"
+        )
         status, _, raw = http(
             "POST",
             f"{SPOCK}/{ATTRIBUTE_INDEX}/_search",
@@ -950,6 +962,31 @@ def check_attribute_direct_fixtures():
         assert resp.get("hits") == expected["hits"], (
             f"{name}: hits mismatch: got {resp.get('hits')!r}, expected {expected['hits']!r}"
         )
+        buckets = resp.get("aggregations", {}).get("1", {}).get("buckets")
+        assert isinstance(buckets, list), f"{name}: missing aggregation buckets: {resp}"
+        assert len(buckets) == 360, f"{name}: got {len(buckets)} buckets, expected 360"
+        assert len(buckets) <= max_buckets, (
+            f"{name}: {len(buckets)} buckets exceeds the {max_buckets} bucket limit"
+        )
+        assert buckets[0] == {
+            "key_as_string": "1797768000000",
+            "key": 1797768000000,
+            "doc_count": 0 if name == "filter-for-value.json" else 1,
+        }, f"{name}: first bucket {buckets[0]!r}"
+        assert buckets[-1] == {
+            "key_as_string": "1797768179500",
+            "key": 1797768179500,
+            "doc_count": 1,
+        }, f"{name}: last bucket {buckets[-1]!r}"
+        nonzero = [
+            (b["key"], b["doc_count"]) for b in buckets if b["doc_count"]
+        ]
+        assert nonzero == expected_nonzero, (
+            f"{name}: nonzero buckets {nonzero!r}, expected {expected_nonzero!r}"
+        )
+        assert resp["aggregations"] == expected["aggregations"], (
+            f"{name}: aggregations mismatch"
+        )
         ids = [h["_id"] for h in resp["hits"]["hits"]]
         assert ids == expected_ids, f"{name}: ids={ids!r}, expected {expected_ids!r}"
         if name == "filter-for-value.json":
@@ -958,8 +995,55 @@ def check_attribute_direct_fixtures():
             assert "fields" not in source, f"nested fields leaked: {source!r}"
             assert source.get("id") == "at-end", f"flattened source: {source!r}"
             assert source.get("title") == "checkout", f"flattened source: {source!r}"
-        notes.append(f"{name} -> {ids}")
+        notes.append(f"{name} -> {ids}, 360 buckets")
     return "; ".join(notes) + " (flattened _source top-level container=api)"
+
+
+def string_column(res, name):
+    for frame in res["frames"]:
+        fields = frame.get("schema", {}).get("fields", [])
+        for i, field in enumerate(fields):
+            if field.get("name") == name:
+                return frame["data"]["values"][i]
+    return None
+
+
+def time_series_points(res):
+    for frame in res["frames"]:
+        fields = frame.get("schema", {}).get("fields", [])
+        time_idx = None
+        number_idx = None
+        for i, field in enumerate(fields):
+            if field.get("type") == "time" and time_idx is None:
+                time_idx = i
+            if field.get("type") == "number" and number_idx is None:
+                number_idx = i
+        if time_idx is not None and number_idx is not None:
+            return list(
+                zip(frame["data"]["values"][time_idx], frame["data"]["values"][number_idx])
+            )
+    raise AssertionError(f"no time series frame in response: {res}")
+
+
+def histogram_extras(interval):
+    return {
+        "luceneQueryType": "Metric",
+        "format": "time_series",
+        "timeField": "@timestamp",
+        "metrics": [{"id": "1", "type": "count"}],
+        "bucketAggs": [
+            {
+                "id": "2",
+                "type": "date_histogram",
+                "field": "@timestamp",
+                "settings": {
+                    "interval": interval,
+                    "min_doc_count": "0",
+                    "trimEdges": "0",
+                },
+            }
+        ],
+    }
 
 
 def check_attribute_grafana_filter_for_value():
@@ -973,6 +1057,9 @@ def check_attribute_grafana_filter_for_value():
     assert got == [ATTRIBUTE_API_BODY], (
         f"container:\"api\" messages: got {got!r}, expected {[ATTRIBUTE_API_BODY]!r}"
     )
+    assert string_column(res, "_id") == ["at-end"], (
+        f"container:\"api\" hit ids: {string_column(res, '_id')!r}"
+    )
     res_title = ds_query(
         "g2-attribute-filter-for-value-title",
         'title:"checkout"',
@@ -983,9 +1070,45 @@ def check_attribute_grafana_filter_for_value():
     assert got_title == ATTRIBUTE_TITLE_BODIES_DESC, (
         f"title:\"checkout\" messages: got {got_title!r}, expected {ATTRIBUTE_TITLE_BODIES_DESC!r}"
     )
+    assert string_column(res_title, "_id") == ["at-end", "success", "retry", "at-start"], (
+        f"title:\"checkout\" hit ids: {string_column(res_title, '_id')!r}"
+    )
+    # The three-minute range's 500ms histogram returned through stock Grafana: exact 360
+    # points at floor-aligned keys and exact counts for both captured filters.
+    keys = [FROM_MS + i * 500 for i in range(360)]
+    for query, name, nonzero in [
+        (
+            'container:"api"',
+            "g2-attribute-500ms-container",
+            {1797768179500: 1},
+        ),
+        (
+            'title:"checkout"',
+            "g2-attribute-500ms-title",
+            {
+                1797768000000: 1,
+                1797768042000: 1,
+                1797768105000: 1,
+                1797768179500: 1,
+            },
+        ),
+    ]:
+        res_hist = ds_query(
+            name,
+            query,
+            histogram_extras("500ms"),
+            uid=ATTRIBUTE_DS_UID,
+        )
+        got_points = time_series_points(res_hist)
+        want_points = [(k, nonzero.get(k, 0)) for k in keys]
+        assert got_points == want_points, (
+            f"{name}: 500ms histogram mismatch: {len(got_points)} points "
+            f"first={got_points[:2]!r} last={got_points[-2:]!r}"
+        )
     return (
-        f"container:\"api\" -> {got} ({msg_field!r}); "
-        f"built-in title:\"checkout\" -> {got_title} newest first ({title_field!r})"
+        f"container:\"api\" -> {got} ({msg_field!r}) ids=['at-end']; "
+        f"built-in title:\"checkout\" -> {got_title} newest first ({title_field!r}) "
+        "ids=['at-end','success','retry','at-start']; 500ms histograms 360 points exact"
     )
 
 
@@ -1153,13 +1276,13 @@ if command -v node >/dev/null 2>&1 && node -e "require('playwright')" >/dev/null
     export TMPDIR="$RUN_DIR/tmp"
     if GRAFANA_URL="$GRAFANA_BASE" DS_UID="$ATTRIBUTE_DS_UID" \
         node "$VERIFY_DIR/verify_filter_for_value.js"; then
-        echo 'PASS ui.filter-for-value-click: container:"api" and built-in title:"checkout" clicks through stock Grafana to spock serve'
+        echo 'PASS ui.filter-for-value-click: container:"api" and built-in title:"checkout" clicks through stock Grafana to spock serve with exact hit ids and the 500ms histogram in the captured three-minute range'
     else
         echo 'FAIL ui.filter-for-value-click: Playwright UI click check failed'
         exit 1
     fi
 else
-    echo 'SKIP ui.filter-for-value-click: Node with playwright is not resolvable (set NODE_PATH=...); the click request is pinned by fixture capture ee4072e and covered by d.attribute-direct-fixtures and g.attribute-grafana-filter-for-value'
+    echo 'SKIP ui.filter-for-value-click: Node with playwright is not resolvable (set NODE_PATH=...); the click request including its 500ms histogram is pinned by fixture capture ee4072e and covered by d.attribute-direct-fixtures and g.attribute-grafana-filter-for-value'
 fi
 
 echo ">> verify complete"
