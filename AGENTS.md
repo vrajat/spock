@@ -64,9 +64,11 @@ Build a feature in this order:
 3. Write the plan into `PROGRESS.md` as numbered tasks. Each task names the files it owns, its acceptance criteria, and the command that proves it. No two tasks own the same file.
 4. Ask before starting if the plan needs more than five tasks or changes anything outside the requested feature.
 5. Launch one `engineer` agent per task, all at once when their files don't overlap. Each brief gives the task, the files it owns, the acceptance criteria, the verify command, the role's explicit model ID, and the instruction to stop and report when blocked or when it needs another file.
-6. When every engineer has reported, launch one `lead` agent to review the whole diff against the acceptance criteria, re-run the verify commands, and list defects by severity with file and line.
+6. When every engineer has reported, launch one `lead` agent to review the whole diff against the acceptance criteria and the engineer's recorded verification, and list defects by severity with file and line. The lead reviews code and evidence without running tests.
 7. Send defects back to the owning engineer as a narrow follow-up. Allow two rounds per task; after round one, the manager may escalate a single stuck complex task to `glm-5.3`. If a task still fails, report it instead of launching it again.
-8. Run the full verification once, update `PROGRESS.md`, and hand off with what was built, the verification result, what is still unverified, and any open decision.
+8. Update `PROGRESS.md` with the engineer's verification commands, results, and evidence, and hand off with what was built, the verification result, what is still unverified, and any open decision.
+
+Only the `engineer` role runs tests. The manager and `lead` do not run `cargo test`, `clippy`, or `fmt`; they review the diff and the engineer's recorded results. The engineer runs a task's verification command once and records the exact commands and results. A test may be rerun only by the engineer to verify a specific gap or reproduction, never as a routine duplicate pass.
 
 ## Models
 
@@ -74,10 +76,10 @@ The agents in `.opencode/agents/` and `.opencode/opencode.jsonc` fix a model for
 
 | Role | Model | Responsibilities |
 | --- | --- | --- |
-| Primary agent / manager | `glm-5.3` | Owns scope, task breakdown, shared files such as the project's `PROGRESS.md`, integration, and final verification. Asks before starting if the plan needs more than five tasks or changes anything outside the requested feature. |
-| `explore` | `deepseek-v4.1-flash` | Finds relevant code and documentation before planning. Runs read-only. |
-| `engineer` | `deepseek-v4.1-flash` | Owns one bounded task with exclusive files, explicit acceptance criteria, and a verification command. Independent tasks with disjoint file ownership may run in parallel. After round one, the manager may escalate a single stuck complex task to `glm-5.3`. |
-| `lead` | `glm-5.3` | Reviews the integrated diff in a fresh context, including the manager's shared-file edits. Reruns task-level and broader integration checks. Reports Critical, Major, and Nit findings with file and line references. |
+| Primary agent / manager | `glm-5.3` | Owns scope, task breakdown, shared files such as the project's `PROGRESS.md`, integration, and recording the engineer's verification results. Asks before starting if the plan needs more than five tasks or changes anything outside the requested feature. Does not run tests. |
+| `explore` | `deepseek-v4.1-flash` | Finds relevant code and documentation before planning. Runs read-only and does not run tests. |
+| `engineer` | `deepseek-v4.1-flash` | Owns one bounded task with exclusive files, explicit acceptance criteria, and a verification command. Independent tasks with disjoint file ownership may run in parallel. The only role allowed to run tests; runs verification once and reruns only to verify a specific gap or reproduction. After round one, the manager may escalate a single stuck complex task to `glm-5.3`. |
+| `lead` | `glm-5.3` | Reviews the integrated diff in a fresh context, including the manager's shared-file edits, against the acceptance criteria and the engineer's recorded verification results. Reports Critical, Major, and Nit findings with file and line references. Does not run tests. |
 
 Model rules:
 

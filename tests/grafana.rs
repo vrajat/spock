@@ -1789,3 +1789,59 @@ async fn cat_indices_marks_a_cached_index_unavailable_after_a_refresh_error() {
         ])
     );
 }
+
+/// Issue #31: Grafana's `bool.filter` `query_string` surface returns the expected ids for
+/// positive/negative combinations over a three-document fixture with no timestamp contract.
+#[tokio::test]
+async fn negative_query_string_clauses_return_expected_ids() {
+    const INDEX: &str = "negation";
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(INDEX).unwrap();
+    create_index(&index, None).await;
+    let mut lines = String::new();
+    for (id, title, body) in [
+        ("1", "api", "error timeout"),
+        ("2", "api", "error refused"),
+        ("3", "web", "ok"),
+    ] {
+        let action = json!({"index": {"_index": INDEX, "_id": id}});
+        let source = json!({"id": id, "title": title, "body": body});
+        lines.push_str(&format!("{action}\n{source}\n"));
+    }
+    load_bulk(&index, batch_dir.path(), "negation.ndjson", &lines, 1).await;
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+    let cases: [(&str, &[&str]); 10] = [
+        ("error AND NOT timeout", &["2"]),
+        ("error AND (NOT timeout)", &["2"]),
+        ("NOT timeout AND error", &["2"]),
+        ("* AND NOT timeout", &["2", "3"]),
+        ("error NOT timeout", &["2"]),
+        ("error -timeout", &["2"]),
+        ("error AND -timeout", &["2"]),
+        ("NOT timeout", &["2", "3"]),
+        // OR-side bottom-up repair: all-negative arms match all-minus-excluded, and the
+        // parent union stays two-armed.
+        ("error OR NOT timeout", &["1", "2", "3"]),
+        ("NOT timeout OR NOT error", &["2", "3"]),
+    ];
+    for (q, want) in cases {
+        let body = json!({
+            "query": {"bool": {"filter": [
+                {"query_string": {"analyze_wildcard": true, "query": q}}
+            ]}},
+            "size": 10
+        });
+        let v = server.search(INDEX, body).await;
+        let mut ids = hit_ids(&v);
+        ids.sort();
+        let want: Vec<String> = want.iter().map(|id| id.to_string()).collect();
+        assert_eq!(ids, want, "query {q:?}: {v}");
+        assert_eq!(
+            v["hits"]["total"]["value"].as_u64().unwrap() as usize,
+            want.len(),
+            "query {q:?}: total"
+        );
+    }
+}

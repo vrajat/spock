@@ -41,6 +41,13 @@ Boost scores must be finite and non-negative. Field names name a schema field (`
 `field:*` is an exists query in Tantivy and requires a fast field. None of the spock schema
 fields is fast, so it is rejected with `Error::Unsupported`.
 
+An all-negative clause (a leading `NOT` or `-` with no positive sibling, including one nested
+under `AND` or `OR` such as `error AND NOT timeout`, and a pure `NOT timeout`) matches every
+document except those the excluded clauses match. Spock repairs such a clause with a match-all
+arm, the same repair Tantivy applies leniently; the arm scores 1.0, so a positive conjunction's
+score includes it. A clause with a positive sibling (`error NOT timeout`, `error -timeout`) is
+unchanged.
+
 ## Query-time synonyms
 
 When the snapshot's `spock.synonyms` dictionary is not empty, plain text literals and phrases

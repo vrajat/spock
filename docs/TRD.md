@@ -295,7 +295,7 @@ A fresh process's cold start is therefore 5 open rounds + 3 query rounds = 8 rou
 3. Sync `search` with `TopDocs` on `spawn_blocking`, served from cache; a read no warm-up covered blocks on the runtime handle (tests assert the sync step makes no request).
 4. Round 3: `doc_async` for the top k.
 
-`SnapshotSearcher::query_with` / `search_with` take `ParserOptions` (conjunction default, field boosts, opt-in regex, field fuzziness); `query` / `search` use the defaults. Exists (`field:*`), regex, fuzzy and JSON range queries are rejected with `Error::Unsupported` naming the syntax because their execution paths cannot be warmed under the no-read contract.
+`SnapshotSearcher::query_with` / `search_with` take `ParserOptions` (conjunction default, field boosts, opt-in regex, field fuzziness); `query` / `search` use the defaults. An all-negative clause — a nested `AND NOT`, a leading negation under `OR`, or a pure `NOT` — is repaired with a match-all arm (score 1.0), matching the OpenSearch `bool` must_not-only semantics; a clause with a positive sibling is unchanged. Exists (`field:*`), regex, fuzzy and JSON range queries are rejected with `Error::Unsupported` naming the syntax because their execution paths cannot be warmed under the no-read contract.
 
 The reader counts rounds with `Counters::count_rounds(n, step)`; a step served wholly from cache counts 0 rounds.
 

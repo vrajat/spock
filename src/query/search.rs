@@ -489,6 +489,55 @@ enum SynonymAst {
     Boost(Box<SynonymAst>, Score),
 }
 
+/// Whether a grammar clause has no positive leaf: every child is an explicit `MustNot`
+/// or is itself an all-negative non-empty clause (boosts preserve the property).
+fn grammar_ast_all_negative(node: &UserInputAst) -> bool {
+    match node {
+        UserInputAst::Leaf(_) => false,
+        UserInputAst::Boost(child, _) => grammar_ast_all_negative(child),
+        UserInputAst::Clause(children) => {
+            !children.is_empty()
+                && children.iter().all(|(occur, child)| {
+                    *occur == Some(Occur::MustNot) || grammar_ast_all_negative(child)
+                })
+        }
+    }
+}
+
+/// Rewrites the grammar AST bottom-up so every non-empty all-negative clause also contains
+/// `Should *`. Tantivy's parser only repairs an all-negative query at the top level, so a
+/// nested `NOT` (for example `error AND NOT timeout`) would otherwise build a must-not-only
+/// `BooleanQuery` that matches nothing. The appended `*` keeps the clause's match set as
+/// "everything except the negated terms" and leaves positive clauses untouched.
+fn normalize_query_ast(node: UserInputAst) -> UserInputAst {
+    match node {
+        UserInputAst::Leaf(_) => node,
+        UserInputAst::Boost(child, boost) => {
+            UserInputAst::Boost(Box::new(normalize_query_ast(*child)), boost)
+        }
+        UserInputAst::Clause(children) => {
+            let mut children: Vec<(Option<Occur>, UserInputAst)> = children
+                .into_iter()
+                .map(|(occur, child)| (occur, normalize_query_ast(child)))
+                .collect();
+            // Children are normalized first on purpose: a repaired child is no longer
+            // all-negative, so a parent OR union such as `NOT a OR NOT b` stays a two-arm
+            // union rather than gaining a match-all child that would match every document.
+            let all_negative = !children.is_empty()
+                && children.iter().all(|(occur, child)| {
+                    *occur == Some(Occur::MustNot) || grammar_ast_all_negative(child)
+                });
+            if all_negative {
+                children.push((
+                    Some(Occur::Should),
+                    UserInputAst::Leaf(Box::new(UserInputLeaf::All)),
+                ));
+            }
+            UserInputAst::Clause(children)
+        }
+    }
+}
+
 fn ast_all_negative(node: &SynonymAst) -> bool {
     match node {
         SynonymAst::Leaf(_) => false,
@@ -681,7 +730,6 @@ impl SnapshotSearcher {
         }
         let mut ranges = vec![];
         let parser = self.query_parser(options)?;
-        let parsed = parser.parse_query(q);
         // Inspect the AST even when `parse_query` failed: a phrase-prefix over a JSON field
         // is rejected by `parse_query` with a tokenizer error, and an unquoted wildcard
         // succeeds there, but both should surface as the clearer errors below.
@@ -689,12 +737,33 @@ impl SnapshotSearcher {
         if let Some(ast) = &ast {
             self.collect_warm_ranges(ast, options, &mut ranges)?;
         }
-        let parsed = parsed.map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
         let query = match ast {
-            Some(ast) if self.ast_expands(&ast, options)? => {
-                self.build_synonym_query(q, ast, &parser, options)?
+            Some(ast) => {
+                let normalized = normalize_query_ast(ast.clone());
+                if normalized != ast {
+                    // The normalized grammar tree is handed to both query builders so a
+                    // nested all-negative clause (e.g. `AND NOT x`) becomes non-negative.
+                    if self.ast_expands(&normalized, options)? {
+                        self.build_synonym_query(q, normalized, &parser, options)?
+                    } else {
+                        parser
+                            .build_query_from_user_input_ast(normalized)
+                            .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?
+                    }
+                } else {
+                    let parsed = parser
+                        .parse_query(q)
+                        .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?;
+                    if self.ast_expands(&ast, options)? {
+                        self.build_synonym_query(q, ast, &parser, options)?
+                    } else {
+                        parsed
+                    }
+                }
             }
-            _ => parsed,
+            None => parser
+                .parse_query(q)
+                .map_err(|e| Error::Invalid(format!("query {q:?}: {e}")))?,
         };
         Ok((query, ranges))
     }

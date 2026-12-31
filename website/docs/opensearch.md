@@ -123,6 +123,11 @@ Get Version detects the OpenSearch flavor and reads the Spock version
 | `exists`, `regexp`, `wildcard` | Parse, but always return 501 `unsupported_operation_exception` (see below) |
 | `fuzzy` | Not part of the subset: returns 400 `parsing_exception` as an unknown query; use `fuzziness` on `match`/`multi_match` for the explicit fuzzy unsupported error |
 
+In `query_string`, an all-negative clause (`error AND NOT timeout`, a leading negation under
+`OR`, or pure `NOT timeout`) matches every document except the excluded matches by adding a
+match-all arm that scores 1.0; a clause with a positive sibling (`error NOT timeout`,
+`error -timeout`) keeps its normal score.
+
 `match` and `multi_match` accept `fuzziness` and its related fuzzy options only to reject them with 501; see the errors below.
 
 `bool` details:

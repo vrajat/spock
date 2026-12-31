@@ -23,6 +23,7 @@ use tantivy::directory::RamDirectory;
 use tantivy::query::QueryParser;
 use tantivy::schema::Value as _;
 use tantivy::{Index, TantivyDocument, Term};
+use tempfile::TempDir;
 
 fn counts(store: &Store) -> Counts {
     store.counters().snapshot()
@@ -106,11 +107,9 @@ impl ParserReference {
     }
 }
 
-/// Runs `q` on a fresh cold reader, checks that `collect` makes no store request and that
-/// count, hits and scores match `reference`.
-async fn check_cold(
+/// Runs `q` on a fresh cold reader and checks that `collect` makes no store request.
+async fn search_cold(
     index: &spock::catalog::IndexRef,
-    reference: &ParserReference,
     q: &str,
     k: usize,
     options: &ParserOptions,
@@ -147,6 +146,19 @@ async fn check_cold(
         .hits(collected)
         .await
         .unwrap_or_else(|e| panic!("{what} ({q}): hits: {e}"));
+    (result, warm, sync)
+}
+
+/// [`search_cold`] plus the agreement of count, hits and scores with Tantivy's reference.
+async fn check_cold(
+    index: &spock::catalog::IndexRef,
+    reference: &ParserReference,
+    q: &str,
+    k: usize,
+    options: &ParserOptions,
+    what: &str,
+) -> (SearchResult, Counts, Counts) {
+    let (result, warm, sync) = search_cold(index, q, k, options, what).await;
     let (want, want_total) = reference.search(q, 1_000, options);
     assert_eq!(result.total as usize, want_total, "{what} ({q}): total");
     assert_same_ranking(&scored(&result), &want, k, q);
@@ -176,7 +188,7 @@ async fn every_supported_family_matches_reference_on_cold_storage() {
         "w1 -w2",
         "+w1 -w2",
         "w1 AND (w2 OR w3)",
-        "(w5 OR -w1) AND title:w2",
+        "(w5 OR w1) AND title:w2",
         "title:(w1 OR w2) AND -body:w5",
         // Term and field boosts.
         "title:w1^2 OR body:w1",
@@ -354,7 +366,6 @@ async fn phrase_prefix_expands_and_reads_positions_in_both_segments() {
     // Nested phrase-prefix with boolean combinations and a term set.
     for q in [
         "(body:\"running sh\"* OR body:\"walking shoes\") AND title:alpha",
-        "body:\"running sh\"* AND NOT body:shuttle",
         "(body:\"running sh\"* OR body:\"walking shoes\") AND title:IN [alpha beta]",
         "body:\"running sh\"* OR title:\"alpha be\"*",
     ] {
@@ -369,6 +380,16 @@ async fn phrase_prefix_expands_and_reads_positions_in_both_segments() {
         .await;
         println!("{q}: warm {}", describe(&warm));
     }
+
+    // `AND NOT` inside a phrase-prefix query is not compared against Tantivy's reference
+    // parser, which builds a must-not-only nested BooleanQuery that matches nothing.
+    let q = "body:\"running sh\"* AND NOT body:shuttle";
+    let (result, warm, _) = search_cold(&f.index, q, 10, &options, "nested negative").await;
+    println!("{q}: warm {}", describe(&warm));
+    let mut ids: Vec<_> = result.hits.iter().map(|h| h.id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, ["a-0", "b-0", "b-2"]);
+    assert_eq!(result.total, 3);
 }
 
 /// A prefix with more terms than the 50-expansion cap and a broad range: counts, hits and
@@ -664,4 +685,90 @@ async fn cli_query_exposes_parser_options() {
     let bad = cli.output("idx", &["query", "title:w1", "--fuzzy", "title=1,wat"]);
     assert_eq!(exit_code(&bad), 1);
     assert!(stderr(&bad).contains("unknown flag"), "{}", stderr(&bad));
+}
+
+/// The three-document fixture for issue #31: ids 1 and 2 match `error`, only id 2 matches
+/// `error` without `timeout`, and only id 3 has neither term.
+const NEGATION_CASES: [(&str, &[&str]); 10] = [
+    ("error AND NOT timeout", &["2"]),
+    ("error AND (NOT timeout)", &["2"]),
+    ("NOT timeout AND error", &["2"]),
+    ("* AND NOT timeout", &["2", "3"]),
+    ("error NOT timeout", &["2"]),
+    ("error -timeout", &["2"]),
+    ("error AND -timeout", &["2"]),
+    ("NOT timeout", &["2", "3"]),
+    // OR-side repair: each all-negative arm becomes match-all-minus-excluded, and a parent
+    // all-negative check runs on the repaired children so the union stays two-armed.
+    ("error OR NOT timeout", &["1", "2", "3"]),
+    ("NOT timeout OR NOT error", &["2", "3"]),
+];
+
+fn sort_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut ids: Vec<&str> = ids.into_iter().collect();
+    ids.sort();
+    ids
+}
+
+/// CLI regression for issue #31: `NOT` and `-` clauses, nested under `AND` or alone, return
+/// the right ids both through the native query surface and without a 400 for pure `NOT`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_negative_clauses_return_expected_ids() {
+    let cli = Cli::new();
+    cli.ok("idx", &["create"]);
+    let dir = TempDir::new().unwrap();
+    let batch = dir.path().join("negation.jsonl");
+    std::fs::write(
+        &batch,
+        concat!(
+            r#"{"op":"upsert","id":"1","title":"api","body":"error timeout"}"#,
+            "\n",
+            r#"{"op":"upsert","id":"2","title":"api","body":"error refused"}"#,
+            "\n",
+            r#"{"op":"upsert","id":"3","title":"web","body":"ok"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let report = cli.load("idx", &batch, 1);
+    assert_eq!(report["upserts"], 3);
+
+    for (q, want) in NEGATION_CASES {
+        let result = cli.json("idx", &["query", q]);
+        let hits = result["hits"].as_array().unwrap();
+        let ids = sort_ids(hits.iter().map(|h| h["id"].as_str().unwrap()));
+        assert_eq!(ids, want, "CLI query {q:?}: {result}");
+        assert_eq!(
+            result["total"].as_u64().unwrap() as usize,
+            want.len(),
+            "CLI query {q:?}: total"
+        );
+    }
+}
+
+/// The same queries on a cold library reader: the sync collect step reads no storage
+/// and the matching ids are the expected ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn negative_clauses_return_expected_ids_on_cold_storage() {
+    let f = Fixture::build_with(
+        &[3],
+        None,
+        &spock::format::analysis::AnalyzerConfig::legacy(),
+        |_, _| {
+            vec![
+                doc_with("1", "api", "error timeout", "g"),
+                doc_with("2", "api", "error refused", "g"),
+                doc_with("3", "web", "ok", "g"),
+            ]
+        },
+    )
+    .await;
+    let options = ParserOptions::default();
+    for (q, want) in NEGATION_CASES {
+        let (result, warm, _) = search_cold(&f.index, q, 10, &options, "negative clause").await;
+        println!("{q}: warm {}", describe(&warm));
+        let ids = sort_ids(result.hits.iter().map(|h| h.id.as_str()));
+        assert_eq!(ids, want, "cold query {q:?}");
+        assert_eq!(result.total as usize, want.len(), "cold query {q:?}: total");
+    }
 }

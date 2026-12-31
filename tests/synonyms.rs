@@ -1597,3 +1597,56 @@ async fn exact_one_token_clauses_are_not_expanded() {
     assert_eq!(ids_dsl(&matched), ["rs", "sn", "snl"]);
     let _ = reference;
 }
+
+// ---------------------------------------------------------------------------------------
+// Negation combined with synonym expansion
+
+/// Issue #31 follow-up: a synonym-expanded literal under `NOT` (nested under `AND` and as a
+/// pure negative query) reaches the synonym AST builder with the normalized non-negative
+/// clause, through both the native query surface and OpenSearch `query_string`.
+#[tokio::test(flavor = "multi_thread")]
+async fn negation_with_synonym_expansion_native_and_query_string() {
+    let cfg = AnalyzerConfig::new("en_stem", "en_stem");
+    let syn = SynonymConfig::new().with_rule("sneakers", ["running shoes"]);
+    // a and b match `sneakers` through the synonym ("running shoes"); a also has `fast`,
+    // so `sneakers AND NOT fast` keeps b. c has no sneakers match (even though it has
+    // `fast`), so pure `NOT sneakers` keeps c.
+    let f = build_fixture(&cfg, &syn, &[3], None, |_, _| {
+        vec![
+            doc_body("a", "running shoes fast"),
+            doc_body("b", "running shoes slow"),
+            doc_body("c", "walking boots fast"),
+        ]
+    })
+    .await;
+    let cases: [(&str, &[&str]); 2] = [("sneakers AND NOT fast", &["b"]), ("NOT sneakers", &["c"])];
+    for (q, want) in cases {
+        let reader = Reader::open(&f.index, ReaderConfig::default())
+            .await
+            .unwrap();
+        let view = reader.view();
+        let searcher = view.searcher().unwrap();
+        let native = searcher
+            .search(&spock::query::search::SearchRequest::new(q, 100))
+            .await
+            .unwrap_or_else(|e| panic!("native ({q}): {e}"));
+        assert_eq!(native.total as usize, want.len(), "native ({q}): total");
+        assert_eq!(ids_result(&native), want, "native ({q})");
+
+        let request = Request::parse(&json!({
+            "query": {"query_string": {"query": q, "analyze_wildcard": true}},
+            "size": 100
+        }))
+        .unwrap_or_else(|e| panic!("query_string ({q}): parse: {e}"));
+        let resp = view
+            .search_dsl(&request)
+            .await
+            .unwrap_or_else(|e| panic!("query_string ({q}): {e}"));
+        assert_eq!(
+            resp.hits.total.value as usize,
+            want.len(),
+            "query_string ({q}): total"
+        );
+        assert_eq!(ids_dsl(&resp), want, "query_string ({q})");
+    }
+}
