@@ -5,7 +5,7 @@ An update to B arrives at 10:01. A new document C arrives at 10:06. A writer tha
 The boundary matters even if very little changes. An update just after the 10:05 cutoff waits almost five minutes for the next batch. Publishing it on its own gets it into search sooner, but can leave readers with another small segment to search. The Spock benchmark below shows the cost of searching more segments when the documents stay the same. [Benchmark results](https://spock.vrajat.com/cost/#more-segments-more-gets)
 
 <figure>
-  <img src="assets/ingestion.png" width="720" height="460" alt="Mean S3 GETs per cold query including open increase with segment count. At 1, 2, 5 and 10 segments, the means are 16.9, 22.8, 40.1 and 68.9 GETs.">
+  <img src="assets/ingestion.png" width="720" height="440" alt="Mean S3 GETs per cold query including open increase with segment count. At 1, 2, 5 and 10 segments, the means are 16.9, 22.8, 40.1 and 68.9 GETs.">
   <figcaption><strong>Figure 1.</strong> In this Spock benchmark, the writer loaded the same million Wikipedia documents on S3 in 1, 2, 5 and 10 batches. Each layout served 30 cold queries before any merge.</figcaption>
 </figure>
 

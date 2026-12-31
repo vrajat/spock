@@ -3,42 +3,39 @@
 import json
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
-from paper import ASSETS, INK, MUTED, NAVY, PAPER, RULE, font
+from grid import MUTED, RULE, Grid
 
 
 RESULTS = Path(__file__).resolve().parents[2] / "website" / "data" / "w1m-s3.json"
+TOP, BASE, CEILING = 4, 14, 80
 
 
 def draw_requests(layouts):
-    image = Image.new("RGB", (720, 460), PAPER)
-    draw = ImageDraw.Draw(image)
-    left, top, right, bottom = 78, 113, 688, 370
-    ceiling = 80
-    tick_font = font(24)
+    grid = Grid(20, "mean S3 GETs per cold query")
+    grid.text(2, 2, "Includes opening the index")
 
-    draw.text((28, 27), "Mean S3 GETs per cold query", INK, font=font(29, True))
-    draw.text((28, 61), "Includes opening the index", MUTED, font=tick_font)
+    def y_at(gets):
+        return BASE - gets * (BASE - TOP) / CEILING
 
-    for tick in range(0, ceiling + 1, 20):
-        y = bottom - round(tick * (bottom - top) / ceiling)
-        draw.line((left, y, right, y), fill=RULE, width=2)
-        draw.text((left - 12, y), str(tick), MUTED, font=tick_font, anchor="rm")
+    for tick in range(20, CEILING + 1, 20):
+        grid.line(((6, y_at(tick)), (56, y_at(tick))), color=RULE)
+    for tick in range(0, CEILING + 1, 20):
+        grid.text(5, y_at(tick), str(tick), align="r", color=MUTED)
 
-    step = (right - left) / len(layouts)
+    step = 50 / len(layouts)
     for index, layout in enumerate(layouts):
-        x = round(left + (index + 0.5) * step)
+        x = 6.5 + (index + 0.5) * step
         mean = layout["gets_per_query_mean"]
-        y = bottom - round(mean * (bottom - top) / ceiling)
-        draw.rectangle((x - 44, y, x + 44, bottom), fill=NAVY)
-        draw.text((x, y - 8), f"{mean:.1f}", INK, font=font(30, True), anchor="mb")
-        draw.text((x, bottom + 11), str(layout["n"]), INK, font=tick_font, anchor="mt")
+        height = BASE - y_at(mean)
+        grid.fill(x - 4, y_at(mean) + 0.5, 8, height)
+        grid.text(x, y_at(mean) - 0.6, f"{mean:.1f}", align="c", bold=True, plate=True)
+        grid.text(x, BASE + 1.2, str(layout["n"]), align="c")
 
-    draw.text(((left + right) // 2, 419), "Segments before merge", INK, font=tick_font, anchor="mt")
-    return image
+    grid.line(((6, TOP), (6, BASE), (56, BASE)))
+    grid.text(31.5, BASE + 3, "segments before merge", align="c")
+    return grid
 
 
 if __name__ == "__main__":
     layouts = json.loads(RESULTS.read_text())["segments"]
-    draw_requests(layouts).save(ASSETS / "ingestion.png", optimize=True)
+    draw_requests(layouts).save("ingestion")

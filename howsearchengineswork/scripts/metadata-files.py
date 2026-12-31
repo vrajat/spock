@@ -1,126 +1,89 @@
 """Draw the metadata lesson animations and stills."""
 
-from PIL import Image, ImageDraw
-
-from paper import (
-    ASSETS, GRAY_FILL, GREEN, GREEN_FILL, INK, MUTED, NAVY, NAVY_FILL,
-    PAPER, RED, RED_FILL, RULE, WHITE, font, save_animation,
-)
-
-SIZE = (750, 360)
-REGULAR = font(23)
-BOLD = font(23, True)
-TITLE = font(30, True, "serif")
-
-READ_STATE = (NAVY_FILL, NAVY)
-LIVE_STATE = (GREEN_FILL, GREEN)
-DELETED_STATE = (RED_FILL, RED)
-SKIPPED_STATE = (GRAY_FILL, RULE)
-INITIAL_STATE = (WHITE, RULE)
+from grid import Grid, save_animation
 
 
-def frame(title, footer):
-    canvas = Image.new("RGB", SIZE, PAPER)
-    draw = ImageDraw.Draw(canvas)
-    draw.text((28, 20), title, font=TITLE, fill=INK, anchor="lt")
-    draw.line((28, 57, 722, 57), fill=RULE, width=2)
-    draw.line((28, 305, 722, 305), fill=RULE, width=2)
-    draw.text((28, 323), footer, font=REGULAR, fill=INK, anchor="lt")
-    return canvas, draw
+def writer(stage, caption):
+    """0 starts with S1, 1 prepares the new files, 2 publishes them together."""
+    grid = Grid(16, "publish a batch by replacing meta.json")
+    grid.steps(2, ("start", "prepare", "publish"), stage)
+    listed = "S1 + .del, S2" if stage == 2 else "S1"
+    grid.panel(2, 4, 56, (listed,), "current meta.json", state="active")
+
+    pending = "dashed" if stage == 1 else "plain"
+    files = [(2, "segment S1", ("A, old B",), "plain", True)]
+    if stage:
+        hides = "hides old B" if stage == 2 else "marks old B"
+        files += [
+            (21, "S1 .del", (hides,), pending, stage == 2),
+            (40, "segment S2", ("B′, C",), pending, stage == 2),
+        ]
+    for x, title, lines, state, linked in files:
+        grid.panel(x, 9, 18, lines, title, state=state)
+        if linked:
+            grid.arrow((x + 8.5, 7), (x + 8.5, 8.2))
+    grid.caption(caption)
+    return grid
 
 
-def card(draw, rect, label, detail, colors):
-    fill, outline = colors
-    draw.rectangle(rect, fill=fill, outline=outline, width=2)
-    x, y = rect[:2]
-    draw.text((x + 15, y + 13), label, font=BOLD, fill=INK, anchor="lt")
-    if detail:
-        draw.text((x + 15, y + 43), detail, font=REGULAR, fill=MUTED, anchor="lt")
-
-
-def writer(view, footer, prepared=False, published=False):
-    canvas, draw = frame(view, footer)
-    listed = "S1 + delete bitset, S2" if published else "S1"
-    card(draw, (28, 69, 722, 150), "Current meta.json", listed, READ_STATE)
-    card(draw, (28, 173, 248, 269), "Segment S1", "A, old B", INITIAL_STATE)
-    if prepared:
-        color = LIVE_STATE if published else READ_STATE
-        detail = "Old B hidden" if published else "Mark old B"
-        card(draw, (265, 173, 485, 269), "S1 .del", detail, color)
-        card(draw, (502, 173, 722, 269), "Segment S2", "B′, C", color)
-    return canvas
-
-
-def reader(title, footer, colors):
-    canvas, draw = frame(title, footer)
-    draw.text((30, 74), "Segment S1", font=BOLD, fill=INK, anchor="lt")
-    draw.text((383, 74), "Segment S2", font=BOLD, fill=INK, anchor="lt")
-    cards = (
-        ((28, 106, 367, 188), "A", "Nov 20"),
-        ((28, 200, 367, 282), "Old B", "Dec 18"),
-        ((383, 106, 722, 188), "B′", "Dec 20"),
-        ((383, 200, 722, 282), "C", "Dec 3"),
-    )
-    for (rect, label, date), color in zip(cards, colors):
-        card(draw, rect, label, date, color)
-    return canvas
-
-
-def range_check():
-    canvas, draw = frame("Query Dec 19–31", "S1’s date bounds rule it out. S2 returns B′.")
-    draw.text((30, 74), "Segment S1", font=BOLD, fill=INK, anchor="lt")
-    draw.text((383, 74), "Segment S2", font=BOLD, fill=INK, anchor="lt")
-    card(draw, (28, 106, 367, 282), "Nov 20–Dec 18", "Skip date scan", SKIPPED_STATE)
-    card(draw, (383, 106, 722, 188), "B′", "Dec 20", LIVE_STATE)
-    card(draw, (383, 200, 722, 282), "C", "Dec 3", SKIPPED_STATE)
-    return canvas
+def reader(query, caption, states, *, skip_s1=False):
+    grid = Grid(14, f"query {query}")
+    for x, title in ((2, "segment S1"), (31, "segment S2")):
+        grid.box(x, 2, 27, 9, title)
+    cards = ((4, 3, "A", "Nov 20"), (4, 7, "old B", "Dec 18"),
+             (33, 3, "B′", "Dec 20"), (33, 7, "C", "Dec 3"))
+    for (x, y, doc, date), state in zip(cards, states):
+        if skip_s1 and x == 4:
+            continue
+        if state == "hidden":
+            grid.panel(x, y, 23, (f"× {date}, hidden",), doc, state="light")
+        else:
+            grid.panel(x, y, 23, (date,), doc, state=state)
+    if skip_s1:
+        grid.fill(3, 3, 25, 7, "light")
+        grid.text(15.5, 5.5, "Nov 20–Dec 18", align="c", plate=True)
+        grid.text(15.5, 6.5, "× skip date scan", align="c", plate=True)
+    grid.caption(caption)
+    return grid
 
 
 def pruning():
-    canvas, draw = frame("Query Dec 19–31", "Open only S2. Tantivy finds B′.")
-    draw.text((28, 74), "Date bounds from the manifest", font=BOLD, fill=INK, anchor="lt")
-    card(draw, (28, 109, 367, 204), "Segment S1", "Nov 20–Dec 18", SKIPPED_STATE)
-    card(draw, (383, 109, 722, 204), "Segment S2", "Dec 3–Dec 20", READ_STATE)
-    draw.text((43, 224), "Skip", font=BOLD, fill=INK, anchor="lt")
-    draw.text((398, 224), "Open", font=BOLD, fill=INK, anchor="lt")
-    canvas.save(ASSETS / "metadata-pruning.png", optimize=True)
+    grid = Grid(15, "query Dec 19–31")
+    grid.box(2, 2, 56, 4, "date bounds from the manifest")
+    grid.text(16, 3, "S1", align="c", bold=True)
+    grid.text(16, 4, "Nov 20–Dec 18", align="c")
+    grid.text(44, 3, "S2", align="c", bold=True)
+    grid.text(44, 4, "Dec 3–Dec 20", align="c")
+    grid.arrow((43.5, 6), (43.5, 7.2))
+    grid.panel(2, 8, 27, ("× skip",), "segment S1", state="light")
+    grid.panel(31, 8, 27, ("✓ open",), "segment S2", state="active")
+    grid.caption("Open only S2. Tantivy finds B′.")
+    grid.save("metadata-pruning")
 
 
 def main():
-    committed = writer(
-        "Publish the batch", "The segment and delete bitset become visible together.",
-        prepared=True, published=True,
-    )
     save_animation(
         "metadata-files",
         [
-            writer("Start with one segment", "A and B are visible."),
-            writer(
-                "Prepare the changes", "Current readers still see A and B.",
-                prepared=True,
-            ),
-            committed,
+            writer(0, "A and old B are visible."),
+            writer(1, "Current readers still see A and old B."),
+            writer(2, "The segment and delete bitset become visible together."),
         ],
         [2100, 3300, 4800],
-    )
-
-    result = reader(
-        "Query Dec 15–31", "Return B′. The bitset hides the matching old B.",
-        (SKIPPED_STATE, DELETED_STATE, LIVE_STATE, SKIPPED_STATE),
     )
     save_animation(
         "metadata-reader",
         [
-            reader("Query Dec 15–31", "Check both segment readers.", (INITIAL_STATE,) * 4),
-            reader(
-                "Query Dec 15–31", "Two documents match the date filter.",
-                (SKIPPED_STATE, READ_STATE, READ_STATE, SKIPPED_STATE),
-            ),
-            result,
-            range_check(),
+            reader("Dec 15–31", "Check both segment readers.", ("plain",) * 4),
+            reader("Dec 15–31", "Two documents match the date filter.",
+                   ("light", "dark", "dark", "light")),
+            reader("Dec 15–31", "Return B′. The bitset hides the matching old B.",
+                   ("light", "hidden", "active", "light")),
+            reader("Dec 19–31", "S1's date bounds rule it out. S2 returns B′.",
+                   ("light", "light", "active", "light"), skip_s1=True),
         ],
         [2100, 2900, 4500, 4800],
-        still=result,
+        still=2,
     )
     pruning()
 

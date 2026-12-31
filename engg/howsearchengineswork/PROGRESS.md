@@ -4,6 +4,17 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-31 Terminal-style restyle, squash-merged to main from worktree-learn-opendata-theme@79d3825
+
+The site and all 23 figures now follow the look of [OpenData's Log announcement](https://www.opendata.dev/blog/announcing-opendata-log). The rules are in [UI-DESIGN.md](../../howsearchengineswork/UI-DESIGN.md), and AGENTS.md points to it. This supersedes the research paper theme.
+
+- [grid.py](../../howsearchengineswork/scripts/grid.py) replaces `paper.py`. It draws on a 60-column character grid and shows state with fill density. All 20 generators were rewritten on it. [site.css](../../howsearchengineswork/docs/stylesheets/site.css) replaces `paper.css`.
+- JetBrains Mono and Inter are in the repository under the Open Font License, so figures render on macOS and Linux. `make learn-figures` redraws them with a pinned Pillow.
+- A separate review compared each old and new figure. It found a stale Loki alt text, inconsistent fill meanings, and 13 smaller points. All were addressed.
+- `make learn-figures` is byte-identical on a second run, and `make learn-build` reported no issues. Headless Chrome checked all 16 pages at 1440, 390, and 320 px for page overflow, image loading, and declared image size. It also checked the reduced-motion stills and spot-checked dark mode.
+- `segment-postings` is rendered but no lesson uses it. That was already true before this change.
+- Next: the maintainer pushes main.
+
 ## 2026-12-30 Learning-site editorial directive, learn-analyze-query@29db820 + uncommitted
 
 [AGENTS.md](../../AGENTS.md#writing-learning-site-chapters) names [Build a query](../../howsearchengineswork/docs/build-query.md) as the editorial reference and records a review test for future lessons. The reader should be able to explain the worked result and predict what changes when one input or setting changes. Verified that the reference points to the chapter and ran `git diff --check`.

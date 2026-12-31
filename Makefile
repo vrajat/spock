@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check test clippy check docs-build docs-serve docs docs-charts learn-build learn-serve
+.PHONY: fmt fmt-check test clippy check docs-build docs-serve docs docs-charts learn-figures learn-build learn-serve
 
 UV ?= uv
 ZENSICAL ?= zensical
@@ -32,6 +32,9 @@ docs-serve:
 	cd $(SITE) && $(UV) run --with zensical $(ZENSICAL) serve
 
 docs: docs-serve
+
+learn-figures:
+	$(UV) run --no-project --with pillow==13.0.0 python $(LEARN_SITE)/scripts/render-figures.py
 
 learn-build:
 	cd $(LEARN_SITE) && $(UV) run --no-project --with zensical $(ZENSICAL) build --clean

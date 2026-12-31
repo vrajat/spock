@@ -1,9 +1,13 @@
-KaTeX Main webfonts
-https://github.com/KaTeX/KaTeX/tree/main/fonts
+JetBrains Mono and Inter webfonts
 
-Copyright (c) 2009-2010, Design Science, Inc. (<www.mathjax.org>)
-Copyright (c) 2014-2018 Khan Academy (<www.khanacademy.org>),
-with Reserved Font Name KaTeX_Main.
+Copyright 2020 The JetBrains Mono Project Authors
+(https://github.com/JetBrains/JetBrainsMono)
+
+Copyright (c) 2016-2020 The Inter Project Authors
+(https://github.com/rsms/inter)
+
+The WOFF2 files in this directory are Latin subsets. The figure generators use
+the unmodified JetBrains Mono TTF files in howsearchengineswork/scripts/fonts.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 https://openfontlicense.org/

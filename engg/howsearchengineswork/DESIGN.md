@@ -11,7 +11,13 @@ Under Query execution, group an overview and three short lessons as **Analyze an
 
 Use [Spock's capability matrix](../../docs/CAPABILITIES.md) and [native syntax documentation](../../docs/QUERY-SYNTAX.md) for product behavior. Validate the examples with the local CLI fixture. Regenerate the figures, run `make learn-build`, and inspect navigation, text, and figures at desktop and phone widths.
 
-## Research paper theme
+## Terminal-style theme
+
+The site follows the look of [OpenData's Log announcement](https://www.opendata.dev/blog/announcing-opendata-log): a white page, monospace headings, one blue accent, and black-and-white figures drawn on a character grid. [UI-DESIGN.md](../../howsearchengineswork/UI-DESIGN.md) is the spec.
+
+Lesson wording, URLs, anchors, search, and navigation stay as they were. Each figure keeps its facts, and each animation keeps its stages. Accept the theme under the same conditions as the research paper theme below, which it replaces.
+
+## Research paper theme (superseded)
 
 Readers should be able to follow an inverted-index walkthrough with the same visual cues they would find in a computer science proceedings paper. Use LaTeX-like serif typography, a ruled masthead, numbered figure captions, restrained rules around tables, and diagrams that use the same paper and ink palette as the lessons. Keep one reading column at web widths, with site and section navigation available beside it or in a mobile drawer.
 

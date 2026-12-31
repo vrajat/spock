@@ -13,7 +13,7 @@ For the exact phrase `body:"red sneakers"`, the query builder must carry `red` i
 3. **Match each path as a phrase.** A document qualifies when either sequence matches at the required positions.
 
 <figure>
-  <img src="assets/query-analysis.png" width="520" height="428" alt="The phrase red sneakers expands into two paths. One requires red at relative position 0 and sneaker at 1. The other requires red at 0, run at 1, and shoe at 2. The document uses the score of its best matching path.">
+  <img src="assets/query-analysis.png" width="720" height="396" alt="The phrase red sneakers expands into two paths. One requires red at relative position 0 and sneaker at 1. The other requires red at 0, run at 1, and shoe at 2. The document uses the score of its best matching path.">
   <figcaption><strong>Figure 1.</strong> The alternative adds a term and a position to the phrase. Both paths still require adjacent terms.</figcaption>
 </figure>
 

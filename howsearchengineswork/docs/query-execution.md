@@ -18,7 +18,7 @@ Spock passes the query to Tantivy, whose searcher scores and collects hits acros
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/query-execution.png">
-    <img src="assets/query-execution.gif" width="800" height="540" alt="Spock analyzes iceberg OR storage for the body field. Tantivy reads postings, matches A and C in segment 1 and B in segment 2, and collects the highest-scoring references by segment and local document ID. A at 0.759 and B at 0.677 are the global top two. Spock fetches their stored source documents.">
+    <img src="assets/query-execution.gif" width="720" height="352" alt="Spock analyzes iceberg OR storage for the body field. Tantivy reads postings, matches A and C in segment 1 and B in segment 2, and collects the highest-scoring references by segment and local document ID. A at 0.759 and B at 0.677 are the global top two. Spock fetches their stored source documents.">
   </picture>
   <figcaption><strong>Figure 1.</strong> Spock fetches stored source after Tantivy combines the highest-scoring references across segments.</figcaption>
 </figure>

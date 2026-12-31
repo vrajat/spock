@@ -13,7 +13,7 @@ An Iceberg **snapshot** is a committed version of a table. A reader pins one sna
 Tantivy gives each segment several component files. Spock packs them into one Puffin object. Its footer records each blob’s byte offset and length, so the reader can find a component and read just the byte ranges it needs. When opening a segment, Spock makes one suffix GET that returns the footer, segment metadata and hotcache together. That hotcache contains bytes Tantivy needs to open the segment, so opening it takes one object-store request. [Spock’s segment format](https://spock.vrajat.com/how-it-works/layout/#segment-files)
 
 <figure>
-  <img src="assets/segment-layout.png" width="720" height="870" alt="A Puffin segment in byte order. The footer points to the Tantivy component files, segment metadata and hotcache. A single suffix GET covers segment metadata, hotcache and the footer.">
+  <img src="assets/segment-layout.png" width="720" height="572" alt="A Puffin segment in byte order. The footer points to the Tantivy component files, segment metadata and hotcache. A single suffix GET covers segment metadata, hotcache and the footer.">
   <figcaption><strong>Figure 1.</strong> The Puffin footer locates each blob. One suffix GET reads the footer, metadata, and hotcache together.</figcaption>
 </figure>
 
@@ -36,7 +36,7 @@ In Spock, Tantivy reads the dictionary, postings, and positions to find the phra
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/segment-components.png">
-    <img src="assets/segment-components.gif" width="800" height="540" alt="Spock uses the term dictionary, postings, and positions to find the phrase in A. BM25 uses field norms and collection statistics when scoring. Fetching A reads its source by segment-local document ID.">
+    <img src="assets/segment-components.gif" width="720" height="330" alt="Spock uses the term dictionary, postings, and positions to find the phrase in A. BM25 uses field norms and collection statistics when scoring. Fetching A reads its source by segment-local document ID.">
   </picture>
   <figcaption><strong>Figure 2.</strong> A phrase hit uses different segment structures to match, score, and fetch document A.</figcaption>
 </figure>

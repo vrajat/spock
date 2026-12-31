@@ -120,9 +120,9 @@ The Spock public site is under `website/`. The separate learning site is under `
 
 ## Learning site theme and figures
 
-Keep the learning site in the style of computer science proceedings. Use LaTeX-like serif typography for reading and headings, monospace for code and identifiers, restrained rules for tables, and a readable article measure at desktop and mobile widths. Edit the [paper stylesheet](howsearchengineswork/docs/stylesheets/paper.css) within the learning site. Preserve the lesson navigation, search, and heading anchors when changing the theme.
+Follow [howsearchengineswork/UI-DESIGN.md](howsearchengineswork/UI-DESIGN.md) for every change to the learning site's theme or figures. It defines the fonts, color tokens, the 60-column character grid, what each fill and line pattern means, and the figure markup.
 
-- Draw technical figures with the shared paper palette and typography in [paper.py](howsearchengineswork/scripts/paper.py). Use line weight, labels, or symbols alongside color to distinguish states. Keep labels legible when the figure scales down on a phone.
-- Keep the editable generator with its PNG and GIF outputs. Register new generators with [render-figures.py](howsearchengineswork/scripts/render-figures.py). Regenerate the assets from the repository root with `python3 howsearchengineswork/scripts/render-figures.py`. The generators need Pillow and DejaVu fonts under `/usr/share/fonts/truetype/dejavu`.
-- Use `<figure>` with a visible `<figcaption>` numbered in lesson order. Give each image alt text that describes the mechanism or result. For an animated figure, put the GIF and an informative same-size PNG in a `<picture>` and select the PNG with `<source media="(prefers-reduced-motion: reduce)">`.
-- Run `make learn-build` and verify the rendered lesson at desktop and mobile widths, including figure links, captions, and the reduced-motion stills. Start the learning-site preview with `make learn-serve LEARN_PORT=8005`. Set `LEARN_HOST=0.0.0.0` when a LAN preview is needed and use an open port if 8005 is occupied.
+- Edit the theme in [site.css](howsearchengineswork/docs/stylesheets/site.css). Preserve the lesson navigation, search, and heading anchors.
+- Draw figures with the primitives in [grid.py](howsearchengineswork/scripts/grid.py). Keep them black and white, and show state with fill, line pattern, and symbols.
+- Keep the editable generator with its PNG and GIF outputs, and register new generators in [render-figures.py](howsearchengineswork/scripts/render-figures.py). Run `make learn-figures` to redraw them.
+- Run `make learn-build` and verify the rendered lesson at desktop and mobile widths, in light and dark mode, including figure links, captions, and the reduced-motion stills. Start the learning-site preview with `make learn-serve LEARN_PORT=8005`. Set `LEARN_HOST=0.0.0.0` when a LAN preview is needed and use an open port if 8005 is occupied.

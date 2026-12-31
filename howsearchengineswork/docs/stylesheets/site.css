@@ -1,0 +1,393 @@
+/* Learning-site theme. ../../UI-DESIGN.md records the tokens and rules. */
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/JetBrainsMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("../assets/fonts/JetBrainsMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url("../assets/fonts/Inter-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url("../assets/fonts/Inter-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url("../assets/fonts/Inter-SemiBold.woff2") format("woff2");
+  font-weight: 600 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url("../assets/fonts/Inter-SemiBoldItalic.woff2") format("woff2");
+  font-weight: 600 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+:root {
+  --site-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --site-sans: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+/* Zensical sets its font variables on body, so override them there. */
+body {
+  --md-text-font-family: var(--site-sans);
+  --md-code-font-family: var(--site-mono);
+}
+
+[data-md-color-scheme="default"] {
+  --site-ink: #111;
+  --site-heading: #0f172a;
+  --site-label: #555;
+  --site-rule: #e2e8f0;
+  --site-strong-rule: #cbd5e1;
+  --site-accent: #4971ab;
+  --site-figure-bg: #fff;
+  --site-figure-filter: none;
+  --md-default-bg-color: #fff;
+  --md-default-fg-color: #314158;
+  --md-default-fg-color--light: #62748e;
+  --md-default-fg-color--lighter: #cbd5e1;
+  --md-default-fg-color--lightest: #f1f5f9;
+  --md-primary-fg-color: #fff;
+  --md-primary-bg-color: #1a1a1a;
+  --md-accent-fg-color: var(--site-accent);
+  --md-accent-fg-color--transparent: #4971ab14;
+  --md-code-fg-color: #1d293d;
+  --md-code-bg-color: #f1f5f9;
+}
+
+/* Figures are ink on white. Dark mode inverts them onto the page color. */
+[data-md-color-scheme="slate"] {
+  --site-ink: #ededed;
+  --site-heading: #f1f5f9;
+  --site-label: #a3a3a3;
+  --site-rule: #2c2f36;
+  --site-strong-rule: #475569;
+  --site-accent: #8fb0e0;
+  --site-figure-bg: #121212;
+  --site-figure-filter: invert(.93);
+  --md-default-bg-color: #121212;
+  --md-default-fg-color: #cbd5e1;
+  --md-default-fg-color--light: #94a3b8;
+  --md-default-fg-color--lighter: #475569;
+  --md-default-fg-color--lightest: #1e2229;
+  --md-primary-fg-color: #121212;
+  --md-primary-bg-color: #ededed;
+  --md-accent-fg-color: var(--site-accent);
+  --md-accent-fg-color--transparent: #8fb0e01f;
+  --md-code-fg-color: #e2e8f0;
+  --md-code-bg-color: #1e2229;
+}
+
+/* Header, navigation, and footer keep Zensical's layout and controls. */
+.md-header {
+  color: var(--site-ink);
+  background: color-mix(in srgb, var(--md-default-bg-color) 90%, transparent);
+  border-block-end: 1px solid var(--site-rule);
+  box-shadow: none;
+  backdrop-filter: blur(12px);
+}
+
+.md-grid {
+  max-inline-size: 64rem;
+}
+
+.md-header__title,
+.md-nav,
+.md-search,
+.md-source,
+.md-footer {
+  font-family: var(--site-mono);
+}
+
+.md-header__title {
+  font-size: .8rem;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+
+.md-search .md-search__button {
+  background: var(--md-default-bg-color);
+  border: 1px solid var(--site-rule);
+  border-radius: 0;
+}
+
+.md-search .md-search__button:hover,
+.md-search .md-search__button:focus {
+  background: var(--md-default-fg-color--lightest);
+}
+
+.md-nav {
+  font-size: .62rem;
+}
+
+.md-nav__item .md-nav__link {
+  line-height: 1.45;
+  border-radius: 0;
+}
+
+.md-nav__item .md-nav__link--active {
+  color: var(--site-accent);
+  font-weight: 700;
+}
+
+.md-nav--primary .md-nav__item .md-nav__link--active {
+  background: transparent;
+  box-shadow: inset 2px 0 var(--site-accent);
+}
+
+.md-nav--secondary .md-nav__title,
+.md-nav--primary > .md-nav__list > .md-nav__item--section > .md-nav__link {
+  color: var(--site-accent);
+  font-size: .56rem;
+  font-weight: 700;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+.md-footer {
+  --md-footer-bg-color: var(--md-default-bg-color);
+  --md-footer-bg-color--dark: var(--md-default-bg-color);
+  --md-footer-fg-color: var(--site-ink);
+  --md-footer-fg-color--light: var(--md-default-fg-color--light);
+  --md-footer-fg-color--lighter: var(--md-default-fg-color--light);
+  border-block-start: 1px solid var(--site-rule);
+}
+
+/* One 620 px reading column. Headings are mono, body text is sans. */
+.md-main .md-content__inner {
+  --md-typeset-a-color: var(--site-heading);
+  font-family: var(--site-sans);
+  max-inline-size: 33rem;
+  margin-inline: auto;
+  padding: 1.6rem 1rem 2.4rem;
+  font-size: .8rem;
+  line-height: 1.75;
+}
+
+.md-main .md-content__inner::before {
+  display: none;
+}
+
+.md-content__inner :is(h1, h2, h3, h4) {
+  color: var(--site-heading);
+  font-family: var(--site-mono);
+  font-weight: 700;
+  text-wrap: balance;
+}
+
+.md-content__inner h1 {
+  margin-block: 0 1.8rem;
+  padding-block-end: 1.2rem;
+  border-block-end: 1px solid var(--site-rule);
+  font-size: clamp(1.1rem, 4vw, 1.4rem);
+  letter-spacing: -.025rem;
+  line-height: 1.18;
+}
+
+.md-content__inner h2 {
+  margin-block: 2em .6667em;
+  margin-inline-start: -.85rem;
+  padding-inline-start: .7rem;
+  border-inline-start: 3px solid var(--site-accent);
+  font-size: 1.2rem;
+  letter-spacing: -.01em;
+  line-height: 1.3333;
+}
+
+.md-content__inner h3 {
+  margin-block: 1.6em .6em;
+  font-size: 1rem;
+  letter-spacing: -.01em;
+  line-height: 1.6;
+}
+
+.md-content__inner :is(p, ul, ol, dd, td) a:not(.headerlink) {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .22em;
+}
+
+.md-content__inner :is(p, ul, ol, dd, td) a:not(.headerlink):hover {
+  color: var(--site-accent);
+}
+
+.md-content__inner .headerlink {
+  color: var(--site-accent);
+  font-size: .8em;
+}
+
+.md-content__inner :is(code, pre, kbd) {
+  font-family: var(--site-mono);
+}
+
+.md-content__inner code {
+  border-radius: 0;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  font-size: .875em;
+  font-variant-ligatures: none;
+}
+
+.md-content__inner pre {
+  border: 1px solid var(--site-rule);
+}
+
+.md-content__inner pre > code {
+  background: transparent;
+  font-size: .65rem;
+  line-height: 1.5;
+}
+
+.md-content__inner table:not([class]) {
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: .7rem;
+  line-height: 1.43;
+}
+
+.md-content__inner table:not([class]) :is(th, td) {
+  padding: .4rem .6rem;
+  border: 0;
+  border-block-end: 1px solid var(--site-rule);
+  vertical-align: top;
+}
+
+.md-content__inner table:not([class]) th {
+  min-width: 0;
+  border-block-end-color: var(--site-strong-rule);
+  background: transparent;
+  color: var(--site-heading);
+  font-weight: 600;
+}
+
+/* Figures: an ink frame, the grid drawing, then a mono caption under a rule. */
+.md-content__inner figure {
+  width: 100%;
+  max-width: none;
+  margin: 1.8rem 0;
+  border: 1.5px solid var(--site-ink);
+  background: var(--site-figure-bg);
+}
+
+.md-content__inner figure picture {
+  display: block;
+}
+
+.md-content__inner figure img {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: auto;
+  padding: .8rem;
+  filter: var(--site-figure-filter);
+}
+
+.md-content__inner figcaption {
+  max-width: none;
+  margin: 0;
+  padding: .55rem .8rem .65rem;
+  border-block-start: 1.5px solid var(--site-ink);
+  color: var(--md-default-fg-color);
+  font-family: var(--site-mono);
+  font-size: .62rem;
+  font-style: normal;
+  line-height: 1.5;
+  text-align: start;
+}
+
+.md-content__inner figcaption strong {
+  display: block;
+  color: var(--site-label);
+  font-size: .5rem;
+  font-weight: 400;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+}
+
+@media screen and (max-width: 44.984375em) {
+  .md-header__title {
+    min-inline-size: 0;
+    margin-inline: .2rem;
+    font-size: .72rem;
+  }
+
+  .md-header__topic {
+    inset-block: 0;
+    align-items: center;
+    line-height: 1.15;
+    white-space: normal;
+  }
+
+  .md-header__topic .md-ellipsis {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .md-main__inner {
+    margin-block-start: 0;
+  }
+
+  .md-content__inner figure img {
+    padding: .3rem;
+  }
+
+  .md-content__inner figcaption {
+    padding-inline: .5rem;
+  }
+}
+
+@media print {
+  .md-header,
+  .md-sidebar,
+  .md-footer,
+  .md-content__inner .headerlink {
+    display: none;
+  }
+
+  .md-main {
+    --site-ink: #111;
+    --site-heading: #0f172a;
+    --site-rule: #aaa;
+    --site-figure-bg: #fff;
+    --site-figure-filter: none;
+    --md-default-fg-color: #222;
+    --md-code-fg-color: #222;
+    --md-code-bg-color: #f3f3f3;
+    color: var(--md-default-fg-color);
+    color-scheme: light;
+  }
+
+  .md-main .md-content__inner {
+    max-inline-size: none;
+    padding: 0;
+  }
+
+  .md-content__inner figure {
+    break-inside: avoid;
+  }
+}

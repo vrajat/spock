@@ -9,7 +9,7 @@ Search the `checkout` logs for `timeout` on December 20.
 **OpenSearch.** If the writer uses the service name as the routing value, OpenSearch hashes that value to choose a shard. Supply the same routing value at search time and OpenSearch sends the request only to the shards for that value. Each selected shard still runs the date filter and text query. [OpenSearch shard routing](https://docs.opensearch.org/latest/search-plugins/searching-data/search-shard-routing/)
 
 <figure>
-  <img src="assets/partitioning-opensearch.png" width="720" height="290" alt="A navy box labeled routing value: checkout at left points through a small hash box along an arrow to the middle of three stacked shard boxes on the right. The middle shard is green and labeled selected shard, full query runs. The two outer shards are white with red outlines and red crosses, each labeled no request, with no arrows reaching them.">
+  <img src="assets/partitioning-opensearch.png" width="720" height="308" alt="A box labeled routing value: checkout at left points through a small hash box to the middle of three stacked shard boxes on the right. The middle shard is solid black, titled selected shard, with a check mark and the label full query runs. The two outer shards have dashed outlines and crosses, each labeled no request, with no arrows reaching them.">
   <figcaption><strong>Figure 1.</strong> OpenSearch consults the routing value and hashes it to one selected shard, avoiding requests to the other shards.</figcaption>
 </figure>
 
@@ -18,7 +18,7 @@ Search the `checkout` logs for `timeout` on December 20.
 Iceberg reads file bounds from a manifest. Quickwit reads split metadata from its metastore. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning)
 
 <figure>
-  <img src="assets/partitioning-quickwit.png" width="720" height="300" alt="A navy split metadata panel at top lists split A: Dec 19 00:00 to 23:59, split B: Dec 20 00:00 to 23:59, and tags: service, with a muted note underneath reading read before a split opens. Below, split A is a white box with a red cross and the label outside Dec 20, while split B is a green box labeled open + read. An open-headed arrow runs from the metadata panel only to split B.">
+  <img src="assets/partitioning-quickwit.png" width="720" height="352" alt="A split metadata panel at top lists split A: Dec 19 00:00 to 23:59, split B: Dec 20 00:00 to 23:59, and tags: service. Below, split A is lightly dotted with a cross and the label outside Dec 20, while split B is solid black with a check mark and labeled open + read. An arrow runs from the metadata panel only to split B. A note says the searcher reads the metadata before a split opens.">
   <figcaption><strong>Figure 2.</strong> Quickwit consults split metadata before opening a split, avoiding reads of splits whose time range cannot match the query.</figcaption>
 </figure>
 
@@ -27,7 +27,7 @@ Iceberg reads file bounds from a manifest. Quickwit reads split metadata from it
 With Bloom acceleration enabled, Loki can also skip chunks that lack a requested structured-metadata value. [Loki query acceleration](https://grafana.com/docs/loki/latest/query/query_acceleration/)
 
 <figure>
-  <img src="assets/partitioning-loki.png" width="720" height="300" alt="A navy Loki's index panel at left, outside the chunk area, contains one mapping row: service=checkout -> stream. An arrow from the panel points to a separate stream chunks area enclosing three stacked chunk boxes. The top and bottom chunks are green and labeled in window: read; the bottom chunk also carries the note line filter: |= &quot;timeout&quot;. The middle chunk is white with a red cross and labeled outside the window.">
+  <img src="assets/partitioning-loki.png" width="720" height="352" alt="A Loki's index panel at left, outside the chunk area, contains one mapping: service=checkout → stream. An arrow points to a separate stream chunks area enclosing three stacked chunk boxes. The top and bottom chunks are solid black with check marks and labeled in window: read; the bottom chunk also carries the line filter |= &quot;timeout&quot;. The middle chunk is lightly dotted with a cross and labeled outside the window.">
   <figcaption><strong>Figure 3.</strong> Loki consults its label index outside the chunk area to find the checkout stream, avoiding reads of chunks outside the time window.</figcaption>
 </figure>
 
@@ -40,7 +40,7 @@ A date filter uses a different structure. When the date is stored as a fast fiel
 The analogy is the read boundary: an opened Parquet file can use its internal page index to skip pages, while Tantivy uses an exact term lookup to avoid a postings read. [Parquet page index](https://parquet.apache.org/docs/file-format/pageindex/)
 
 <figure>
-  <img src="assets/partitioning-tantivy.png" width="720" height="300" alt="A bold-outlined opened segment container encloses a navy term dictionary box and a green postings box. From the left, an absent term branch arrow enters the segment and ends at the dictionary with a red cross, with the note absent: no postings read. A timeout branch arrow enters the dictionary, and an arrow continues from the dictionary entry to postings, with the note entry points to postings.">
+  <img src="assets/partitioning-tantivy.png" width="720" height="308" alt="An opened segment container encloses a term dictionary box and a solid black postings box. From the left, an absent term arrow enters the dictionary and reaches a cross labeled no entry. A timeout arrow enters the dictionary and reaches a check mark labeled entry found, and an arrow continues from there to postings. A note says that with no entry for the absent term, no postings are read.">
   <figcaption><strong>Figure 4.</strong> Tantivy consults the term dictionary inside the opened segment, avoiding any postings read for an absent term.</figcaption>
 </figure>
 

@@ -9,7 +9,7 @@ Continue the deletes lesson: S1 holds A at local ID 0 and a deleted C at 1 (`[1,
 A merge reads all three with their alive bitsets, drops the deleted documents, renumbers the survivors, and writes one live-only segment M: local ID 0 holds A, local ID 1 holds B′, fully alive with contiguous IDs, no `.del`. Only alive documents enter the doc-ID mapping (`StackedWithDeletes` when any input has deletes); field norms merge first, for alive documents only; postings are filtered by that bitset and remapped.
 
 <figure>
-  <img src="assets/merging.png" width="800" height="600" alt="Segments S1, S2 and S3 merge into one live-only segment. S1 keeps A at local ID 0 and hides C at local ID 1 with alive bits 1 and 0. S2 hides old B with alive bit 0. S3 holds B′ at local ID 0. The merged segment holds live documents only, A at local ID 0 and B′ at 1, with no delete file.">
+  <img src="assets/merging.png" width="720" height="374" alt="Segments S1, S2 and S3 merge into one live-only segment. S1 keeps A at local ID 0 and hides C at local ID 1 with alive bits 1 and 0. S2 hides old B with alive bit 0. S3 holds B′ at local ID 0. The merged segment holds live documents only, A at local ID 0 and B′ at 1, with no delete file.">
   <figcaption><strong>Figure 1.</strong> Merging S1, S2, and S3 writes only A and B′, with contiguous local document IDs.</figcaption>
 </figure>
 
@@ -39,7 +39,7 @@ A small segment arrives every five minutes. Groups hold eight segments, and one 
 A group of eight arrives every forty minutes. One worker with a thirty-minute merge keeps up. A sixty-minute merge falls behind, and at 11:20 the next group is already queued. Even the thirty-minute case leaves one output per group, so keeping the total segment count bounded also takes work at larger levels.
 
 <figure>
-  <img src="assets/background-merger.png" width="720" height="640" alt="Two timelines under five-minute arrivals with eight segments per group and one merge worker. Fast panel: a thirty-minute merge starts at 10:40 and finishes before 11:20, so the free worker starts the second group at 11:20. The segment count, including the largest segment, drops when the replacement publishes. Slow panel: a sixty-minute merge runs from 10:40 past 11:20, so the second group waits eligible and unmerged. The count drops only when that replacement publishes.">
+  <img src="assets/background-merger.png" width="720" height="660" alt="Two timelines under five-minute arrivals with eight segments per group and one merge worker. Fast panel: a thirty-minute merge starts at 10:40 and finishes before 11:20, so the free worker starts the second group at 11:20. The segment count, including the largest segment, drops when the replacement publishes. Slow panel: a sixty-minute merge runs from 10:40 past 11:20, so the second group waits eligible and unmerged. The count drops only when that replacement publishes.">
   <figcaption><strong>Figure 2.</strong> The second group becomes eligible at 11:20. A fast merge finishes before then, so the worker is free to start it. A slow merge is still on the first group. Counts include the largest segment and drop where replacements publish.</figcaption>
 </figure>
 

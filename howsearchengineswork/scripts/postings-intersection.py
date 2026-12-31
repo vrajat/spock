@@ -1,50 +1,43 @@
 """Animate the cursors of a two-term postings intersection."""
 
-from PIL import Image, ImageDraw
+from grid import Grid, save_animation
 
-from paper import (
-    GRAY_FILL, GREEN, GREEN_FILL, INK, MUTED, NAVY, NAVY_FILL, PAPER, RED, RULE, WHITE,
-    font, save_animation,
+
+STAGES = (
+    ("Start at the first ID in both lists.", (0, 0), False),
+    ("A = A, so emit document A.", (0, 0), True),
+    ("Move both cursors forward.", (1, 1), True),
+    ("The iceberg list ends, so C is not checked.", (1, 1), True),
 )
 
 
-CAPTIONS = (
-    "Start at the first ID in both lists.",
-    "A = A → match document A.",
-    "A matches. Move both cursors forward.",
-    "The iceberg list ends. Segment 1 returns A.",
-)
+def postings(grid, y, term, docs, cursor, matched, ended):
+    grid.box(2, y, 40, 6, term)
+    for index, doc in enumerate((*docs, "end")):
+        x = 6 + 11 * index
+        state = "light" if index < cursor else "plain"
+        if index == cursor:
+            state = "light" if ended else "active" if matched else "dark"
+            grid.arrow((x + 3, y + 0.9), (x + 3, y + 1.2))
+        if doc == "end":
+            grid.panel(x, y + 2, 7, ("end",), state="dashed")
+        else:
+            grid.panel(x, y + 2, 7, (doc,), state=state)
 
 
 def render(stage):
-    image = Image.new("RGB", (800, 540), PAPER)
-    draw = ImageDraw.Draw(image)
-    draw.text((38, 31), "SORTED POSTINGS · SEGMENT 1", font=font(17, True), fill=RED)
-    draw.text((38, 58), "AND query: iceberg AND storage", font=font(30, True, "serif"), fill=INK)
-    draw.text((38, 107), "Advance the cursor with the smaller document ID.",
-              font=font(21), fill=MUTED)
-    draw.line((38, 143, 762, 143), fill=RULE, width=2)
-
-    for y, term, docs, color in ((184, "iceberg", "A", NAVY), (288, "storage", "AC", GREEN)):
-        draw.text((38, y - 25), term, font=font(19, True, "mono"), fill=INK)
-        draw.rectangle((38, y, 762, y + 64), fill=GRAY_FILL, outline=RULE, width=1)
-        for x, doc in zip((128, 337), docs):
-            active = (stage < 3 and doc == "A") or (stage == 3 and doc == "C")
-            fill = WHITE
-            if active:
-                fill = GREEN_FILL if stage == 2 else NAVY_FILL
-            draw.rectangle((x, y + 10, x + 72, y + 54), fill=fill, outline=color, width=2)
-            draw.text((x + 36, y + 32), doc, font=font(23, True, "mono"), fill=color, anchor="mm")
-            if active:
-                draw.polygon(((x - 20, y + 24), (x - 20, y + 40), (x - 9, y + 32)), fill=color)
-
-    draw.line((38, 381, 762, 381), fill=RULE, width=2)
-    draw.text((38, 400), CAPTIONS[stage], font=font(23, True, "serif"), fill=GREEN if stage == 2 else INK)
-    draw.text((38, 461), "Segment 2: [B] ∩ [B] → B", font=font(20, True), fill=NAVY)
-    draw.text((762, 464), "Spock · Tantivy", font=font(16), fill=MUTED, anchor="ra")
-    return image
+    caption, (iceberg, storage), emitted = STAGES[stage]
+    grid = Grid(20, "sorted postings · iceberg AND storage")
+    postings(grid, 2, "iceberg · segment 1", "A", iceberg, stage == 1, stage == 3)
+    postings(grid, 9, "storage · segment 1", "AC", storage, stage == 1, stage == 3)
+    grid.panel(45, 6, 13, ("A" if emitted else "",), "result", h=5,
+               state="active" if emitted else "plain")
+    grid.text(2, 15, "Advance the cursor with the smaller document ID.")
+    grid.text(2, 16, "segment 2: [B] ∩ [B] → B")
+    grid.caption(caption)
+    return grid
 
 
 if __name__ == "__main__":
-    frames = [render(stage) for stage in range(len(CAPTIONS))]
-    save_animation("postings-intersection", frames, [1400, 1500, 1700, 2300], disposal=2)
+    save_animation("postings-intersection", [render(i) for i in range(4)],
+                   [1800, 1900, 1900, 2600])

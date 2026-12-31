@@ -9,7 +9,7 @@ One batch adds C and updates B. Tantivy writes B′ and C into a new segment and
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/metadata-files.png">
-    <img src="assets/metadata-files.gif" width="750" height="360" alt="Tantivy starts with segment S1 containing A and B. The writer prepares a .del file for S1 to hide B and writes segment S2 with B′ and C. Replacing meta.json publishes both changes together.">
+    <img src="assets/metadata-files.gif" width="720" height="352" alt="Tantivy starts with segment S1 containing A and B. The writer prepares a .del file for S1 to hide B and writes segment S2 with B′ and C. Replacing meta.json publishes both changes together.">
   </picture>
   <figcaption><strong>Figure 1.</strong> Replacing <code>meta.json</code> publishes the new segment and the companion delete file together.</figcaption>
 </figure>
@@ -27,7 +27,7 @@ Take a filter for December 15–31. Store `event_date` as a [fast field](segment
 <figure>
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="assets/metadata-reader.png">
-    <img src="assets/metadata-reader.gif" width="750" height="360" alt="For December 15–31, both old B on December 18 and B′ on December 20 match the date. S1’s delete bitset hides old B. A and C fall outside the date range, leaving B′. Starting the filter on December 19 rules out S1 from its date bounds.">
+    <img src="assets/metadata-reader.gif" width="720" height="308" alt="For December 15–31, both old B on December 18 and B′ on December 20 match the date. S1’s delete bitset hides old B. A and C fall outside the date range, leaving B′. Starting the filter on December 19 rules out S1 from its date bounds.">
   </picture>
   <figcaption><strong>Figure 2.</strong> The alive bitset excludes old B. A narrower date range lets Tantivy rule out S1.</figcaption>
 </figure>
@@ -42,7 +42,7 @@ Iceberg describes a version of a table with a **snapshot**. The snapshot points 
 - **Pruning before files are opened.** Manifests can record per-file bounds. If a manifest records the date bounds for S1 and S2, a query for December 19–31 can skip opening S1 because its latest date is December 18. [Iceberg scan planning](https://iceberg.apache.org/spec/#scan-planning) The structures a system consults to decide such skips are compared in [Partitioning a search index](partitioning.md).
 
 <figure>
-  <img src="assets/metadata-pruning.png" width="750" height="360" alt="The manifest records that S1 spans November 20 through December 18 and S2 spans December 3 through December 20. For a query starting December 19, the storage system skips S1 and opens only S2. Tantivy finds B′ in S2.">
+  <img src="assets/metadata-pruning.png" width="720" height="330" alt="The manifest records that S1 spans November 20 through December 18 and S2 spans December 3 through December 20. For a query starting December 19, the storage system skips S1 and opens only S2. Tantivy finds B′ in S2.">
   <figcaption><strong>Figure 3.</strong> Manifest bounds let the storage system skip opening S1 for December 19–31.</figcaption>
 </figure>
 

@@ -8,7 +8,7 @@ At 10:35, the index holds one 2 GB segment and seven 50 MB segments. A new segme
 We’ll follow the eighth arrival, compare what other policies would weigh, and see what Spock does with the same inventory.
 
 <figure>
-  <img src="assets/background-merger-inventory.png" width="720" height="560" alt="Three inventory rows. Top, 10:35: one 2 GB segment and seven 50 MB segments. Middle, 10:40 with a fifty-thousand-document arrival: the eight small segments are outlined as the chosen inputs; a check mark labels merging the eight at 400 MB of inputs for two segments and a cross marks the rejected alternative, merging all nine at 2.4 GB for one. Bottom, 10:40 with a ninety-thousand-document arrival: no outline, labels 90K starts a group and below 54K starts another, groups labeled seven of eight and one of eight, and no eligible merge.">
+  <img src="assets/background-merger-inventory.png" width="720" height="594" alt="Three inventory rows. Top, 10:35: one 2 GB segment and seven 50 MB segments. Middle, 10:40 with a fifty-thousand-document arrival: the eight small segments are filled solid black as the chosen inputs; a check mark labels merging the eight at 400 MB of inputs for two segments and a cross marks the rejected alternative, merging all nine at 2.4 GB for one. Bottom, 10:40 with a ninety-thousand-document arrival: nothing is chosen, and the larger arrival is textured; labels 90K starts a group and below 54K starts another, groups labeled seven of eight and one of eight, and no eligible merge.">
   <figcaption><strong>Figure 1.</strong> The same inventory at 10:35, and at 10:40 under a 50K and a 90K eighth arrival. Sizes are illustrative.</figcaption>
 </figure>
 
@@ -37,7 +37,7 @@ Including the 2 GB segment adds 2 GB of input reads and more bytes to write. It 
 - **Time range:** two same-size segments far apart in time pair poorly. One holds January’s documents and one March’s, so a February query skips both. When the reader has file-level date bounds in its metadata, it skips both originals before opening a file. Plain Tantivy reads its date bounds through an already-open segment reader, as [Metadata for large search indexes](metadata.md) explains.
 
 <figure>
-  <img src="assets/background-merger-bounds.png" width="720" height="280" alt="A month axis with a January segment bar and a March segment bar, both skipping a shaded February filter band; below them, a merged January to March segment bar crosses the band and is opened.">
+  <img src="assets/background-merger-bounds.png" width="720" height="352" alt="A month axis with a January segment bar and a March segment bar, both lightly dotted and skipped, on either side of a dashed February filter band; below them, a merged January to March segment bar crosses the band and is opened.">
   <figcaption><strong>Figure 2.</strong> The merged January to March range overlaps February even though it contains no February rows.</figcaption>
 </figure>
 
