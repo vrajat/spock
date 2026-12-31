@@ -60,9 +60,10 @@ analyzer lowercases both fields and does not split camelCase). A prefix must be 
 most 256 UTF-8 bytes, contain no other wildcard/regex/quote/boolean/group/boost characters, and
 analyze to exactly one token per searched field; `analyze_wildcard: false` with a wildcard is a
 400 `illegal_argument_exception`. `PREFIX*`/`body:`/`title:` are the only accepted fields;
-`_id`, `attrs`, the configured timestamp, unknown fields, regex `/.../`, quoted phrases,
-composition with boolean/negation/boost/group syntax, and other wildcard shapes are explicit
-400 `illegal_argument_exception` before any store read. Existing `*` match-all (including its
+`_id`, `attrs`, the configured timestamp, unknown fields, regex `/.../` outside the
+prefix-equivalent regex slice below, quoted phrases, composition with
+boolean/negation/boost/group syntax, and other wildcard shapes are explicit 400
+`illegal_argument_exception` before any store read. Existing `*` match-all (including its
 boolean compositions), quoted phrase-prefixes, ordinary `query_string` syntax, synonyms and
 bare-attribute resolution are unchanged. The classifier inspects the parsed grammar AST leaves rather than raw text, so existing grammar nodes stay on the native path: quoted phrase-prefix nodes anywhere in Boolean/grouped strings (`body:"running sh"* AND NOT body:shuttle`), ordinary quoted phrases containing literal punctuation (`?`, `*`, punctuation), stars inside existing `IN` sets or range bounds (`title:IN [w1 w2*]`, `title:[w* TO w9]`, brace ranges), match-all `*`, and `field:*` all keep their existing behavior and warmed paths. Only unquoted wildcard literal leaves are candidates for this slice; a query mixing an unquoted wildcard with other Boolean clauses or an existing grammar node still follows the bounded wildcard rejection rules.
 
@@ -72,11 +73,42 @@ a 400 `illegal_argument_exception` naming the limit, field and prefix on overflo
 warming any postings or range; accepted requests warm the admitted postings (positions off) in
 the following counted async round. Totals and histogram counts are exact, synchronous
 collection makes zero store reads, and a warm repeat makes zero requests/rounds. There is no
-index-format or analyzer change; regex execution, camelCase subtoken splitting and the
+index-format or analyzer change; general regex execution, camelCase subtoken splitting and the
 `wildcard` query clause remain separate scopes. The native parser/library/CLI behavior in the
 rejected table below is unchanged: an unquoted `run*` is still rejected there. The captured
 Grafana requests and Spock-vs-stock analyzer differences are in
 [`fixtures/grafana/README.md`](../fixtures/grafana/README.md).
+
+## OpenSearch `query_string` prefix-equivalent regex
+
+The first bounded regex slice accepts only a prefix-equivalent regex as the **entire**
+`query_string.query` when `analyze_wildcard: true`: `/LITERAL.*/`, `body:/LITERAL.*/`, or
+`title:/LITERAL.*/`. `LITERAL` is non-empty, at most 256 UTF-8 bytes, satisfies the same
+wildcard prefix rules, and contains no regex metacharacter or `.` (`*`, `+`, `?`, `(`, `)`,
+`[`, `]`, `{`, `}`, `|`, `^`, `$`, `\`, `/`), whitespace, control or query punctuation. Only
+`LITERAL` (not the slashes or `.*`) is analyzed by each searched field's configured analyzer
+and must yield exactly one non-empty token per field; Spock's configured `title`/`body`
+lowercase and do not split camelCase. Default searches `title`+`body`; `body:`/`title:` select
+one field. `analyze_wildcard: false` with this regex form is 400 `illegal_argument_exception`.
+
+This form is semantically identical to `/LITERAL.*/` over full-key anchored term-dictionary
+keys: the resulting term set is the same contiguous half-open prefix range as `LITERAL*`, so it
+reuses the wildcard analysis, `prefix_bounds`, async dictionary enumeration, `MAX_WILDCARD_PREFIX_TERMS
+= 1_000` entry cap across searched fields/segments, explicit 400 overflow before any postings
+warm, counted warm rounds, exact totals/histogram counts, zero synchronous store reads and
+warm-repeat zero requests/rounds. Grammar-AST classification accepts only a single top-level
+`Regex` leaf with `None`/`title`/`body` field and the exact `LITERAL.*` pattern; quoted
+punctuation phrases, quoted phrase-prefixes, `IN`/range-bound stars, match-all `*`/`field:*`,
+ordinary query syntax, synonyms and bare-attribute resolution retain their existing paths.
+
+Everything else regex is explicit 400 `illegal_argument_exception` before any store read:
+`/Http.+/`, character classes, alternation, `.*` in the middle, anchors, flags, escapes,
+composition with Boolean/group/boost/quotes, regex on `_id`/`attrs`/timestamp/unknown fields,
+or `analyze_wildcard: false`. General regex expansion (non-contiguous dictionary matching) is
+follow-up scope; the `regexp`/`wildcard` query clauses remain separate 501 unsupported forms;
+camelCase analysis and field-picker discovery stay separate. On Spock's analyzed corpus the
+captured `/Http.*/` yields the same expected hits/buckets as `Http*` (10 hits `[5,2,3]`;
+`body:` 7 `[2,2,3]`; `title:` 5 `[4,1,0]`), not stock's 8-hit keyword-`title` reference.
 
 ## Supported syntax
 
@@ -156,7 +188,7 @@ a message naming the syntax, before any store read:
 | Form | Why rejected |
 |---|---|
 | `field:*` exists query | Tantivy `ExistsQuery` needs a fast field; spock's fields are not fast |
-| `field:/pattern/` regex | `allow_regexes` is off by default (parse error from Tantivy). When enabled, the query parses into `RegexQuery`, whose term-dictionary automaton expansion cannot be warmed through the public async API; execution is rejected |
+| `field:/pattern/` regex | `allow_regexes` is off by default (parse error from Tantivy). When enabled, the query parses into `RegexQuery`, whose term-dictionary automaton expansion cannot be warmed through the public async API; execution is rejected. Native/CLI regex remains rejected; the OpenSearch `query_string` prefix-equivalent `/LITERAL.*/` slice above is the only supported regex form |
 | Fuzzed field terms (`--fuzzy FIELD=DISTANCE`) | `QueryParser` turns matching literals into `FuzzyTermQuery`; its Levenshtein automaton expansion is not pre-warmable with the public async API, so execution is rejected |
 | Range on `attrs` (JSON) | `RangeQuery` on JSON requires a fast field; `attrs` is not fast |
 | Phrase or phrase-prefix on a JSON field (`attrs.<key>:"a b"`, `attrs.<key>:"a b"*`) | Fail-closed rejection with `Error::Unsupported` before warming: phrase semantics on JSON fields are unsupported — with a splitting tokenizer the phrase would only fail at collection (`Basic` postings, no positions), and the prefix form is a parser error even with today's `raw` tokenizer. A quoted multi-word value previously matched exactly under `raw` (one term); for an exact multi-word attribute lookup use `--filter <key>="a b"` or the DSL `term` clause |

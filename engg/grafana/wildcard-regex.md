@@ -10,7 +10,9 @@ text as a 400 `illegal_argument_exception` from the native parser's
 single-word-wildcard guard, regex as a 400 from the default-disabled regex
 parser). This note pins the captured request/response bytes and the bounded
 trailing-prefix wildcard first slice that reuses the existing async term-range
-warm path; regex and camelCase analysis stay separate.
+warm path, and the #47 prefix-equivalent regex slice (`/LITERAL.*/`) that
+reuses the same plan and warm path; general regex and camelCase analysis stay
+separate.
 
 The product lead approved this first slice on #31 (comment 984) and directed
 rebase/integration after PR #44 (terms aggregation and the
@@ -213,8 +215,10 @@ which stay as today) and happen before any store read:
   `Http* AND error`); quoted phrases (`"Http*"`, `body:"what?"`) and quoted
   phrase prefixes (`"two words"*`; `"Http"*` stays on the native parser path)
   keep their existing unchanged behavior;
-- regex forms `/Http.*/`, `body:/Http.*/` — regex execution stays out of this
-  slice (currently rejected by the default-disabled parser);
+- regex forms `/Http.*/`, `body:/Http.*/` — the #43 first slice rejected regex
+  execution; the #47 prefix-equivalent slice now accepts only the single
+  `/LITERAL.*/` form (see [Prefix-equivalent regex](#prefix-equivalent-regex-47)),
+  while general regex forms stay rejected as 400;
 - wildcard on `_id`, `attrs.<key>`, the configured timestamp or any unknown
   field; `attrs.<key>` remains raw/exact and is not expanded; `field:*` exists
   stays rejected as today;
@@ -291,11 +295,11 @@ introduced. The slice composes with the existing pieces in
 ### Separate scopes
 
 - **Regex (`/Http.*/`):** stock accepts it, and the capture pins its exact
-  request and response, but Spock keeps rejecting it on the `query_string`
-  path in this slice. Regex needs automaton expansion, not prefix bounds, and
-  a separate bounded-enumeration design before it can obey the zero-sync-read
-  and overflow invariants. Do not approximate arbitrary regexes with prefix
-  matching.
+  request and response. The #43 slice rejected all regex on the `query_string`
+  path; the #47 prefix-equivalent slice now accepts the captured
+  `/LITERAL.*/` form through the same prefix bounds and bounded enumeration.
+  General regexes need automaton expansion and a separate bounded design; do
+  not approximate arbitrary regexes with prefix matching.
 - **CamelCase analysis:** no tokenizer or analyzer change is part of this
   slice. Stock's analyzer matches `HttpClient` because the lowercased token
   starts with `http`, and does not match `MyHttpClient` because its token is
@@ -430,10 +434,14 @@ Implemented on `wildcard-regex` after rebasing onto merged main `f8197c3`
     buckets `[2, 2, 3]`.
   - `title:Http*`: 5 hits (includes all three title-only controls); 1m
     buckets `[4, 1, 0]`.
-- **Captured regex:** `/Http.*/` and `body:/Http.*/` stay rejected as 400
-  `illegal_argument_exception` on the `query_string` path, including the
-  captured `wildcard-regex-http-dot-star` request replayed through `_search`
-  and `_msearch`.
+- **Captured regex:** the #43 first slice rejected `/Http.*/` and
+  `body:/Http.*/` as 400 `illegal_argument_exception`; the #47
+  prefix-equivalent slice now accepts `/Http.*/`, `body:/Http.*/` and
+  `title:/Http.*/` with Spock's expected IDs/buckets above, including the
+  captured `wildcard-regex-http-dot-star` request through `_search` and
+  `_msearch`, while general regex forms stay explicit 400. See
+  [Prefix-equivalent regex](#prefix-equivalent-regex-47) and
+  [`regex-design.md`](regex-design.md).
 - **Existing set/range stars preserved:** wildcard characters inside
   `IN [...]` sets or `[...]`/`{...}` range bounds route to the existing parser
   path unchanged: `title:IN [w1 w2*]` matches exact `w2`, and
@@ -609,3 +617,36 @@ Targeted verification logs are under
 Prior full stock-Grafana 26/26 verify and server/lib evidence remain valid for
 unchanged paths; this fix changes only the query_string classifier, its tests
 and this note.
+
+## Prefix-equivalent regex (#47)
+
+The #47 first slice implements the bounded prefix-equivalent regex designed in
+[`regex-design.md`](regex-design.md): OpenSearch `query_string` with
+`analyze_wildcard: true` accepts only a single `/LITERAL.*/` term as the
+entire query (`/LITERAL.*/`, `body:/LITERAL.*/` or `title:/LITERAL.*/`),
+reusing `WildcardPlan`, `PrefixTarget`, `prefix_bounds`, `analyze_prefix_wildcard`,
+`prepare_wildcard_expansion` and `warm_wildcard_postings`. `LITERAL` is
+non-empty, at most 256 UTF-8 bytes, passes `validate_prefix`, rejects regex
+metacharacters (including `.`), and analyzes to exactly one token per searched
+field with case preserved into each field's configured analyzer. General regex
+syntax, patterns, wrong fields, composition, malformed regex and
+`analyze_wildcard: false` return explicit 400 `illegal_argument_exception`
+before any storage read; `regexp` and `wildcard` query clauses remain 501.
+
+On Spock's analyzed `title`/`body` fields the expected outputs match the
+wildcard table above: `/Http.*/` gives 10 hits and buckets `[5, 2, 3]`,
+`body:/Http.*/` 7 hits `[2, 2, 3]`, and `title:/Http.*/` 5 hits `[4, 1, 0]`.
+The captured stock fixture bytes remain the compatibility reference (8 hits,
+`[3, 2, 3]`). The dictionary cap stays `MAX_WILDCARD_PREFIX_TERMS = 1_000`
+(summed across fields/segments; exactly 1,000 accepted, 1,001 rejected in the
+dictionary round before postings), with zero sync collect reads and zero
+warm-repeat requests/rounds.
+
+Implementation/tests/verify status and final logs are recorded in
+[`regex-design.md`](regex-design.md#implementation-status): `tests/opensearch.rs`
+adds four regex tests (captured replay/analyzers/rejections/cap),
+`tests/grafana.rs` replays the captured regex fixture through `_search` and
+`_msearch` and pins explicit 400s, and `engg/grafana/verify/verify.sh` adds
+`d.regex-direct-fixtures` and `g.regex-grafana` (28/28 checks plus the
+Playwright UI check passed). The fixture README regex row and expected Spock
+outputs were updated; fixture JSONs were not changed.

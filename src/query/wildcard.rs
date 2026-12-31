@@ -1,23 +1,25 @@
-//! Bounded trailing-prefix wildcard (`PREFIX*`) support for OpenSearch `query_string`.
+//! Bounded trailing-prefix wildcard (`PREFIX*`) and prefix-equivalent regex (`/LITERAL.*/`)
+//! support for OpenSearch `query_string`.
 //!
-//! The first slice accepts one unquoted trailing-prefix wildcard as the entire
-//! `query_string.query`, only when `analyze_wildcard: true`:
+//! The slice accepts one unquoted trailing-prefix wildcard or one prefix-equivalent regex as
+//! the entire `query_string.query`, only when `analyze_wildcard: true`:
 //!
-//! - `PREFIX*` searches Spock's default text fields `title` and `body`;
-//! - `body:PREFIX*` searches `body`;
-//! - `title:PREFIX*` searches `title`.
+//! - `PREFIX*` / `/LITERAL.*/` search Spock's default text fields `title` and `body`;
+//! - `body:PREFIX*` / `body:/LITERAL.*/` search `body`;
+//! - `title:PREFIX*` / `title:/LITERAL.*/` search `title`.
 //!
-//! The prefix is case-preserving input analyzed by each searched field's configured analyzer
-//! and must analyze to exactly one token per field. Validation and token analysis are pure
-//! in-memory work; no store read happens for rejected forms. The accepted query expands the
-//! exact half-open term range from [`crate::query::search::prefix_bounds`] and is bounded to
-//! [`MAX_WILDCARD_PREFIX_TERMS`] matching term-dictionary entries summed across all searched
+//! The prefix/literal is case-preserving input analyzed by each searched field's configured
+//! analyzer and must analyze to exactly one token per field. Validation and token analysis are
+//! pure in-memory work; no store read happens for rejected forms. The accepted query expands
+//! the exact half-open term range from [`crate::query::search::prefix_bounds`] and is bounded
+//! to [`MAX_WILDCARD_PREFIX_TERMS`] matching term-dictionary entries summed across all searched
 //! fields and segments. The warm phase enumerates the dictionary asynchronously first and
 //! refuses overflow with an OpenSearch-shaped 400 error before any postings are warmed.
 //!
-//! Existing `*` match-all, `field:*` exists, quoted phrase prefixes, regex and all other query
-//! syntax are intentionally left to the existing parser unchanged. Regex forms are rejected
-//! explicitly. No analyzer or index-format changes are made by this module.
+//! Existing `*` match-all, `field:*` exists, quoted phrase prefixes, general regexes and all
+//! other query syntax are intentionally left to the existing parser unchanged. Unsupported
+//! regex forms are rejected explicitly. No analyzer or index-format changes are made by this
+//! module.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -77,11 +79,22 @@ impl fmt::Display for WildcardField {
 /// The result of classifying one `query_string.query` for this slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WildcardQueryOutcome {
-    /// The query is not a wildcard form owned by this module. The existing parser handles it
-    /// unchanged (including `*`, `field:*`, quoted phrase prefixes and ordinary syntax).
+    /// The query is not a wildcard or prefix-equivalent regex form owned by this module. The
+    /// existing parser handles it unchanged (including `*`, `field:*`, quoted phrase prefixes
+    /// and ordinary syntax).
     Unchanged,
-    /// A syntactically accepted single trailing-prefix wildcard clause, before token analysis.
+    /// A syntactically accepted single trailing-prefix wildcard or prefix-equivalent regex
+    /// clause, before token analysis. For a regex the `prefix` field holds the literal without
+    /// the `/.../` delimiters or trailing `.*`.
     Prefix(ParsedPrefixWildcard),
+}
+
+/// Private classification result that tells the parser entry point whether an accepted
+/// `Prefix` came from a regex leaf, so regex-specific analyzer error wording stays private
+/// and does not add a public outcome variant.
+struct ClassifiedQueryString {
+    outcome: WildcardQueryOutcome,
+    regex: bool,
 }
 
 /// A syntactically accepted prefix wildcard before field analysis.
@@ -299,47 +312,78 @@ fn is_forbidden_prefix_char(ch: char) -> bool {
     )
 }
 
-/// Classifies one `query_string.query` for the first-slice wildcard rules by inspecting the
-/// parsed Tantivy grammar leaves rather than matching raw query strings.
+/// Classifies one `query_string.query` for the first-slice wildcard and prefix-equivalent
+/// regex rules by inspecting the parsed Tantivy grammar leaves rather than matching raw query
+/// strings.
 ///
 /// - Existing quoted phrase-prefix literals (`"two words"*`, including inside boolean or
-///   grouped queries), ordinary quoted phrases containing punctuation (`"what?"`, `"Http*"`),
-///   `IN [...]` sets, `[...]`/`{...}` ranges, standalone `*` match-all compositions and
-///   `field:*` exists forms contain no unquoted literal wildcard leaf and route unchanged to
-///   the existing parser and warm path.
+///   grouped queries), ordinary quoted phrases containing punctuation (`"what?"`, `"Http*"`,
+///   `"/Http.*/"`), `IN [...]` sets, `[...]`/`{...}` ranges, standalone `*` match-all
+///   compositions and `field:*` exists forms contain no unquoted wildcard/regex leaf and route
+///   unchanged to the existing parser and warm path.
+/// - A single top-level `Regex` leaf is accepted only as the whole allowed prefix-equivalent
+///   form `/LITERAL.*/`, `body:/LITERAL.*/` or `title:/LITERAL.*/` with `analyze_wildcard:
+///   true`; every other regex leaf, nested/composed regex, unrecognized regex-looking slash
+///   token and malformed regex form is rejected as an OpenSearch-shaped 400
+///   `illegal_argument_exception` before any store read.
 /// - Only unquoted `Literal` leaves containing `*` or `?` are wildcard candidates. A candidate
 ///   is accepted only when the whole query is the single allowed trailing-prefix form
 ///   (`PREFIX*`, `body:PREFIX*` or `title:PREFIX*`) with `analyze_wildcard: true`; every other
-///   candidate (composed unquoted wildcard, invalid shape, unsupported field) and every regex
-///   leaf is rejected as an OpenSearch-shaped 400 `illegal_argument_exception` before any
-///   store read.
+///   candidate (composed unquoted wildcard, invalid shape, unsupported field) is rejected as
+///   an OpenSearch-shaped 400 `illegal_argument_exception` before any store read.
 pub fn classify_query_string(
     query: &str,
     analyze_wildcard: bool,
 ) -> Result<WildcardQueryOutcome, OsError> {
+    classify_query_string_with_kind(query, analyze_wildcard).map(|classified| classified.outcome)
+}
+
+fn classify_query_string_with_kind(
+    query: &str,
+    analyze_wildcard: bool,
+) -> Result<ClassifiedQueryString, OsError> {
+    let unchanged = || ClassifiedQueryString {
+        outcome: WildcardQueryOutcome::Unchanged,
+        regex: false,
+    };
+    let prefix = |parsed: ParsedPrefixWildcard, regex: bool| ClassifiedQueryString {
+        outcome: WildcardQueryOutcome::Prefix(parsed),
+        regex,
+    };
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Ok(WildcardQueryOutcome::Unchanged);
-    }
-    if is_regex_query(trimmed) {
-        return Err(regex_rejection(trimmed));
+        return Ok(unchanged());
     }
     let Ok(ast) = query_grammar::parse_query(trimmed) else {
-        // The existing parser reports malformed syntax; wildcard-bearing text that cannot be
-        // parsed still rejects explicitly before any store read.
+        // Keep an explicit regex rejection for malformed regex-looking slash forms that cannot
+        // be parsed; ordinary slash-bearing literals such as `/api/v1` are not regex-like, and
+        // the existing parser reports other malformed syntax.
+        if has_regex_like_token(trimmed) || is_regex_query(trimmed) {
+            return Err(regex_rejection(trimmed));
+        }
         if trimmed.contains('*') || trimmed.contains('?') {
             return Err(reject_wildcard_query(trimmed));
         }
-        return Ok(WildcardQueryOutcome::Unchanged);
+        return Ok(unchanged());
     };
+    if let UserInputAst::Leaf(leaf) = &ast
+        && let UserInputLeaf::Regex { field, pattern } = leaf.as_ref()
+    {
+        return classify_regex_leaf(trimmed, field.as_deref(), pattern, analyze_wildcard);
+    }
     let mut unquoted_wildcards = 0usize;
     let mut saw_regex = false;
     inspect_grammar_leaves(&ast, &mut unquoted_wildcards, &mut saw_regex);
-    if saw_regex {
+    // A malformed regex-looking slash token that parsed as an ordinary literal
+    // (`/Http.*/i`, `/Http.*`), a nested regex leaf, or a paren/boost/negation composition
+    // around a regex is rejected explicitly rather than reaching the native parser or
+    // storage. Ordinary slash-bearing literals (`body:/api/v1`, `/api/v1`) are not matched
+    // by the regex-like token test and stay on the existing parser path.
+    if saw_regex || has_regex_like_token(trimmed) {
         return Err(regex_rejection(trimmed));
     }
     if unquoted_wildcards == 0 {
-        return Ok(WildcardQueryOutcome::Unchanged);
+        return Ok(unchanged());
     }
     let parsed = parse_prefix_wildcard_clause(trimmed)?;
     if !analyze_wildcard {
@@ -347,7 +391,173 @@ pub fn classify_query_string(
             "query_string wildcard query {trimmed:?} requires analyze_wildcard: true"
         )));
     }
-    Ok(WildcardQueryOutcome::Prefix(parsed))
+    Ok(prefix(parsed, false))
+}
+
+fn classify_regex_leaf(
+    query: &str,
+    ast_field: Option<&str>,
+    pattern: &str,
+    analyze_wildcard: bool,
+) -> Result<ClassifiedQueryString, OsError> {
+    // The grammar AST collapses parentheses and a leading `+` into a bare leaf, so require the
+    // raw trimmed query to be exactly the single slash-delimited term shape as well.
+    let Some((raw_field, raw_pattern)) = parse_regex_raw_shape(query) else {
+        return Err(regex_rejection(query));
+    };
+    if raw_field != ast_field || raw_pattern != pattern {
+        return Err(regex_rejection(query));
+    }
+    let field = match ast_field {
+        None => None,
+        Some("title") => Some(WildcardField::Title),
+        Some("body") => Some(WildcardField::Body),
+        Some(other) => {
+            return Err(OsError::illegal(format!(
+                "query_string regex on field [{other}] is not supported; regex queries only \
+                 search title, body or the default title and body fields"
+            )));
+        }
+    };
+    let literal = regex_prefix_literal(pattern)?;
+    if !analyze_wildcard {
+        return Err(OsError::illegal(format!(
+            "query_string regex query {query:?} requires analyze_wildcard: true"
+        )));
+    }
+    Ok(ClassifiedQueryString {
+        outcome: WildcardQueryOutcome::Prefix(ParsedPrefixWildcard {
+            field,
+            prefix: literal.to_string(),
+        }),
+        regex: true,
+    })
+}
+
+/// Splits the exact top-level `[/LITERAL.*/]`, `[body:/LITERAL.*/]` or
+/// `[title:/LITERAL.*/]` raw shape into optional field and the pattern between slashes.
+/// Whitespace, parentheses, boosts, negation, boolean composition and trailing flags do not
+/// match.
+fn parse_regex_raw_shape(query: &str) -> Option<(Option<&str>, &str)> {
+    let (field, rest) = match split_field_scope(query) {
+        Some((name, rest)) => (Some(name), rest),
+        None => (None, query),
+    };
+    if rest.len() < 2 || !rest.starts_with('/') || !rest.ends_with('/') {
+        return None;
+    }
+    let pattern = &rest[1..rest.len() - 1];
+    if pattern.contains('/') || pattern.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((field, pattern))
+}
+
+fn regex_prefix_literal(pattern: &str) -> Result<&str, OsError> {
+    let Some(literal) = pattern.strip_suffix(".*") else {
+        return Err(OsError::illegal(format!(
+            "query_string regex pattern /{pattern}/ is not supported: only the prefix-equivalent \
+             form /LITERAL.*/ (or body:/LITERAL.*/, title:/LITERAL.*/) is supported; general \
+             regex syntax is out of this slice"
+        )));
+    };
+    if literal.is_empty() {
+        return Err(OsError::illegal(
+            "query_string regex literal must not be empty; a regex is /LITERAL.*/ with a \
+             non-empty literal prefix",
+        ));
+    }
+    if let Err(err) = validate_prefix(literal) {
+        return Err(OsError::illegal(format!(
+            "query_string regex literal {literal:?} is not supported: {}",
+            err.reason
+        )));
+    }
+    for (offset, ch) in literal.char_indices() {
+        if matches!(
+            ch,
+            '.' | '*'
+                | '+'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '|'
+                | '^'
+                | '$'
+                | '\\'
+                | '/'
+        ) {
+            return Err(OsError::illegal(format!(
+                "query_string regex literal {literal:?} contains unsupported regex \
+                 metacharacter {ch:?} at byte {offset}; only a literal prefix followed by .* is \
+                 supported"
+            )));
+        }
+    }
+    Ok(literal)
+}
+
+/// Whether `query` contains an unquoted token whose value (after an optional field prefix)
+/// looks like a regex or malformed regex form. Quoted phrases and literals are ignored so
+/// `body:"/Http.*/"` stays a quoted phrase and `url:http://x` does not look like a regex.
+/// Ordinary slash-bearing literals such as `body:/api/v1` are not regex-like unless they are
+/// slash-delimited (`//`, `/Http/`) or carry unquoted wildcard/regex punctuation (`*`/`?`,
+/// e.g. `/Http.*/i` or `/Http.*`).
+fn has_regex_like_token(query: &str) -> bool {
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    let mut quoted_token = false;
+    let mut chars = query.chars();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                let _ = chars.next();
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                quoted_token = true;
+            }
+            c if c.is_whitespace() || matches!(c, '(' | ')') => {
+                if !quoted_token && is_regex_like_token(&token) {
+                    return true;
+                }
+                token.clear();
+                quoted_token = false;
+            }
+            _ => token.push(ch),
+        }
+    }
+    !quoted_token && is_regex_like_token(&token)
+}
+
+fn is_regex_like_token(token: &str) -> bool {
+    let token = token.trim_start_matches(['+', '-']);
+    let value = match token.split_once(':') {
+        Some((field, rest))
+            if !field.is_empty()
+                && field
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '@' | '-')) =>
+        {
+            rest
+        }
+        _ => token,
+    };
+    is_regex_like_phrase(value)
+}
+
+fn is_regex_like_phrase(phrase: &str) -> bool {
+    phrase.starts_with('/')
+        && (phrase.ends_with('/') || phrase.contains('*') || phrase.contains('?'))
 }
 
 /// True when a parsed grammar leaf is an unquoted literal carrying wildcard `*`/`?` text.
@@ -389,8 +599,10 @@ fn inspect_grammar_leaves(
 
 fn regex_rejection(query: &str) -> OsError {
     OsError::illegal(format!(
-        "query_string regex query {query:?} is not supported: regex execution is out of \
-         this slice and its term-dictionary expansion cannot be bounded as a prefix"
+        "query_string regex query {query:?} is not supported: this slice accepts only a single \
+         prefix-equivalent regex /LITERAL.*/ (or body:/LITERAL.*/, title:/LITERAL.*/) as the \
+         entire query with analyze_wildcard: true; general regex syntax, composition and other \
+         fields are rejected"
     ))
 }
 
@@ -532,21 +744,45 @@ pub fn analyze_prefix_wildcard(
     })
 }
 
-/// Classifies `query` and, when it is an accepted prefix wildcard, resolves its fields and
-/// analyzes the prefix. `Ok(None)` means the query is outside this module's slice and must be
-/// passed to the existing parser unchanged.
+/// Classifies `query` and, when it is an accepted prefix wildcard or prefix-equivalent regex,
+/// resolves its fields and analyzes the prefix literal. `Ok(None)` means the query is outside
+/// this module's slice and must be passed to the existing parser unchanged.
 pub fn parse_query_string_wildcard(
     index: &Index,
     fields: &SpockSchema,
     query: &str,
     analyze_wildcard: bool,
 ) -> Result<Option<WildcardPlan>, OsError> {
-    match classify_query_string(query, analyze_wildcard)? {
-        WildcardQueryOutcome::Unchanged => Ok(None),
-        WildcardQueryOutcome::Prefix(parsed) => {
-            Ok(Some(analyze_prefix_wildcard(index, fields, &parsed)?))
-        }
+    match classify_query_string_with_kind(query, analyze_wildcard)? {
+        ClassifiedQueryString {
+            outcome: WildcardQueryOutcome::Unchanged,
+            ..
+        } => Ok(None),
+        ClassifiedQueryString {
+            outcome: WildcardQueryOutcome::Prefix(parsed),
+            regex: false,
+        } => Ok(Some(analyze_prefix_wildcard(index, fields, &parsed)?)),
+        ClassifiedQueryString {
+            outcome: WildcardQueryOutcome::Prefix(parsed),
+            regex: true,
+        } => Ok(Some(analyze_regex_prefix(index, fields, &parsed)?)),
     }
+}
+
+/// Analyzer step for an accepted prefix-equivalent regex: reuses [`analyze_prefix_wildcard`]
+/// and keeps regex-specific wording on failures (token count, byte cap, analyzer error) so
+/// unsupported regex literals report an explicit regex-related 400.
+fn analyze_regex_prefix(
+    index: &Index,
+    fields: &SpockSchema,
+    parsed: &ParsedPrefixWildcard,
+) -> Result<WildcardPlan, OsError> {
+    analyze_prefix_wildcard(index, fields, parsed).map_err(|err| {
+        OsError::illegal(format!(
+            "query_string regex literal {:?} cannot be analyzed: {}",
+            parsed.prefix, err.reason
+        ))
+    })
 }
 
 /// One matched term-dictionary entry in one segment and field.
@@ -941,6 +1177,7 @@ mod tests {
             "'Http*'",
             "body:\"Http*\"",
             "body:\"http request\"* AND NOT body:\"retried!\"",
+            "body:\"/Http.*/\"",
             "* AND NOT timeout",
             "body:* AND title:x",
             "title:IN [w1 w2*]",
@@ -951,6 +1188,10 @@ mod tests {
             "body:Http",
             "title:\"w1 w2\"~1",
             "a OR b",
+            "body:/api/v1",
+            "/api/v1",
+            "body:/api/v1 AND title:alpha",
+            "(body:/api/v1 OR body:/api/v2) AND title:alpha",
         ] {
             assert_eq!(
                 classify_query_string(query, true).unwrap(),
@@ -969,8 +1210,6 @@ mod tests {
             "Http* AND error",
             "error AND body:Http*",
             "body:\"running sh\"* AND Http*",
-            "/Http.*/",
-            "body:/Http.*/",
             "_id:Http*",
             "attrs.key:Http*",
             "@timestamp:Http*",
@@ -1308,6 +1547,255 @@ mod tests {
         };
         assert!(os.reason.contains("field [body]"), "{os}");
         assert!(os.reason.contains("limit 1000"), "{os}");
+        assert!(os.reason.contains("prefix \"p\""), "{os}");
+    }
+
+    #[test]
+    fn classifies_only_single_prefix_equivalent_regex_leaf() {
+        for (query, field, literal) in [
+            ("/Http.*/", None, "Http"),
+            ("body:/Http.*/", Some(WildcardField::Body), "Http"),
+            ("title:/Http.*/", Some(WildcardField::Title), "Http"),
+            ("  /http.*/  ", None, "http"),
+            ("title:/a_B@c.*/", Some(WildcardField::Title), "a_B@c"),
+        ] {
+            assert_eq!(
+                classify_query_string(query, true).unwrap(),
+                WildcardQueryOutcome::Prefix(ParsedPrefixWildcard {
+                    field,
+                    prefix: literal.to_string(),
+                }),
+                "{query:?}"
+            );
+        }
+
+        for query in ["/Http.*/", "body:/Http.*/", "title:/Http.*/"] {
+            let disabled = classify_query_string(query, false).unwrap_err();
+            assert_eq!(disabled.status, 400, "{query:?}: {disabled}");
+            assert_eq!(disabled.kind, "illegal_argument_exception", "{query:?}");
+            assert!(
+                disabled.reason.contains("analyze_wildcard"),
+                "{query:?}: {disabled}"
+            );
+            assert!(disabled.reason.contains("regex"), "{query:?}: {disabled}");
+        }
+
+        let long = format!("/{}.*/", "a".repeat(MAX_WILDCARD_PREFIX_BYTES + 1));
+        let multibyte = format!("/{}.*/", "é".repeat(129));
+        let cases: Vec<String> = [
+            "/.*/",
+            "/Http/",
+            "//",
+            "/Http.+/",
+            "/Http[0-9].*/",
+            "/Http(Client|Server).*/",
+            "/H.*p.*/",
+            "/.*Http.*/",
+            "/^Http.*$/",
+            "/Http.*/i",
+            "/(?i)Http.*/",
+            "/Http\\.*/",
+            "/Http\\/.*/",
+            "/Http.Client.*/",
+            "body:/Http.Client.*/",
+            "body:/Http|.*/",
+            "body:/Http+.*/",
+            "body:/Http?.*/",
+            "body:/Http{.*/",
+            "body:/Http$.*/",
+            "body:/Http*.*/",
+            "body:/Http Client.*/",
+            "body:/Http\n.*/",
+            "body:/Http.*/ AND title:x",
+            "body:/Http.*/ OR body:other",
+            "(body:/Http.*/)",
+            "body:/Http.*/^2",
+            "-body:/Http.*/",
+            "+body:/Http.*/",
+            "body:/Http.*/ error",
+            "/Http.*/ AND error",
+            "body:/Http.*/ AND title:x",
+            "body:/Http.*/ AND NOT body:shuttle",
+            "title:(/Http.*/)",
+            "body: /Http.*/",
+            "/Http.*",
+            "body:/Http.*",
+            "body:/Http.*/i",
+            "_id:/Http.*/",
+            "attrs.key:/Http.*/",
+            "@timestamp:/Http.*/",
+            "unknown:/Http.*/",
+            "service:/Http.*/",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .chain([long, multibyte])
+        .collect();
+        for query in cases {
+            let err = classify_query_string(&query, true).unwrap_err();
+            assert_eq!(err.status, 400, "{query:?}: {err}");
+            assert_eq!(err.kind, "illegal_argument_exception", "{query:?}: {err}");
+            assert!(err.reason.contains("regex"), "{query:?}: {err}");
+            let disabled = classify_query_string(&query, false).unwrap_err();
+            assert_eq!(disabled.status, 400, "{query:?}: {disabled}");
+            assert_eq!(
+                disabled.kind, "illegal_argument_exception",
+                "{query:?}: {disabled}"
+            );
+        }
+
+        // Quoted text is never a regex, including a quoted slash pattern and compositions.
+        for query in [
+            "body:\"/Http.*/\"",
+            "body:\"/Http.*/\" AND title:\"a b\"",
+            "title:\"star*token\"",
+        ] {
+            assert_eq!(
+                classify_query_string(query, true).unwrap(),
+                WildcardQueryOutcome::Unchanged,
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_literal_validation_and_analyzer_errors_include_regex() {
+        let (index, fields, _) = memory_index(&AnalyzerConfig::legacy(), &[]);
+        let split = plan_for(&index, &fields, "body:/Http_Client.*/", true).unwrap_err();
+        assert_eq!(split.status, 400);
+        assert!(split.reason.contains("regex"), "{split}");
+        assert!(split.reason.contains("exactly one token"), "{split}");
+        assert!(split.reason.contains("field [body]"), "{split}");
+
+        let zero = plan_for(&index, &fields, "body:/...*/", true).unwrap_err();
+        assert_eq!(zero.status, 400);
+        assert!(zero.reason.contains("regex"), "{zero}");
+
+        let raw_err = plan_for(
+            &index,
+            &fields,
+            &format!("/{}.*/", "a".repeat(MAX_WILDCARD_PREFIX_BYTES + 1)),
+            true,
+        )
+        .unwrap_err();
+        assert!(raw_err.reason.contains("regex"), "{raw_err}");
+        assert!(raw_err.reason.contains("256"), "{raw_err}");
+
+        // Case is preserved into each field analyzer: legacy lowercases both fields.
+        let plan = plan_for(&index, &fields, "/Http.*/", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.prefix(), "Http");
+        assert_eq!(plan.targets().len(), 2);
+        assert_eq!(plan.targets()[0].token, "http");
+        assert_eq!(plan.targets()[1].token, "http");
+
+        // Mixed raw/default schema preserves case on raw title and lowercases body.
+        let mixed = AnalyzerConfig::new("raw", "default-v1");
+        let (mixed_index, mixed_fields, _) = memory_index(&mixed, &[]);
+        let plan = plan_for(&mixed_index, &mixed_fields, "/Http.*/", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.targets()[0].field, WildcardField::Title);
+        assert_eq!(plan.targets()[0].token, "Http");
+        assert_eq!(plan.targets()[1].field, WildcardField::Body);
+        assert_eq!(plan.targets()[1].token, "http");
+
+        // Raw analyzer accepts 256-byte literals and rejects 257 bytes; multibyte cap counts bytes.
+        let raw = AnalyzerConfig::new("raw", "raw");
+        let (raw_index, raw_fields, _) = memory_index(&raw, &[]);
+        let accepted = "a".repeat(256);
+        let plan = plan_for(&raw_index, &raw_fields, &format!("/{accepted}.*/"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.targets()[0].token, accepted);
+        let accepted_mb = "é".repeat(128);
+        assert_eq!(accepted_mb.len(), 256);
+        assert!(
+            plan_for(&raw_index, &raw_fields, &format!("/{accepted_mb}.*/"), true)
+                .unwrap()
+                .is_some()
+        );
+        let too_long = plan_for(
+            &raw_index,
+            &raw_fields,
+            &format!("/{}.*/", "a".repeat(257)),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(too_long.status, 400);
+        assert!(too_long.reason.contains("257"), "{too_long}");
+        assert!(too_long.reason.contains("256"), "{too_long}");
+        let too_long_mb = plan_for(
+            &raw_index,
+            &raw_fields,
+            &format!("/{}.*/", "é".repeat(129)),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(too_long_mb.status, 400);
+        assert!(too_long_mb.reason.contains("258"), "{too_long_mb}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn regex_plan_matches_like_prefix_and_bounds_overflow() {
+        let docs = vec![vec![
+            doc("a", "HttpService", "http request handled"),
+            doc("b", "Other", "database connection timeout"),
+            doc("c", "Service", "HttpClient opened a connection"),
+            doc("my", "Service", "MyHttpClient wrapper"),
+        ]];
+        let (index, fields, searcher) = memory_index(&AnalyzerConfig::legacy(), &docs);
+        let plan = plan_for(&index, &fields, "/Http.*/", true)
+            .unwrap()
+            .unwrap();
+        let total = searcher.search(&*plan.build_query(), &Count).unwrap();
+        assert_eq!(total, 2);
+        let body = plan_for(&index, &fields, "body:/MyHttp.*/", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(searcher.search(&*body.build_query(), &Count).unwrap(), 1);
+        let carried = plan.clone().into_query();
+        assert_eq!(WildcardQuery::plan_of(&*carried).unwrap().prefix(), "Http");
+
+        // Exactly 1,000 matching entries accepted; 1,001 rejected before postings warm.
+        let accepted_docs = vec![
+            vec![doc("s0", &terms(0..=249), &terms(250..=499))],
+            vec![doc("s1", &terms(500..=749), &terms(750..=999))],
+        ];
+        let (acc_index, acc_fields, acc_searcher) =
+            memory_index(&AnalyzerConfig::legacy(), &accepted_docs);
+        let plan = plan_for(&acc_index, &acc_fields, "/P.*/", true)
+            .unwrap()
+            .unwrap();
+        let expansion = prepare_wildcard_expansion(&acc_searcher, &plan)
+            .await
+            .unwrap();
+        assert_eq!(expansion.count(), MAX_WILDCARD_PREFIX_TERMS);
+        warm_wildcard_postings(&expansion).await.unwrap();
+
+        let over_docs = vec![
+            vec![doc("s0", &terms(0..=249), &terms(250..=499))],
+            vec![doc(
+                "s1",
+                &terms(500..=749),
+                &format!("{} p1000", terms(750..=999)),
+            )],
+        ];
+        let (over_index, over_fields, over_searcher) =
+            memory_index(&AnalyzerConfig::legacy(), &over_docs);
+        let plan = plan_for(&over_index, &over_fields, "/p.*/", true)
+            .unwrap()
+            .unwrap();
+        let err = prepare_wildcard_expansion(&over_searcher, &plan)
+            .await
+            .unwrap_err();
+        assert!(err.is_overflow(), "{err}");
+        let os = err.into_os_error();
+        assert_eq!(os.status, 400);
+        assert_eq!(os.kind, "illegal_argument_exception");
+        assert!(os.reason.contains("limit 1000"), "{os}");
+        assert!(os.reason.contains("field [body]"), "{os}");
         assert!(os.reason.contains("prefix \"p\""), "{os}");
     }
 }

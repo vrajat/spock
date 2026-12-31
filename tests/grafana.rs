@@ -2936,9 +2936,9 @@ async fn wildcard_overflow_root() -> (TempDir, TempDir, Namespace, IndexRef) {
     (root_dir, batch_dir, ns, index)
 }
 
-/// The captured `wildcard-http-star` request replays through HTTP `_search` and `_msearch`
-/// with Spock's analyzed `title`/`body` expected IDs and 1m buckets; the captured regex request
-/// stays a 400; rejected wildcard forms return explicit 400s without storage reads.
+/// The captured `wildcard-http-star` and `wildcard-regex-http-dot-star` requests replay through
+/// HTTP `_search` and `_msearch` with Spock's analyzed `title`/`body` expected IDs and 1m
+/// buckets; rejected wildcard and regex forms return explicit 400s without storage reads.
 #[tokio::test]
 async fn wildcard_fixtures_replay_spock_expected_hits_and_buckets() {
     let (_root, _batches, ns, index) = wildcard_root().await;
@@ -3038,29 +3038,36 @@ async fn wildcard_fixtures_replay_spock_expected_hits_and_buckets() {
         );
     }
 
-    // The captured regex request remains an explicit 400 `illegal_argument_exception` on both
-    // `_search` and `_msearch`, with no hits or data leaked.
+    // The captured regex request replays with the same Spock expected IDs, buckets, fields,
+    // source and warm-repeat zero storage reads, through both `_search` and `_msearch`.
     let regex_body = fixture_request_body("wildcard-regex-http-dot-star.json");
     assert_eq!(
         regex_body["query"]["bool"]["filter"][1]["query_string"]["query"],
         "/Http.*/"
     );
-    let (status, _, error) = server
-        .send(
-            "POST",
-            &format!("/{WILDCARD_INDEX}/_search"),
-            Some(&regex_body),
-        )
-        .await;
-    assert_eq!(status, 400, "{error}");
+    let regex_hits = server.search(WILDCARD_INDEX, regex_body.clone()).await;
+    assert_eq!(hit_ids(&regex_hits), WILDCARD_FULL_IDS);
+    assert_eq!(regex_hits["hits"]["total"]["value"], 10);
+    assert_eq!(regex_hits["hits"]["max_score"], Value::Null);
+    assert!(regex_hits["hits"]["hits"].as_array().unwrap().iter().all(
+        |hit| hit["_score"].is_null()
+            && hit["_source"].is_object()
+            && hit["fields"]["@timestamp"].is_array()
+            && hit["sort"].is_array()
+    ));
+    assert_eq!(regex_hits["aggregations"], pinned_histogram("1", [5, 2, 3]));
     assert_eq!(
-        error["error"]["type"], "illegal_argument_exception",
-        "{error}"
+        without_took(regex_hits.clone()),
+        without_took(first.clone()),
+        "captured regex _search matches wildcard Spock response"
     );
-    assert!(error.get("hits").is_none(), "{error}");
-    assert!(
-        error["error"]["reason"].as_str().unwrap().contains("regex"),
-        "{error}"
+    let warmed_regex = store.counters().snapshot();
+    let regex_again = server.search(WILDCARD_INDEX, regex_body.clone()).await;
+    assert_eq!(without_took(regex_again), without_took(regex_hits.clone()));
+    assert_eq!(
+        store.counters().snapshot(),
+        warmed_regex,
+        "warm regex _search read storage"
     );
     let regex_exchange = fixture("wildcard-regex-http-dot-star.json")["exchanges"][0].clone();
     let regex_ndjson = exchange_ndjson(&regex_exchange);
@@ -3072,13 +3079,36 @@ async fn wildcard_fixtures_replay_spock_expected_hits_and_buckets() {
         )
         .await;
     assert_eq!(status, 200, "{regex_envelope}");
-    let item = &regex_envelope["responses"][0];
-    assert_eq!(item["status"], 400, "{item}");
+    let items = regex_envelope["responses"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{regex_envelope}");
+    let item = &items[0];
+    assert_eq!(item["status"], 200, "{item}");
     assert_eq!(
-        item["error"]["type"], "illegal_argument_exception",
-        "{item}"
+        without_took_and_status(item.clone()),
+        without_took(regex_hits.clone()),
+        "captured regex _msearch item"
     );
-    assert!(item.get("hits").is_none(), "{item}");
+
+    // Scoped regex forms on Spock's analyzed fields, with exact IDs and 1m buckets.
+    for (query, expected_ids, buckets) in [
+        ("body:/Http.*/", &WILDCARD_BODY_IDS[..], [2, 2, 3]),
+        ("title:/Http.*/", &WILDCARD_TITLE_IDS[..], [4, 1, 0]),
+    ] {
+        let mut variant = regex_body.clone();
+        variant["query"]["bool"]["filter"][1]["query_string"]["query"] = json!(query);
+        let resp = server.search(WILDCARD_INDEX, variant).await;
+        assert_eq!(hit_ids(&resp), expected_ids, "{query}");
+        assert_eq!(
+            resp["hits"]["total"]["value"],
+            expected_ids.len() as u64,
+            "{query}"
+        );
+        assert_eq!(
+            resp["aggregations"],
+            pinned_histogram("1", buckets),
+            "{query}"
+        );
+    }
 
     // Invalid wildcard shapes reject through `_search` and `_msearch` before any storage read.
     let bad = json!({
@@ -3144,10 +3174,74 @@ async fn wildcard_fixtures_replay_spock_expected_hits_and_buckets() {
         "{item}"
     );
     assert!(item.get("hits").is_none(), "{item}");
+
+    // Unsupported regex forms and disabled `analyze_wildcard` on the accepted regex form
+    // return explicit 400 through both `_search` and `_msearch` before any storage read.
+    for (regex_bad, needle) in [
+        (
+            json!({
+                "query": {"query_string": {"analyze_wildcard": true, "query": "/Http.+/"}},
+                "size": 10
+            }),
+            "regex",
+        ),
+        (
+            json!({
+                "query": {"query_string": {"analyze_wildcard": true, "query": "body:/Http_Client.*/"}},
+                "size": 10
+            }),
+            "regex",
+        ),
+        (
+            json!({
+                "query": {"query_string": {"analyze_wildcard": false, "query": "/Http.*/"}},
+                "size": 10
+            }),
+            "analyze_wildcard",
+        ),
+    ] {
+        let (status, _, error) = server
+            .send(
+                "POST",
+                &format!("/{WILDCARD_INDEX}/_search"),
+                Some(&regex_bad),
+            )
+            .await;
+        assert_eq!(status, 400, "{regex_bad}: {error}");
+        assert_eq!(
+            error["error"]["type"], "illegal_argument_exception",
+            "{regex_bad}: {error}"
+        );
+        assert!(
+            error["error"]["reason"].as_str().unwrap().contains(needle),
+            "{regex_bad}: {error}"
+        );
+        assert!(error.get("hits").is_none(), "{regex_bad}: {error}");
+        let regex_bad_ndjson = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({"index": WILDCARD_INDEX})).unwrap(),
+            serde_json::to_string(&regex_bad).unwrap()
+        );
+        let (status, _, envelope) = server
+            .send("POST", "/_msearch", Some(&Value::String(regex_bad_ndjson)))
+            .await;
+        assert_eq!(status, 200, "{regex_bad}: {envelope}");
+        let item = &envelope["responses"][0];
+        assert_eq!(item["status"], 400, "{regex_bad}: {item}");
+        assert_eq!(
+            item["error"]["type"], "illegal_argument_exception",
+            "{regex_bad}: {item}"
+        );
+        assert!(
+            item["error"]["reason"].as_str().unwrap().contains(needle),
+            "{regex_bad}: {item}"
+        );
+        assert!(item.get("hits").is_none(), "{regex_bad}: {item}");
+    }
     assert_eq!(
         store.counters().snapshot(),
         before,
-        "rejected wildcard requests read storage"
+        "rejected wildcard/regex requests read storage"
     );
 }
 
@@ -3206,5 +3300,51 @@ async fn wildcard_overflow_is_explicit_400_through_search_and_msearch() {
     assert!(
         delta.rounds() <= 1,
         "overflow must not warm postings: {delta:?}"
+    );
+
+    // The prefix-equivalent regex form shares the same exact cap and overflow shape before
+    // postings are warmed.
+    let regex_body = json!({
+        "query": {"query_string": {"analyze_wildcard": true, "query": "/p.*/"}},
+        "size": 0
+    });
+    let (status, _, error) = server
+        .send(
+            "POST",
+            &format!("/{WILDCARD_OVERFLOW_INDEX}/_search"),
+            Some(&regex_body),
+        )
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"]["type"], "illegal_argument_exception",
+        "{error}"
+    );
+    let reason = error["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("limit 1000"), "{reason}");
+    assert!(reason.contains("field [body]"), "{reason}");
+    assert!(reason.contains("\"p\""), "{reason}");
+    assert!(error.get("hits").is_none(), "{error}");
+    let regex_ndjson = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"index": WILDCARD_OVERFLOW_INDEX})).unwrap(),
+        serde_json::to_string(&regex_body).unwrap()
+    );
+    let before = store.counters().snapshot();
+    let (status, _, envelope) = server
+        .send("POST", "/_msearch", Some(&Value::String(regex_ndjson)))
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    let item = &envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(
+        item["error"]["type"], "illegal_argument_exception",
+        "{item}"
+    );
+    assert!(item.get("hits").is_none(), "{item}");
+    let delta = store.counters().snapshot().since(&before);
+    assert!(
+        delta.rounds() <= 1,
+        "regex overflow must not warm postings: {delta:?}"
     );
 }

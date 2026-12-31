@@ -6866,6 +6866,108 @@ async fn wildcard_prefix_forms_match_spock_corpus_and_buckets() {
     assert_eq!(sorted(ids(&phrase)), ["http-lower", "http-upper"]);
 }
 
+/// Ordinary slash-bearing literals (`body:/api/v1`, bare `/api/v1` and boolean/grouped
+/// compositions) route unchanged to the existing parser and warm path for either
+/// `analyze_wildcard` value, matching the native parser and in-memory reference with zero
+/// sync-step reads. They are not regex handling.
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_bearing_literals_match_native_without_regex_handling() {
+    use spock::format::analysis::AnalyzerConfig;
+
+    let analyzers = AnalyzerConfig::new("raw", "raw");
+    let f = Fixture::build_with(&[1], None, &analyzers, |_, _| {
+        let doc = |id: &str, title: &str, body: &str| Doc {
+            id: id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            url: None,
+            fields: BTreeMap::new(),
+            timestamp: None,
+        };
+        vec![
+            doc("p1", "alpha", "/api/v1"),
+            doc("p2", "alpha", "/api/v2"),
+            doc("p3", "beta", "/api/v1"),
+            doc("p4", "/api/v1", "other"),
+            doc("p5", "alpha", "/api/v1/logs"),
+        ]
+    })
+    .await;
+    let reference = Reference::with_analyzers(&f.all_docs(), &f.deleted, &analyzers);
+    let r = open(&f).await;
+    let cases = [
+        ("body:/api/v1", vec!["p1", "p3"]),
+        ("/api/v1", vec!["p1", "p3", "p4"]),
+        ("body:/api/v1 AND title:alpha", vec!["p1"]),
+        (
+            "(body:/api/v1 OR body:/api/v2) AND title:alpha",
+            vec!["p1", "p2"],
+        ),
+    ];
+    for analyze_wildcard in [true, false] {
+        for (q, want) in &cases {
+            let dsl = json!({"query_string": {"query": q, "analyze_wildcard": analyze_wildcard}});
+            let resp = check_cold_dsl(&f, &reference, &dsl, Some(q), None, 10, q).await;
+            let want = sorted(want.iter().map(|s| s.to_string()).collect());
+            assert_eq!(
+                sorted(ids(&resp)),
+                want,
+                "{q}: analyze_wildcard={analyze_wildcard}"
+            );
+            let native = r.search(&SearchRequest::new(q, 10)).await.unwrap();
+            assert_eq!(
+                sorted(native.hits.iter().map(|h| h.id.clone()).collect()),
+                want,
+                "{q}: native analyze_wildcard={analyze_wildcard}"
+            );
+            assert_eq!(native.total, resp.hits.total.value, "{q}: native total");
+        }
+    }
+}
+
+/// Public `query::wildcard::WildcardQueryOutcome` keeps exactly the pre-change exhaustive
+/// variants (`Unchanged`, `Prefix`); regex classification reuses `Prefix` instead of adding
+/// a public variant, so downstream exhaustive matches keep compiling.
+#[test]
+fn wildcard_query_outcome_has_only_pre_change_variants_exhaustively() {
+    use spock::query::wildcard::{WildcardField, WildcardQueryOutcome, classify_query_string};
+
+    fn kind(outcome: WildcardQueryOutcome) -> (&'static str, Option<Option<&'static str>>) {
+        match outcome {
+            WildcardQueryOutcome::Unchanged => ("unchanged", None),
+            WildcardQueryOutcome::Prefix(parsed) => {
+                let field = parsed.field.map(|f| match f {
+                    WildcardField::Title => "title",
+                    WildcardField::Body => "body",
+                });
+                ("prefix", Some(field))
+            }
+        }
+    }
+
+    assert_eq!(
+        kind(classify_query_string("a OR b", true).unwrap()),
+        ("unchanged", None)
+    );
+    assert_eq!(
+        kind(classify_query_string("Http*", true).unwrap()),
+        ("prefix", Some(None))
+    );
+    let regex = classify_query_string("/Http.*/", true).unwrap();
+    assert_eq!(kind(regex.clone()), ("prefix", Some(None)));
+    match regex {
+        WildcardQueryOutcome::Unchanged => panic!("regex should classify as Prefix"),
+        WildcardQueryOutcome::Prefix(parsed) => {
+            assert_eq!(parsed.field, None);
+            assert_eq!(parsed.prefix, "Http");
+        }
+    }
+    assert_eq!(
+        kind(classify_query_string("body:/api/v1", true).unwrap()),
+        ("unchanged", None)
+    );
+}
+
 /// Every rejected wildcard/regex shape is an explicit 400 before any store read, including
 /// nested bool/filter placements and all field/size/character/composition rejections.
 #[tokio::test(flavor = "multi_thread")]
@@ -6894,8 +6996,6 @@ async fn wildcard_rejects_bad_shapes_before_any_store_read() {
         ("Http* AND error".into(), true, "wildcard"),
         ("error AND body:Http*".into(), true, "wildcard"),
         ("body:\"running sh\"* AND Http*".into(), true, "wildcard"),
-        ("/Http.*/".into(), true, "regex"),
-        ("body:/Http.*/".into(), true, "regex"),
         ("_id:Http*".into(), true, "_id"),
         ("attrs.key:Http*".into(), true, "attrs.key"),
         ("attrs:Http*".into(), true, "attrs"),
@@ -6962,6 +7062,429 @@ async fn wildcard_rejects_bad_shapes_before_any_store_read() {
         assert_eq!(counts.rounds(), 0, "{body}: {counts:?}");
         assert_eq!(counts_ts(&f), before, "{body}: storage counters changed");
     }
+}
+
+/// The captured Grafana `/Http.*/` request replays on Spock's analyzed `title`/`body` corpus
+/// with the same Spock expected IDs and 1m buckets as `Http*`, including title controls,
+/// excluding `myhttp-camel`/`other`, with warm-repeat and sync-collect zero reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn regex_prefix_equivalent_forms_match_spock_corpus_and_buckets() {
+    let f = wildcard_fixture().await;
+    let reader = open_ts(&f).await;
+    let captured = grafana_fixture_file("wildcard-regex-http-dot-star.json");
+    let expected_sources = wildcard_hits_by_id(&captured);
+    let request =
+        Request::parse(&fixture_request_body("wildcard-regex-http-dot-star.json")).unwrap();
+
+    let (resp, cold) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert!(
+        cold.rounds() >= 2,
+        "cold regex wildcard should have dictionary and postings rounds: {cold:?}"
+    );
+    assert!(
+        cold.total_requests() > 0,
+        "cold regex wildcard should read storage: {cold:?}"
+    );
+    assert_eq!(ids(&resp), WILDCARD_FULL_IDS);
+    assert_eq!(resp.hits.total.value, 10);
+    assert_eq!(resp.hits.max_score, None);
+    assert!(resp.hits.hits.iter().all(|h| h.score.is_none()));
+    let value = serde_json::to_value(&resp).unwrap();
+    assert_eq!(value["aggregations"], pinned_buckets("1", [5, 2, 3]));
+    for (i, hit) in resp.hits.hits.iter().enumerate() {
+        let id = &WILDCARD_FULL_IDS[i];
+        let (_, ts, title, body, service) = WILDCARD_CORPUS
+            .iter()
+            .find(|(cid, ..)| cid == id)
+            .unwrap_or_else(|| panic!("{id} is not in the corpus"));
+        assert_eq!(
+            hit.source.as_ref().unwrap(),
+            &json!({
+                "id": id,
+                "@timestamp": ts,
+                "title": title,
+                "service": service,
+                "body": body,
+            }),
+            "{id}: flattened _source"
+        );
+        assert_eq!(hit.sort, Some(vec![Some(*ts)]), "{id}: sort");
+        let fields = serde_json::to_value(&hit.fields).unwrap();
+        if let Some(expected) = expected_sources.get(*id) {
+            assert_eq!(fields, expected["fields"], "{id}: fields echo");
+            assert_eq!(
+                serde_json::to_value(&hit.sort).unwrap(),
+                expected["sort"],
+                "{id}: sort"
+            );
+        } else {
+            let formatted = match *id {
+                "http-title-lower-only" => "2026-12-20T12:00:25.000Z",
+                "http-title-upper-only" => "2026-12-20T12:00:50.000Z",
+                other => panic!("{other}: missing expected fields echo"),
+            };
+            assert_eq!(
+                fields,
+                json!({"@timestamp": [formatted]}),
+                "{id}: fields echo"
+            );
+        }
+    }
+    for included in [
+        "http-title-only",
+        "http-title-lower-only",
+        "http-title-upper-only",
+        "http-camel",
+        "https-lower",
+    ] {
+        assert!(WILDCARD_FULL_IDS.contains(&included), "{included}");
+    }
+    for excluded in ["other", "myhttp-camel"] {
+        assert!(!WILDCARD_FULL_IDS.contains(&excluded), "{excluded}");
+    }
+
+    // Warm repeat: same hits/buckets, zero requests and zero rounds.
+    let warmed = counts_ts(&f);
+    let (again, repeat) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert_eq!(again.hits, resp.hits);
+    assert_eq!(again.aggregations, resp.aggregations);
+    assert_eq!(repeat.total_requests(), 0, "warm repeat: {repeat:?}");
+    assert_eq!(repeat.rounds(), 0, "warm repeat: {repeat:?}");
+    assert_eq!(counts_ts(&f), warmed, "warm repeat counters");
+
+    // Fresh reader: async warm reads, then the sync collect step reads zero storage.
+    let sync_reader = open_ts(&f).await;
+    let view = sync_reader.view();
+    let s = view.searcher().unwrap();
+    let query = request.query.translate(s).unwrap();
+    let before_warm = counts_ts(&f);
+    let warmed_query = s.warm(query, 500).await.unwrap();
+    let warm = counts_ts(&f).since(&before_warm);
+    assert!(warm.total_requests() > 0, "cold warm: {warm:?}");
+    assert!(warm.rounds() >= 1, "cold warm rounds: {warm:?}");
+    let before_sync = counts_ts(&f);
+    let collected = warmed_query.collect().await.unwrap();
+    let sync = counts_ts(&f).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe_counts(&sync)
+    );
+    assert_eq!(sync.rounds(), 0, "sync rounds: {sync:?}");
+    let result = warmed_query.hits_page(collected, 0, 500).await.unwrap();
+    assert_eq!(result.hits.len(), 10);
+
+    // body:/Http.*/ excludes title-only controls; title:/Http.*/ includes all three controls.
+    let body_request = Request::parse(&wildcard_request("body:/Http.*/")).unwrap();
+    let (body_resp, _) = reader.search_dsl_with_counts(&body_request).await.unwrap();
+    assert_eq!(ids(&body_resp), WILDCARD_BODY_IDS);
+    assert_eq!(body_resp.hits.total.value, 7);
+    assert_eq!(
+        serde_json::to_value(&body_resp).unwrap()["aggregations"],
+        pinned_buckets("1", [2, 2, 3])
+    );
+    let title_request = Request::parse(&wildcard_request("title:/Http.*/")).unwrap();
+    let (title_resp, _) = reader.search_dsl_with_counts(&title_request).await.unwrap();
+    assert_eq!(ids(&title_resp), WILDCARD_TITLE_IDS);
+    assert_eq!(title_resp.hits.total.value, 5);
+    assert_eq!(
+        serde_json::to_value(&title_resp).unwrap()["aggregations"],
+        pinned_buckets("1", [4, 1, 0])
+    );
+
+    // Case is preserved into each configured analyzer, which lowercases both Spock fields.
+    for query in [
+        "/HTTP.*/",
+        "/http.*/",
+        "body:/HTTP.*/",
+        "title:/http.*/",
+        "body:/http.*/",
+    ] {
+        let req = Request::parse(&wildcard_request(query)).unwrap();
+        let (got, _) = reader.search_dsl_with_counts(&req).await.unwrap();
+        let want = if query.starts_with("body:") {
+            WILDCARD_BODY_IDS.as_slice()
+        } else if query.starts_with("title:") {
+            WILDCARD_TITLE_IDS.as_slice()
+        } else {
+            WILDCARD_FULL_IDS.as_slice()
+        };
+        assert_eq!(ids(&got), want, "{query}");
+    }
+
+    // CamelCase is not split: HttpClient matches httpclient, MyHttpClient only via myhttp.
+    let my_request = Request::parse(&wildcard_request("body:/MyHttp.*/")).unwrap();
+    let (my_resp, _) = reader.search_dsl_with_counts(&my_request).await.unwrap();
+    assert_eq!(ids(&my_resp), ["myhttp-camel"]);
+    let client_request = Request::parse(&wildcard_request("body:/HttpClient.*/")).unwrap();
+    let (client_resp, _) = reader
+        .search_dsl_with_counts(&client_request)
+        .await
+        .unwrap();
+    assert_eq!(ids(&client_resp), ["httpclient-lower", "http-camel"]);
+}
+
+/// Mixed raw/default analyzers keep regex matching per field: raw title is case-sensitive
+/// while default body lowercases, and each field's analyzer decides the matched terms.
+#[tokio::test(flavor = "multi_thread")]
+async fn regex_prefix_uses_each_field_configured_analyzer() {
+    use spock::format::analysis::AnalyzerConfig;
+
+    let doc = |id: &str, title: &str, body: &str| Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::new(),
+        timestamp: None,
+    };
+    let f = Fixture::build_with(
+        &[1],
+        None,
+        &AnalyzerConfig::new("raw", "default-v1"),
+        |_, _| {
+            vec![
+                doc("raw-upper", "HttpService", "other body"),
+                doc("raw-lower", "httpService", "other body"),
+                doc("body-upper", "Other title", "Http request"),
+                doc("body-lower", "Other title", "http request"),
+            ]
+        },
+    )
+    .await;
+    let r = open(&f).await;
+    let query = |q: &str| {
+        json!({
+            "query": {"query_string": {"analyze_wildcard": true, "query": q}},
+            "size": 10
+        })
+    };
+    let full = run(&r, query("/Http.*/")).await;
+    assert_eq!(
+        sorted(ids(&full)),
+        sorted(vec![
+            "raw-upper".to_string(),
+            "body-upper".to_string(),
+            "body-lower".to_string()
+        ])
+    );
+    assert_eq!(full.hits.total.value, 3);
+    assert_eq!(
+        sorted(ids(&run(&r, query("title:/Http.*/")).await)),
+        ["raw-upper"]
+    );
+    assert_eq!(
+        sorted(ids(&run(&r, query("body:/Http.*/")).await)),
+        sorted(vec!["body-upper".to_string(), "body-lower".to_string()])
+    );
+    assert_eq!(
+        sorted(ids(&run(&r, query("title:/http.*/")).await)),
+        ["raw-lower"]
+    );
+}
+
+/// Unsupported regex forms, patterns, fields, compositions and disabled `analyze_wildcard`
+/// reject as explicit 400 `illegal_argument_exception` before any storage read or round.
+#[tokio::test(flavor = "multi_thread")]
+async fn regex_rejects_unsupported_forms_before_any_store_read() {
+    let f = wildcard_fixture().await;
+    let reader = open_ts(&f).await;
+    let view = reader.view();
+
+    let long = format!("/{}.*/", "a".repeat(MAX_WILDCARD_PREFIX_BYTES + 1));
+    let multibyte = format!("/{}.*/", "é".repeat(129));
+    let mut cases: Vec<(String, bool, &str)> = vec![
+        ("/Http.*/".into(), false, "analyze_wildcard"),
+        ("body:/Http.*/".into(), false, "analyze_wildcard"),
+        ("title:/Http.*/".into(), false, "analyze_wildcard"),
+        ("/.*/".into(), true, "regex"),
+        ("/Http/".into(), true, "regex"),
+        ("//".into(), true, "regex"),
+        ("/Http.+/".into(), true, "regex"),
+        ("/Http[0-9].*/".into(), true, "regex"),
+        ("/Http(Client|Server).*/".into(), true, "regex"),
+        ("/H.*p.*/".into(), true, "regex"),
+        ("/.*Http.*/".into(), true, "regex"),
+        ("/^Http.*$/".into(), true, "regex"),
+        ("/Http.*/i".into(), true, "regex"),
+        ("/(?i)Http.*/".into(), true, "regex"),
+        ("/Http\\.*/".into(), true, "regex"),
+        ("/Http\\/.*/".into(), true, "regex"),
+        ("/Http.Client.*/".into(), true, "regex"),
+        ("body:/Http.Client.*/".into(), true, "regex"),
+        ("body:/Http|.*/".into(), true, "regex"),
+        ("body:/Http+.*/".into(), true, "regex"),
+        ("body:/Http?.*/".into(), true, "regex"),
+        ("body:/Http{.*/".into(), true, "regex"),
+        ("body:/Http$.*/".into(), true, "regex"),
+        ("body:/Http*.*/".into(), true, "regex"),
+        ("body:/Http Client.*/".into(), true, "regex"),
+        ("body:/Http\n.*/".into(), true, "regex"),
+        ("body:/Http_Client.*/".into(), true, "exactly one token"),
+        ("body:/...*/".into(), true, "regex"),
+        ("body:/Http.*/ AND title:x".into(), true, "regex"),
+        ("body:/Http.*/ OR body:other".into(), true, "regex"),
+        ("(body:/Http.*/)".into(), true, "regex"),
+        ("body:/Http.*/^2".into(), true, "regex"),
+        ("-body:/Http.*/".into(), true, "regex"),
+        ("+body:/Http.*/".into(), true, "regex"),
+        ("body:/Http.*/ error".into(), true, "regex"),
+        ("/Http.*/ AND error".into(), true, "regex"),
+        ("body:/Http.*/ AND title:x".into(), true, "regex"),
+        ("body:/Http.*/ AND NOT body:shuttle".into(), true, "regex"),
+        ("title:(/Http.*/)".into(), true, "regex"),
+        ("body: /Http.*/".into(), true, "regex"),
+        ("/Http.*".into(), true, "regex"),
+        ("body:/Http.*".into(), true, "regex"),
+        ("body:/Http.*/i".into(), true, "regex"),
+        ("_id:/Http.*/".into(), true, "_id"),
+        ("attrs.key:/Http.*/".into(), true, "attrs.key"),
+        ("attrs:/Http.*/".into(), true, "attrs"),
+        ("@timestamp:/Http.*/".into(), true, "@timestamp"),
+        ("unknown:/Http.*/".into(), true, "unknown"),
+        ("service:/Http.*/".into(), true, "service"),
+    ];
+    cases.push((long, true, "256"));
+    cases.push((multibyte, true, "256"));
+
+    for (query, analyze_wildcard, needle) in cases {
+        let body = json!({
+            "query": {"query_string": {"analyze_wildcard": analyze_wildcard, "query": query}},
+            "size": 10
+        });
+        let request = Request::parse(&body).unwrap();
+        let before = counts_ts(&f);
+        let (result, counts) = Counters::scope(view.search_dsl(&request)).await;
+        let err = result.expect_err(&format!("{query:?} should reject"));
+        assert_eq!(err.status, 400, "{query:?}: {err}");
+        assert_eq!(err.kind, "illegal_argument_exception", "{query:?}: {err}");
+        assert!(
+            err.reason.contains("regex"),
+            "{query:?}: reason {:?} missing regex",
+            err.reason
+        );
+        assert!(
+            err.reason.contains(needle),
+            "{query:?}: reason {:?} missing {needle:?}",
+            err.reason
+        );
+        assert_eq!(counts.total_requests(), 0, "{query:?}: {counts:?}");
+        assert_eq!(counts.rounds(), 0, "{query:?}: {counts:?}");
+        assert_eq!(counts_ts(&f), before, "{query:?}: storage counters changed");
+    }
+
+    // Nested bool/filter rejections are also pre-read.
+    for body in [
+        json!({"query": {"bool": {"filter": [
+            {"query_string": {"analyze_wildcard": true, "query": "body:/Http.*/ AND title:x"}}
+        ]}}}),
+        json!({"query": {"bool": {"must": [
+            {"query_string": {"analyze_wildcard": false, "query": "/Http.*/"}}
+        ]}}}),
+    ] {
+        let request = Request::parse(&body).unwrap();
+        let before = counts_ts(&f);
+        let (result, counts) = Counters::scope(view.search_dsl(&request)).await;
+        let err = result.expect_err("nested bad regex should reject");
+        assert_eq!(err.status, 400, "{body}: {err}");
+        assert_eq!(err.kind, "illegal_argument_exception", "{body}: {err}");
+        assert!(err.reason.contains("regex"), "{body}: {err}");
+        assert_eq!(counts.total_requests(), 0, "{body}: {counts:?}");
+        assert_eq!(counts.rounds(), 0, "{body}: {counts:?}");
+        assert_eq!(counts_ts(&f), before, "{body}: storage counters changed");
+    }
+}
+
+/// Regex prefix expansion shares the exact 1,000 matching dictionary-entry cap summed across
+/// fields and segments: exactly 1,000 accepted, 1,001 rejected during dictionary enumeration
+/// before postings or range warming with the limit, field and prefix named.
+#[tokio::test(flavor = "multi_thread")]
+async fn regex_prefix_cap_is_exact_across_fields_and_segments() {
+    assert_eq!(MAX_WILDCARD_PREFIX_TERMS, 1_000);
+    let accepted_fixture = prefix_cap_fixture(MAX_WILDCARD_PREFIX_TERMS, 600).await;
+    let reader = open_ts(&accepted_fixture).await;
+    let query_terms = |q: &str| {
+        Request::parse(&json!({
+            "query": {"query_string": {"analyze_wildcard": true, "query": q}},
+            "size": 10
+        }))
+        .unwrap()
+    };
+    let (resp, counts) = reader
+        .search_dsl_with_counts(&query_terms("/P.*/"))
+        .await
+        .unwrap();
+    assert_eq!(resp.hits.total.value, MAX_WILDCARD_PREFIX_TERMS as u64);
+    assert!(counts.total_requests() > 0, "{counts:?}");
+    assert!(
+        counts.rounds() >= 2,
+        "accepted regex warm rounds: {counts:?}"
+    );
+    let (titles, _) = reader
+        .search_dsl_with_counts(&query_terms("title:/P.*/"))
+        .await
+        .unwrap();
+    assert_eq!(titles.hits.total.value, 600);
+    let (bodies, _) = reader
+        .search_dsl_with_counts(&query_terms("body:/P.*/"))
+        .await
+        .unwrap();
+    assert_eq!(bodies.hits.total.value, 400);
+
+    let over_fixture = prefix_cap_fixture(MAX_WILDCARD_PREFIX_TERMS + 1, 600).await;
+    let over_reader = open_ts(&over_fixture).await;
+    let view = over_reader.view();
+    let (rejected, counts) = Counters::scope(view.search_dsl(&query_terms("/P.*/"))).await;
+    let err = rejected.expect_err("1,001 matching dictionary entries exceeds the cap");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(err.reason.contains("1000"), "{err}");
+    assert!(err.reason.contains("\"P\""), "{err}");
+    assert!(err.reason.contains("field [body]"), "{err}");
+    assert!(
+        counts.rounds() <= 1,
+        "overflow must stop in the dictionary round before postings/range warm: {counts:?}"
+    );
+
+    let (title_ok, title_counts) =
+        Counters::scope(view.search_dsl(&query_terms("title:/P.*/"))).await;
+    assert_eq!(title_ok.unwrap().hits.total.value, 600);
+    assert!(
+        title_counts.rounds() >= 2,
+        "accepted title regex warms postings: {title_counts:?}"
+    );
+
+    let nested = Request::parse(&json!({
+        "query": {"bool": {"filter": [
+            {"query_string": {"analyze_wildcard": true, "query": "/P.*/"}}
+        ]}},
+        "size": 10
+    }))
+    .unwrap();
+    let (nested_rejected, nested_counts) = Counters::scope(view.search_dsl(&nested)).await;
+    let err = nested_rejected.expect_err("nested overflow rejects");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(nested_counts.rounds() <= 1, "{nested_counts:?}");
+
+    let http_request = HttpSearchRequest::parse(&json!({
+        "query": {"query_string": {"analyze_wildcard": true, "query": "/P.*/"}},
+        "size": 0
+    }))
+    .unwrap();
+    let (http_rejected, http_counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &http_request,
+    ))
+    .await;
+    let err = http_rejected.expect_err("HTTP overflow rejects");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(err.reason.contains("limit 1000"), "{err}");
+    assert!(http_counts.rounds() <= 1, "{http_counts:?}");
 }
 
 /// Wildcard characters inside existing `IN [...]` sets and `[...]`/`{...}` range bounds

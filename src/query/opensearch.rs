@@ -361,9 +361,12 @@ pub enum Clause {
     /// `default_field` and `fields` are rejected: the shared parser's default fields are
     /// fixed to `title` and `body`, and naming fields in the query text is supported.
     /// `analyze_wildcard` must be `true` for the single unquoted trailing-prefix wildcard
-    /// forms `PREFIX*`, `body:PREFIX*` and `title:PREFIX*`, which expand against the configured
-    /// analyzers and term dictionaries with a bounded term cap. `analyze_wildcard: false` on a
-    /// query without wildcards remains accepted; wildcard forms are rejected as 400
+    /// forms `PREFIX*`, `body:PREFIX*` and `title:PREFIX*` and the prefix-equivalent regex
+    /// forms `/LITERAL.*/`, `body:/LITERAL.*/` and `title:/LITERAL.*/`, which expand against
+    /// the configured analyzers and term dictionaries with a bounded term cap. General regex
+    /// syntax, regex composition and other regex fields are rejected as 400
+    /// `illegal_argument_exception`. `analyze_wildcard: false` on a query without wildcards
+    /// remains accepted; wildcard and regex forms are rejected as 400
     /// `illegal_argument_exception` before any store read.
     QueryString {
         query: String,

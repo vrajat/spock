@@ -104,7 +104,7 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `raw-data-sort` | The stock `Raw Data` query type: one `_msearch` with `sort: [@timestamp desc, _doc desc]` (the two-entry sort behind GitHub #2 item 5's `[sort] supports a single field` report), `fields` echo, `size: 500`; hits `at-end, success, other-service, retry, at-start`; the corpus has no equal timestamps |
 | `raw-data-sort-ties` | The Raw Data equal-timestamp tie reference (#42): two `_msearch` exchanges, desc then asc, over `raw-sort-ties` (eight docs with a three-doc tie at 1797768060000 and a two-doc tie at 1797768120000); pins `sort: [@timestamp order, _doc order]`, exact hit order and `[timestamp_ms, _doc]` arrays (`[1797768060000, 5/3/1]` desc, `[1797768060000, 1/3/5]` asc) |
 | `wildcard-http-star` | Stock Grafana Lucene logs wildcard `Http*` over `wildcard-logs`: one `_msearch` with `query_string {analyze_wildcard: true, query: "Http*"}`, the range/sort/fields envelope and a `1m` `date_histogram`; the stock response is 8 hits and buckets `[3, 2, 3]`. Spock's analyzed fields answer with 10 hits and buckets `[5, 2, 3]` (see [Wildcard/regex](#wildcardregex-43)) |
-| `wildcard-regex-http-dot-star` | The same stock Grafana logs request with `query_string.query: "/Http.*/"`; stock answers the same 8 hits as `Http*`. Spock rejects the regex as a 400 `illegal_argument_exception` in the #43 first slice |
+| `wildcard-regex-http-dot-star` | The same stock Grafana logs request with `query_string.query: "/Http.*/"`; stock answers the same 8 hits as `Http*`. Spock answers the prefix-equivalent regex with its analyzed-field 10 hits and buckets `[5, 2, 3]`, matching `Http*` (see [Wildcard/regex](#wildcardregex-43-47)) |
 | `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
 | `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
@@ -286,7 +286,7 @@ cd engg/grafana/stack
 flock /tmp/spock-grafana-stack.lock bash -c './run.sh && ./drive_raw_sort.sh'
 ```
 
-## Wildcard/regex (#43)
+## Wildcard/regex (#43, #47)
 
 `wildcard-http-star` and `wildcard-regex-http-dot-star` capture stock Grafana
 13.4.1's unquoted trailing-star wildcard and slash-delimited regex from the
@@ -303,26 +303,32 @@ http-camel, http-title-only, http-lower`, with buckets `[3, 2, 3]`.
 
 **Spock analyzer caveat:** Spock's built-in `title` and `body` are both
 analyzed text fields using the configured analyzer (`SimpleTokenizer` +
-lowercase by default), not a keyword `title`; the Spock prefix wildcard
-analyzes its prefix with each searched field's analyzer and matches the
-resulting dictionary terms. The stock fixture bytes remain the compatibility
-reference; Spock behavior is pinned by the implementation tests and
-`engg/grafana/verify/verify.sh`:
+lowercase by default), not a keyword `title`; the Spock prefix wildcard and
+the #47 prefix-equivalent regex analyze the prefix/literal with each searched
+field's analyzer and match the resulting dictionary terms. The stock fixture
+bytes remain the compatibility reference; Spock behavior is pinned by the
+implementation tests and `engg/grafana/verify/verify.sh`:
 
 | Query | Spock hit IDs (timestamp desc) | 1m buckets |
 |---|---|---|
-| `Http*` (default `title`+`body`) | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-title-upper-only, http-camel, http-title-lower-only, http-title-only, http-lower` (10) | `[5, 2, 3]` |
-| `body:Http*` | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-camel, http-lower` (7) | `[2, 2, 3]` |
-| `title:Http*` | `http-upper, http-title-upper-only, http-title-lower-only, http-title-only, http-lower` (5) | `[4, 1, 0]` |
+| `Http*` / `/Http.*/` (default `title`+`body`) | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-title-upper-only, http-camel, http-title-lower-only, http-title-only, http-lower` (10) | `[5, 2, 3]` |
+| `body:Http*` / `body:/Http.*/` | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-camel, http-lower` (7) | `[2, 2, 3]` |
+| `title:Http*` / `title:/Http.*/` | `http-upper, http-title-upper-only, http-title-lower-only, http-title-only, http-lower` (5) | `[4, 1, 0]` |
 
 The lowercased Spock analyzer therefore includes the title-only controls
 `http-title-only`, `http-title-lower-only` and `http-title-upper-only` that
-the stock keyword-title mapping excluded; `body:Http*` excludes all three.
-CamelCase is not split by either analyzer, so `Http*` excludes
-`myhttp-camel` (`MyHttpClient` tokenizes to `myhttpclient`), while `other`
-does not match. Spock rejects the captured `/Http.*/` regex request with 400
-`illegal_argument_exception` (regex execution remains out of the first
-slice), on both `_search` and `_msearch`.
+the stock keyword-title mapping excluded; `body:Http*`/`body:/Http.*/`
+exclude all three. CamelCase is not split by either analyzer, so `Http*` and
+`/Http.*/` exclude `myhttp-camel` (`MyHttpClient` tokenizes to `myhttpclient`),
+while `other` does not match. The #47 regex slice accepts only the single
+prefix-equivalent term `/LITERAL.*/`, `body:/LITERAL.*/` or
+`title:/LITERAL.*/` as the entire `query_string` with
+`analyze_wildcard: true` (literal at most 256 UTF-8 bytes, analyzing to one
+token per searched field, capped at 1,000 dictionary terms summed across
+fields and segments). General regex syntax such as `/Http.+/`, composition,
+other fields and `analyze_wildcard: false` return explicit 400
+`illegal_argument_exception` before any storage read, on both `_search` and
+`_msearch`.
 
 Regenerate with the same stack (serialize stack commands under the shared
 flock):

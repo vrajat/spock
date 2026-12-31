@@ -1366,38 +1366,6 @@ def check_wildcard_direct_fixtures():
     assert item.get("hits") == full["hits"], f"_msearch hits={item.get('hits')!r}"
     assert item.get("aggregations") == full["aggregations"], item.get("aggregations")
 
-    # The captured regex request stays a 400 illegal_argument_exception on both routes.
-    regex_fixture = json.loads((FIXTURES_DIR / "wildcard-regex-http-dot-star.json").read_text())
-    regex_exchange = regex_fixture["exchanges"][0]
-    regex_body = regex_exchange["request"]["body"]["ndjson"][1]
-    assert regex_body["query"]["bool"]["filter"][1]["query_string"]["query"] == "/Http.*/"
-    status, _, raw = http(
-        "POST",
-        f"{SPOCK}/{WILDCARD_INDEX}/_search",
-        data=json.dumps(regex_body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    err = jbody("wildcard-direct-regex", raw)
-    assert status == 400, f"regex _search HTTP {status}: {err}"
-    assert_opensearch_error(err, 400, "illegal_argument_exception", "regex _search")
-    assert "regex" in err["error"]["reason"], err
-    assert "hits" not in err, err
-    regex_ndjson = (
-        "\n".join(json.dumps(line) for line in regex_exchange["request"]["body"]["ndjson"]) + "\n"
-    )
-    status, _, raw = http(
-        "POST",
-        f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
-        data=regex_ndjson.encode(),
-        headers={"Content-Type": "application/x-ndjson"},
-    )
-    regex_envelope = jbody("wildcard-direct-regex-msearch", raw)
-    assert status == 200, f"regex _msearch HTTP {status}: {regex_envelope}"
-    regex_item = regex_envelope["responses"][0]
-    assert regex_item.get("status") == 400, regex_item
-    assert regex_item.get("error", {}).get("type") == "illegal_argument_exception", regex_item
-    assert "hits" not in regex_item, regex_item
-
     # Disabled analysis on a wildcard form is rejected before storage reads.
     disabled = json.loads(json.dumps(body))
     disabled["query"]["bool"]["filter"][1]["query_string"]["analyze_wildcard"] = False
@@ -1417,8 +1385,128 @@ def check_wildcard_direct_fixtures():
         "Spock expected Http* 10 ids buckets [5,2,3] including title controls "
         "(http-title-only/lower-only/upper-only) and excluding myhttp-camel/other; "
         "body:Http* 7 ids [2,2,3] excluding title-only; title:Http* 5 ids [4,1,0]; "
-        "captured _msearch matches; regex /Http.*/ 400 illegal_argument_exception on "
-        "_search and _msearch; analyze_wildcard:false 400"
+        "captured _msearch matches; analyze_wildcard:false 400"
+    )
+
+
+def check_regex_direct_fixtures():
+    fixture = json.loads((FIXTURES_DIR / "wildcard-regex-http-dot-star.json").read_text())
+    exchange = fixture["exchanges"][0]
+    body = exchange["request"]["body"]["ndjson"][1]
+    assert body["query"]["bool"]["filter"][1]["query_string"] == {
+        "analyze_wildcard": True,
+        "query": "/Http.*/",
+    }, body["query"]
+
+    def variant(query):
+        item = json.loads(json.dumps(body))
+        item["query"]["bool"]["filter"][1]["query_string"]["query"] = query
+        return item
+
+    full = wildcard_direct_request(body, "regex-full")
+    for tag, item, want_ids, buckets in [
+        ("full", variant("/Http.*/"), WILDCARD_FULL_IDS, (5, 2, 3)),
+        ("body", variant("body:/Http.*/"), WILDCARD_BODY_IDS, (2, 2, 3)),
+        ("title", variant("title:/Http.*/"), WILDCARD_TITLE_IDS, (4, 1, 0)),
+    ]:
+        resp = full if tag == "full" else wildcard_direct_request(item, f"regex-{tag}")
+        ids = [hit["_id"] for hit in resp["hits"]["hits"]]
+        assert ids == want_ids, f"regex {tag}: ids={ids!r}, expected {want_ids!r}"
+        assert resp["hits"]["total"] == {"value": len(want_ids), "relation": "eq"}, resp["hits"]["total"]
+        assert resp["hits"]["max_score"] is None, resp["hits"]
+        assert all(
+            hit["_score"] is None and "_source" in hit and "fields" in hit and "sort" in hit
+            for hit in resp["hits"]["hits"]
+        ), resp["hits"]
+        assert resp["aggregations"] == wildcard_expected_aggregations(buckets), (
+            f"regex {tag}: aggregations={resp['aggregations']!r}"
+        )
+    full_ids = [hit["_id"] for hit in full["hits"]["hits"]]
+    for included in (
+        "http-title-only",
+        "http-title-lower-only",
+        "http-title-upper-only",
+        "http-camel",
+        "https-lower",
+    ):
+        assert included in full_ids, f"missing Spock expected {included}: {full_ids!r}"
+    for excluded in ("other", "myhttp-camel"):
+        assert excluded not in full_ids, f"unexpected {excluded}: {full_ids!r}"
+    body_ids = [
+        hit["_id"]
+        for hit in wildcard_direct_request(
+            variant("body:/Http.*/"), "regex-body-only"
+        )["hits"]["hits"]
+    ]
+    for excluded in ("http-title-only", "http-title-lower-only", "http-title-upper-only"):
+        assert excluded not in body_ids, f"body:/Http.*/ included title-only {excluded}: {body_ids!r}"
+
+    ndjson = "\n".join(json.dumps(line) for line in exchange["request"]["body"]["ndjson"]) + "\n"
+    status, ctype, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+        data=ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    envelope = jbody("regex-direct-msearch", raw)
+    assert status == 200, f"regex _msearch HTTP {status}: {envelope}"
+    assert ctype.startswith("application/json"), f"regex _msearch content-type {ctype!r}"
+    items = envelope.get("responses")
+    assert isinstance(items, list) and len(items) == 1, envelope
+    item = items[0]
+    assert item.get("status") == 200, item
+    assert item.get("hits") == full["hits"], f"regex _msearch hits={item.get('hits')!r}"
+    assert item.get("aggregations") == full["aggregations"], item.get("aggregations")
+
+    # General regex forms and disabled analysis reject explicitly on both routes.
+    bad = json.loads(json.dumps(body))
+    bad["query"]["bool"]["filter"][1]["query_string"]["query"] = "/Http.+/"
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{WILDCARD_INDEX}/_search",
+        data=json.dumps(bad).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    err = jbody("regex-direct-bad", raw)
+    assert status == 400, f"general regex _search HTTP {status}: {err}"
+    assert_opensearch_error(err, 400, "illegal_argument_exception", "general regex _search")
+    assert "regex" in err["error"]["reason"], err
+    assert "hits" not in err, err
+    bad_ndjson = "\n".join(json.dumps(line) for line in [exchange["request"]["body"]["ndjson"][0], bad]) + "\n"
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+        data=bad_ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    bad_envelope = jbody("regex-direct-bad-msearch", raw)
+    assert status == 200, f"general regex _msearch HTTP {status}: {bad_envelope}"
+    bad_item = bad_envelope["responses"][0]
+    assert bad_item.get("status") == 400, bad_item
+    assert bad_item.get("error", {}).get("type") == "illegal_argument_exception", bad_item
+    assert "regex" in bad_item.get("error", {}).get("reason", ""), bad_item
+    assert "hits" not in bad_item, bad_item
+
+    disabled = json.loads(json.dumps(body))
+    disabled["query"]["bool"]["filter"][1]["query_string"]["analyze_wildcard"] = False
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{WILDCARD_INDEX}/_search",
+        data=json.dumps(disabled).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    disabled_err = jbody("regex-direct-disabled", raw)
+    assert status == 400, f"disabled regex HTTP {status}: {disabled_err}"
+    assert_opensearch_error(disabled_err, 400, "illegal_argument_exception", "disabled regex")
+    assert "analyze_wildcard" in disabled_err["error"]["reason"], disabled_err
+    assert "hits" not in disabled_err, disabled_err
+
+    return (
+        "Spock expected /Http.*/ 10 ids buckets [5,2,3] including title controls "
+        "(http-title-only/lower-only/upper-only) and excluding myhttp-camel/other; "
+        "body:/Http.*/ 7 ids [2,2,3] excluding title-only; title:/Http.*/ 5 ids [4,1,0]; "
+        "captured _msearch matches; general /Http.+/ and analyze_wildcard:false 400 "
+        "illegal_argument_exception on _search and _msearch"
     )
 
 
@@ -1670,6 +1758,43 @@ def check_wildcard_grafana():
     return "; ".join(notes)
 
 
+def check_regex_grafana():
+    notes = []
+    for query, label, expected in [
+        ("/Http.*/", "full", WILDCARD_FULL_IDS),
+        ("body:/Http.*/", "body", WILDCARD_BODY_IDS),
+        ("title:/Http.*/", "title", WILDCARD_TITLE_IDS),
+    ]:
+        res = ds_query(
+            f"g8-regex-{label}",
+            query,
+            logs_extras(),
+            uid=WILDCARD_DS_UID,
+        )
+        ids = string_column(res, "_id")
+        assert ids == expected, (
+            f"stock Grafana {query}: ids={ids!r}, expected {expected!r}"
+        )
+        notes.append(f"{query} -> {ids}")
+    res_hist = ds_query(
+        "g8-regex-histogram",
+        "/Http.*/",
+        histogram_extras("60s"),
+        uid=WILDCARD_DS_UID,
+    )
+    got_points = time_series_points(res_hist)
+    want_points = [
+        (BUCKET_STARTS[0], 5),
+        (BUCKET_STARTS[1], 2),
+        (BUCKET_STARTS[2], 3),
+    ]
+    assert got_points == want_points, (
+        f"stock Grafana /Http.*/ histogram: got {got_points!r}, expected {want_points!r}"
+    )
+    notes.append(f"/Http.*/ 1m histogram points={got_points}")
+    return "; ".join(notes)
+
+
 def check_raw_data_grafana():
     expected = {
         "desc": {
@@ -1904,6 +2029,7 @@ check("d.attribute-direct-fixtures", check_attribute_direct_fixtures)
 check("d.terms-direct-fixtures", check_terms_direct_fixtures)
 check("d.raw-sort-direct-fixtures", check_raw_sort_direct_fixtures)
 check("d.wildcard-direct-fixtures", check_wildcard_direct_fixtures)
+check("d.regex-direct-fixtures", check_regex_direct_fixtures)
 check("e.msearch-item-error", check_msearch_item_error)
 check("f.unknown-index-field-caps", check_unknown_index_field_caps)
 check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
@@ -1914,6 +2040,7 @@ check("f.recovery-after-failures", check_recovery_after_failures)
 check("g.attribute-grafana-filter-for-value", check_attribute_grafana_filter_for_value)
 check("g.terms-grafana-panels", check_terms_grafana_panels)
 check("g.wildcard-grafana", check_wildcard_grafana)
+check("g.regex-grafana", check_regex_grafana)
 check("g.raw-data-grafana", check_raw_data_grafana)
 check("g.collision-direct-http", check_collision_direct_http)
 check("g.collision-grafana", check_collision_grafana)
