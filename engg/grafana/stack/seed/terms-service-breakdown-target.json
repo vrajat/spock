@@ -1,0 +1,44 @@
+{
+  "refId": "A",
+  "datasource": {
+    "type": "grafana-opensearch-datasource",
+    "uid": "spock-attributes"
+  },
+  "query": "*",
+  "queryType": "lucene",
+  "luceneQueryType": "Metric",
+  "alias": "",
+  "metrics": [
+    {
+      "type": "count",
+      "id": "1"
+    }
+  ],
+  "bucketAggs": [
+    {
+      "id": "3",
+      "type": "terms",
+      "field": "container",
+      "settings": {
+        "min_doc_count": "1",
+        "size": "10",
+        "order": "desc",
+        "orderBy": "_term"
+      }
+    },
+    {
+      "id": "2",
+      "type": "date_histogram",
+      "field": "@timestamp",
+      "settings": {
+        "interval": "auto",
+        "min_doc_count": "0",
+        "trimEdges": "0"
+      }
+    }
+  ],
+  "format": "time_series",
+  "timeField": "@timestamp",
+  "intervalMs": 60000,
+  "maxDataPoints": 1000
+}

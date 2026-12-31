@@ -122,9 +122,73 @@ with a small `/tmp`, set `TMPDIR` to a larger scratch directory for the
 browser profile. The script resets the capture log like `drive.sh`, so run the
 checkout flows and attribute flows separately. To regenerate every fixture
 byte-identically from one stack, run `./run.sh`, then `./drive.sh`, sanitize,
-then `./drive_attributes.sh` and sanitize again; rerunning `./drive.sh` after
-`drive_attributes.sh` needs `attribute-logs` deleted first (or a fresh stack),
+then `./drive_attributes.sh` and sanitize again, then `./drive_terms.sh` and
+sanitize again; rerunning `./drive.sh` after `drive_attributes.sh` or
+`drive_terms.sh` needs `attribute-logs` deleted first (or a fresh stack),
 because the checkout `_cat/indices` capture lists every index in the cluster.
+
+### Terms-by-attribute panel and Raw Data capture (#31 item 3 / #37)
+
+    ./run.sh
+    ./drive_terms.sh
+    python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
+
+`drive_terms.sh` seeds its own `attribute-logs` index from the same
+`seed/attribute-mapping.json` and `seed/attribute-seed.ndjson` corpus (seven
+events; five in the fixed 2026-12-20T12:00:00.000Z–12:02:59.999Z range), then
+restarts Grafana and resets the capture log. The restart and fixed flow order
+are load-bearing for deterministic fixtures: in these captures stock Grafana
+issues `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true`
+for the first (terms + date-histogram) query and does not repeat it for the
+later terms-only query in the same process, so the plugin backend appears to
+cache the shard count per Grafana process. The capture cannot distinguish
+whether any terms group-by or only a terms + date-histogram query triggers the
+lookup. `drive_terms.sh` therefore restarts Grafana and runs
+`terms-service-breakdown` before `terms-only` so the lookup is always captured
+before the service-breakdown `_msearch` (and the reset keeps restart and seam
+traffic out of the fixtures). `drive_terms.py` then drives stock Grafana's
+own `POST /api/ds/query` with three panel target models from `seed/` and
+asserts the exact captured OpenSearch exchanges:
+
+1. `terms-service-breakdown` (`seed/terms-service-breakdown-target.json`) is
+   the stock Explore Metric query model for a Count (`id: 1`) grouped by the
+   `container` attribute with both bucket aggregations: Terms (`id: 3`,
+   field `container`, default settings `min_doc_count: 1`, `size: 10`,
+   `order: desc`, `orderBy: _term`) first and Date Histogram (`id: 2`,
+   field `@timestamp`, default settings `interval: auto`,
+   `min_doc_count: 0`, `trimEdges: 0`) second. With the fixed `intervalMs:
+   60000` / `maxDataPoints: 1000` panel request parameters, the stock backend
+   resolves `auto` to `1m`. It emits
+   `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true`
+   first, then `POST /_msearch?max_concurrent_shard_requests=5` with terms
+   `3` as the outer aggregation and date histogram `2` nested inside it (the
+   "terms over date_histogram" shape the service-breakdown panel needs).
+   Terms order is `{"_key": "desc"}` (term value descending, the stock UI
+   default), so outer buckets come back `worker, db, api`, not count order;
+   the field emitted is `container` (not `attrs.container`).
+2. `terms-only` (`seed/terms-only-target.json`) is the same panel with the
+   Date Histogram removed: only the Terms bucket aggregation (`id: 3`) remains.
+   In this fixed flow order (after the service-breakdown query in the same
+   Grafana process), stock Grafana emits one `POST /_msearch` and does not
+   repeat the `_settings` request; buckets are `worker` 3, `db` 1, `api` 1.
+3. `raw-data-sort` (`seed/raw-data-target.json`) is the stock panel/Explore
+   query type `Raw Data` (`luceneQueryType: RawData`, metric `raw_data` with
+   defaults `size: 500`, `order: desc`, `useTimeRange: true`; the hidden Date
+   Histogram retained in the target model is ignored by the backend). It emits
+   one `POST /_msearch` with `fields: [{"field": "@timestamp", "format":
+   "strict_date_optional_time_nanos"}]`, `size: 500`, and a two-entry
+   `sort`: `[{"@timestamp": {"order": "desc", "unmapped_type": "boolean"}},
+   {"_doc": {"order": "desc"}}]`. That second `_doc` sort entry is the exact
+   request behind GitHub #2 item 5's `[sort] supports a single field` report.
+   The stock OpenSearch response returns the five in-range hits newest first
+   (`at-end, success, other-service, retry, at-start`) with `sort` values
+   `[timestamp_ms, _doc]`.
+
+`drive_terms.py` asserts the complete request bodies, `_settings` ordering,
+aggregation JSON and response buckets/hits before the capture is sanitized.
+Regenerating writes only the three new fixtures (`terms-service-breakdown`,
+`terms-only`, `raw-data-sort`); every existing fixture file remains
+byte-unchanged.
 
 ## Sanitizing
 
@@ -151,5 +215,7 @@ sequence is simply `./run.sh && ./drive.sh` followed by sanitizing.
     seed/attribute-mapping.json, seed/attribute-seed.ndjson  attribute corpus (#31/#34)
     run.sh, drive.sh, drive_flows.py bring-up, checkout flow driving, assertions
     drive_attributes.sh, drive_filter_for_value.js  attribute click capture (Playwright)
+    drive_terms.sh, drive_terms.py  terms-by-attribute panel + Raw Data capture
+    seed/terms-*-target.json, seed/raw-data-target.json  panel target models
     sanitize.py, samples/           capture → fixtures, with a selftest
     .state/                          scratch (git-ignored): plugins, captures

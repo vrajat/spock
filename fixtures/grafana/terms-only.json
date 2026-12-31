@@ -1,0 +1,115 @@
+{
+  "label": "terms-only",
+  "source": ".state/captures/capture.jsonl: lines 4-5",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "attribute-logs",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "aggs": {
+                "3": {
+                  "terms": {
+                    "field": "container",
+                    "size": 10,
+                    "order": {
+                      "_key": "desc"
+                    },
+                    "min_doc_count": 1
+                  }
+                }
+              },
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "*"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 0
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 5,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": []
+              },
+              "aggregations": {
+                "3": {
+                  "doc_count_error_upper_bound": 0,
+                  "sum_other_doc_count": 0,
+                  "buckets": [
+                    {
+                      "key": "worker",
+                      "doc_count": 3
+                    },
+                    {
+                      "key": "db",
+                      "doc_count": 1
+                    },
+                    {
+                      "key": "api",
+                      "doc_count": 1
+                    }
+                  ]
+                }
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

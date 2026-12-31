@@ -99,6 +99,9 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `filter-for-value-title` | Collision reference: the same click on built-in field `title` emits `query_string.query: title:"checkout"`; response hits `at-end, success, retry, at-start` |
 | `count-panel` | Count metric, one-minute `date_histogram`: same filter, `size: 0`, buckets `2, 0, 1` including the empty minute |
 | `count-panel-body-timeout` | Same with query `body:timeout`: buckets `2, 1, 1` |
+| `terms-service-breakdown` | The stock service-breakdown panel shape: `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true` then `_msearch` with Terms `3` over Date Histogram `2`, field `container`, interval `1m`, buckets `worker/db/api` each with inner `worker=[2,1,0]`, `db=[0,1,0]`, `api=[0,0,1]` |
+| `terms-only` | The same Count grouped by `container` with only the Terms bucket (`3`): one `_msearch`, no `_settings`; buckets `worker=3, db=1, api=1` |
+| `raw-data-sort` | The stock `Raw Data` query type: one `_msearch` with `sort: [@timestamp desc, _doc desc]` (the two-entry sort behind GitHub #2 item 5's `[sort] supports a single field` report), `fields` echo, `size: 500`; hits `at-end, success, other-service, retry, at-start` |
 | `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
 | `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
@@ -146,6 +149,107 @@ collision requirement is recorded here for the implementation tests:
 - Flattened `_source` stays unchanged; the captured `filter-for-value`
   response pins the top-level attribute shape.
 
+## Terms-by-attribute panel and Raw Data (#31 item 3, #37)
+
+Regenerate with the same stack and the attribute corpus:
+
+```sh
+cd engg/grafana/stack
+./run.sh
+./drive_terms.sh
+python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
+```
+
+`drive_terms.sh` seeds `attribute-logs` (seven events; five inside the fixed
+2026-12-20T12:00:00.000Z–12:02:59.999Z range), restarts Grafana to clear the
+data source backend's cached shard count, resets the capture log, and drives
+stock Grafana's own `POST /api/ds/query` with the panel target models in
+`seed/terms-service-breakdown-target.json`, `seed/terms-only-target.json` and
+`seed/raw-data-target.json`. The capture is asserted before sanitizing; the
+three files added here are additive and existing fixtures stay byte-identical.
+The restart and fixed flow order matter: in these captures stock Grafana
+issues `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true`
+for the first (terms + date-histogram) query and does not repeat it for the
+later terms-only query in the same process, so the plugin backend appears to
+cache the shard count per Grafana process. The capture cannot distinguish
+whether any terms group-by or only a terms + date-histogram query triggers
+the lookup. `drive_terms.sh` therefore restarts Grafana and drives
+`terms-service-breakdown` before `terms-only` so the lookup is always present
+before the service-breakdown `_msearch` and the fixtures stay deterministic.
+The target models use a Count metric (`id: 1`) grouped by a Terms bucket
+aggregation on field `container`, the stock UI's default Terms settings and
+`interval: auto` with fixed `intervalMs: 60000` / `maxDataPoints: 1000`,
+which the stock backend resolves to `1m`.
+
+The three captured shapes:
+
+- **`terms-service-breakdown` is the service-breakdown panel** (`terms` over
+  `date_histogram`): one `GET` followed by one `_msearch`.
+  - `GET /attribute-logs/_settings/index.number_of_shards?flat_settings=true`
+    is emitted **before** `_msearch`; stock OpenSearch answers 200
+    `{"attribute-logs":{"settings":{"index.number_of_shards":"1"}}}`.
+  - The `_msearch` header is
+    `{"ignore_unavailable":true,"index":"attribute-logs","search_type":"query_then_fetch"}`.
+    The body has `size: 0`, the `@timestamp` range filter with
+    `format: "epoch_millis"` plus `query_string {analyze_wildcard: true,
+    query: "*"}`, and this aggregation JSON:
+    ```json
+    {"aggs":{"3":{
+      "terms":{"field":"container","size":10,"order":{"_key":"desc"},"min_doc_count":1},
+      "aggs":{"2":{"date_histogram":{
+        "field":"@timestamp","interval":"1m","min_doc_count":0,
+        "extended_bounds":{"min":1797768000000,"max":1797768179999},
+        "format":"epoch_millis"}}}}}}
+    ```
+    The attribute field is emitted as `container` (not `attrs.container`);
+    terms `3` is outer, date histogram `2` is inner; terms options are
+    `size: 10`, `min_doc_count: 1`, `order: {"_key": "desc"}` (the stock UI
+    default, term value descending); the date histogram has interval `1m`,
+    `min_doc_count: 0`, `extended_bounds` for the fixed range and
+    `format: "epoch_millis"`. There is no `sort`, `docvalue_fields` or
+    `fields` block on this size-0 metric request.
+  - The response has `status: 200`, `hits.total.value: 5` with no hits, and
+    outer terms buckets in `_key` order `worker` (`doc_count: 3`), `db` (`1`),
+    `api` (`1`). Each outer bucket has no `key_as_string` and carries inner
+    key `"2"` buckets for `1797768000000`, `1797768060000`, `1797768120000`
+    (keys and `key_as_string` both ascending, three buckets always emitted):
+    `worker` has `2, 1, 0`; `db` has `0, 1, 0`; `api` has `0, 0, 1`. Empty
+    inner buckets are present because `min_doc_count: 0` and
+    `extended_bounds` cover the full fixed range.
+- **`terms-only`** is the same Count grouped by `container` without the Date
+  Histogram (`seed/terms-only-target.json`). In this fixed flow order (after
+  the service-breakdown query in the same Grafana process), stock Grafana
+  emits one `POST /_msearch` and no `_settings` request. The body has the same range
+  and `query_string` filter, `size: 0`, and
+  `{"aggs":{"3":{"terms":{"field":"container","size":10,"order":{"_key":"desc"},"min_doc_count":1}}}}`
+  with no nested `aggs`. The response buckets are `worker=3, db=1, api=1`
+  (again `_key` descending, no `key_as_string`).
+- **`raw-data-sort`** is the stock panel/Explore `Raw Data` query type
+  (`seed/raw-data-target.json`: `luceneQueryType: "RawData"`, metric
+  `raw_data` with default settings `size: "500"`, `order: "desc"`,
+  `useTimeRange: true`; the retained hidden Date Histogram bucket agg in the
+  target model is ignored by the backend). It emits one `POST /_msearch` with
+  `size: 500`, no `aggs`, `fields: [{"field": "@timestamp", "format":
+  "strict_date_optional_time_nanos"}]` (no `docvalue_fields`), the same range
+  and `query_string` filter, and a **two-entry sort**:
+  ```json
+  {"sort":[{"@timestamp":{"order":"desc","unmapped_type":"boolean"}},
+           {"_doc":{"order":"desc"}}]}
+  ```
+  This is the request behind GitHub #2 item 5's `[sort] supports a single
+  field`: stock Raw Data appends `_doc` as a second sort key. Stock
+  OpenSearch answers 200 with `hits.total.value: 5` and hits ordered
+  `at-end, success, other-service, retry, at-start`; each hit has
+  `_score: null`, flattened `_source` (e.g. `container: api`), `fields`
+  `@timestamp` as `"2026-12-20T12:02:59.999Z"`, and `sort` as
+  `[timestamp_ms, _doc]` (`[1797768179999, 5]` down to
+  `[1797768000000, 1]`). The attribute corpus has no two documents sharing a
+  timestamp, so this fixture pins the two-entry `@timestamp desc, _doc desc`
+  request but does not pin `_doc` tie-break semantics; the queued Raw Data
+  implementation should cover a same-timestamp tie case separately. No
+  implementation change is part of this capture; the Raw Data sort stays
+  queued, and this fixture is its compatibility reference.
+
 ## What the capture proves
 
 Stock Grafana 13.4.1 with data source 2.34.9 pointed directly at a server
@@ -167,8 +271,11 @@ historical capture evidence for the API paths (the source-level reason is
 not as a deployed route: #22 comment 777 chose the direct-server integration
 with no OpenSearch plugin and no path prefix.
 
-`_settings` shard-count lookups (only metric queries with a terms group-by
-issue them) are covered by server tests
-(`tests/grafana.rs::settings_serves_the_shard_count_only_with_flat_settings`)
-rather than a capture fixture. PPL, SigV4, and OpenSearch Security-enabled
-traffic are not captured here (follow-up scope per the issues).
+In the captured flow order, `terms-service-breakdown` issues the `_settings`
+shard-count lookup before `_msearch`, while `terms-only` does not repeat it in
+the same Grafana process; the capture does not distinguish whether any terms
+group-by or only a terms + date-histogram query triggers the lookup. The stock
+server tests still cover its behavior
+(`tests/grafana.rs::settings_serves_the_shard_count_only_with_flat_settings`).
+PPL, SigV4, and OpenSearch Security-enabled traffic are not captured here
+(follow-up scope per the issues).

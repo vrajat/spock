@@ -1,0 +1,208 @@
+{
+  "label": "raw-data-sort",
+  "source": ".state/captures/capture.jsonl: lines 6-7",
+  "exchanges": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/_msearch",
+        "query": {
+          "max_concurrent_shard_requests": [
+            "5"
+          ]
+        },
+        "headers": {
+          "accept-encoding": "gzip",
+          "content-type": "application/x-ndjson",
+          "user-agent": "Grafana"
+        },
+        "body": {
+          "ndjson": [
+            {
+              "ignore_unavailable": true,
+              "index": "attribute-logs",
+              "search_type": "query_then_fetch"
+            },
+            {
+              "fields": [
+                {
+                  "field": "@timestamp",
+                  "format": "strict_date_optional_time_nanos"
+                }
+              ],
+              "query": {
+                "bool": {
+                  "filter": [
+                    {
+                      "range": {
+                        "@timestamp": {
+                          "format": "epoch_millis",
+                          "gte": 1797768000000,
+                          "lte": 1797768179999
+                        }
+                      }
+                    },
+                    {
+                      "query_string": {
+                        "analyze_wildcard": true,
+                        "query": "*"
+                      }
+                    }
+                  ]
+                }
+              },
+              "size": 500,
+              "sort": [
+                {
+                  "@timestamp": {
+                    "order": "desc",
+                    "unmapped_type": "boolean"
+                  }
+                },
+                {
+                  "_doc": {
+                    "order": "desc"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "response": {
+        "status": 200,
+        "content_type": "application/json; charset=UTF-8",
+        "body": {
+          "took": 0,
+          "responses": [
+            {
+              "took": 0,
+              "timed_out": false,
+              "_shards": {
+                "total": 1,
+                "successful": 1,
+                "skipped": 0,
+                "failed": 0
+              },
+              "hits": {
+                "total": {
+                  "value": 5,
+                  "relation": "eq"
+                },
+                "max_score": null,
+                "hits": [
+                  {
+                    "_index": "attribute-logs",
+                    "_id": "at-end",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-end",
+                      "@timestamp": 1797768179999,
+                      "title": "checkout",
+                      "body": "attribute row written by the api container",
+                      "container": "api"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:02:59.999Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768179999,
+                      5
+                    ]
+                  },
+                  {
+                    "_index": "attribute-logs",
+                    "_id": "success",
+                    "_score": null,
+                    "_source": {
+                      "id": "success",
+                      "@timestamp": 1797768105000,
+                      "title": "checkout",
+                      "body": "attribute row order completed in the worker",
+                      "container": "worker"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:45.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768105000,
+                      4
+                    ]
+                  },
+                  {
+                    "_index": "attribute-logs",
+                    "_id": "other-service",
+                    "_score": null,
+                    "_source": {
+                      "id": "other-service",
+                      "@timestamp": 1797768065000,
+                      "title": "payments",
+                      "body": "attribute row from the database container",
+                      "container": "db"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:01:05.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768065000,
+                      3
+                    ]
+                  },
+                  {
+                    "_index": "attribute-logs",
+                    "_id": "retry",
+                    "_score": null,
+                    "_source": {
+                      "id": "retry",
+                      "@timestamp": 1797768042000,
+                      "title": "checkout",
+                      "body": "attribute row retrying in the worker",
+                      "container": "worker"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:42.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768042000,
+                      2
+                    ]
+                  },
+                  {
+                    "_index": "attribute-logs",
+                    "_id": "at-start",
+                    "_score": null,
+                    "_source": {
+                      "id": "at-start",
+                      "@timestamp": 1797768000000,
+                      "title": "checkout",
+                      "body": "attribute row starting in the worker",
+                      "container": "worker"
+                    },
+                    "fields": {
+                      "@timestamp": [
+                        "2026-12-20T12:00:00.000Z"
+                      ]
+                    },
+                    "sort": [
+                      1797768000000,
+                      1
+                    ]
+                  }
+                ]
+              },
+              "status": 200
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
