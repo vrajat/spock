@@ -50,6 +50,34 @@ before warm-range collection, all-negative repair and synonym expansion, so cold
 same zero-store-read sync step. The captured stock Grafana request and collision contract are pinned in
 [`fixtures/grafana/README.md`](../fixtures/grafana/README.md).
 
+## OpenSearch `query_string` trailing-prefix wildcard
+
+In the OpenSearch `query_string` clause only, the first wildcard slice accepts one unquoted
+trailing-prefix wildcard as the **entire** query text when `analyze_wildcard: true` is set:
+`PREFIX*` (default fields `title` and `body`), `body:PREFIX*`, or `title:PREFIX*`. The prefix
+case is preserved and analyzed by each searched field's configured analyzer (so Spock's legacy
+analyzer lowercases both fields and does not split camelCase). A prefix must be non-empty, at
+most 256 UTF-8 bytes, contain no other wildcard/regex/quote/boolean/group/boost characters, and
+analyze to exactly one token per searched field; `analyze_wildcard: false` with a wildcard is a
+400 `illegal_argument_exception`. `PREFIX*`/`body:`/`title:` are the only accepted fields;
+`_id`, `attrs`, the configured timestamp, unknown fields, regex `/.../`, quoted phrases,
+composition with boolean/negation/boost/group syntax, and other wildcard shapes are explicit
+400 `illegal_argument_exception` before any store read. Existing `*` match-all (including its
+boolean compositions), quoted phrase-prefixes, ordinary `query_string` syntax, synonyms and
+bare-attribute resolution are unchanged. The classifier inspects the parsed grammar AST leaves rather than raw text, so existing grammar nodes stay on the native path: quoted phrase-prefix nodes anywhere in Boolean/grouped strings (`body:"running sh"* AND NOT body:shuttle`), ordinary quoted phrases containing literal punctuation (`?`, `*`, punctuation), stars inside existing `IN` sets or range bounds (`title:IN [w1 w2*]`, `title:[w* TO w9]`, brace ranges), match-all `*`, and `field:*` all keep their existing behavior and warmed paths. Only unquoted wildcard literal leaves are candidates for this slice; a query mixing an unquoted wildcard with other Boolean clauses or an existing grammar node still follows the bounded wildcard rejection rules.
+
+Warming enumerates the exact prefix dictionary ranges asynchronously across all searched fields
+and segments up to **`MAX_WILDCARD_PREFIX_TERMS = 1_000` entries** for the clause, rejecting with
+a 400 `illegal_argument_exception` naming the limit, field and prefix on overflow **before**
+warming any postings or range; accepted requests warm the admitted postings (positions off) in
+the following counted async round. Totals and histogram counts are exact, synchronous
+collection makes zero store reads, and a warm repeat makes zero requests/rounds. There is no
+index-format or analyzer change; regex execution, camelCase subtoken splitting and the
+`wildcard` query clause remain separate scopes. The native parser/library/CLI behavior in the
+rejected table below is unchanged: an unquoted `run*` is still rejected there. The captured
+Grafana requests and Spock-vs-stock analyzer differences are in
+[`fixtures/grafana/README.md`](../fixtures/grafana/README.md).
+
 ## Supported syntax
 
 | Family | Syntax | Warming on cold storage |

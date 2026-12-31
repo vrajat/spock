@@ -1,0 +1,11 @@
+{
+  "mappings": {
+    "properties": {
+      "@timestamp": { "type": "date" },
+      "id": { "type": "keyword" },
+      "title": { "type": "keyword" },
+      "body": { "type": "text" },
+      "service": { "type": "keyword" }
+    }
+  }
+}

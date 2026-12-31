@@ -1,0 +1,24 @@
+{"index":{"_index":"wildcard-logs","_id":"http-lower"}}
+{"id":"http-lower","@timestamp":1797768000000,"title":"HttpService","service":"edge","body":"http request handled"}
+{"index":{"_index":"wildcard-logs","_id":"other"}}
+{"id":"other","@timestamp":1797768005000,"title":"Other","service":"db","body":"database connection timeout"}
+{"index":{"_index":"wildcard-logs","_id":"http-camel"}}
+{"id":"http-camel","@timestamp":1797768030000,"title":"Service","service":"edge","body":"HttpClient opened a connection"}
+{"index":{"_index":"wildcard-logs","_id":"http-upper"}}
+{"id":"http-upper","@timestamp":1797768060000,"title":"HTTP","service":"edge","body":"HTTP request retried"}
+{"index":{"_index":"wildcard-logs","_id":"http-standalone"}}
+{"id":"http-standalone","@timestamp":1797768090000,"title":"Service","service":"edge","body":"Http response completed"}
+{"index":{"_index":"wildcard-logs","_id":"https-lower"}}
+{"id":"https-lower","@timestamp":1797768120000,"title":"Service","service":"edge","body":"https endpoint exposed"}
+{"index":{"_index":"wildcard-logs","_id":"myhttp-camel"}}
+{"id":"myhttp-camel","@timestamp":1797768150000,"title":"Service","service":"edge","body":"MyHttpClient wrapper in use"}
+{"index":{"_index":"wildcard-logs","_id":"http-split"}}
+{"id":"http-split","@timestamp":1797768170000,"title":"Service","service":"edge","body":"Http.Client and Http-Server names"}
+{"index":{"_index":"wildcard-logs","_id":"httpclient-lower"}}
+{"id":"httpclient-lower","@timestamp":1797768179999,"title":"Service","service":"edge","body":"httpclient raw token"}
+{"index":{"_index":"wildcard-logs","_id":"http-title-only"}}
+{"id":"http-title-only","@timestamp":1797768020000,"title":"HttpOnly","service":"edge","body":"control record starting here"}
+{"index":{"_index":"wildcard-logs","_id":"http-title-lower-only"}}
+{"id":"http-title-lower-only","@timestamp":1797768025000,"title":"httpOnly","service":"edge","body":"control record lower title"}
+{"index":{"_index":"wildcard-logs","_id":"http-title-upper-only"}}
+{"id":"http-title-upper-only","@timestamp":1797768050000,"title":"HTTP","service":"edge","body":"control record upper title"}

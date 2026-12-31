@@ -2753,3 +2753,458 @@ async fn raw_data_sort_rejections_are_explicit_through_http() {
         "msearch rejected sort read storage"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// Wildcard query_string (#43): captured Grafana `Http*` replay on Spock's analyzed fields
+
+/// The twelve-document wildcard corpus from `engg/grafana/stack/seed/wildcard-seed.ndjson`:
+/// `(id, epoch_ms, title, body, service)`.
+const WILDCARD_CORPUS: [(&str, i64, &str, &str, &str); 12] = [
+    (
+        "http-lower",
+        1_797_768_000_000,
+        "HttpService",
+        "http request handled",
+        "edge",
+    ),
+    (
+        "other",
+        1_797_768_005_000,
+        "Other",
+        "database connection timeout",
+        "db",
+    ),
+    (
+        "http-camel",
+        1_797_768_030_000,
+        "Service",
+        "HttpClient opened a connection",
+        "edge",
+    ),
+    (
+        "http-upper",
+        1_797_768_060_000,
+        "HTTP",
+        "HTTP request retried",
+        "edge",
+    ),
+    (
+        "http-standalone",
+        1_797_768_090_000,
+        "Service",
+        "Http response completed",
+        "edge",
+    ),
+    (
+        "https-lower",
+        1_797_768_120_000,
+        "Service",
+        "https endpoint exposed",
+        "edge",
+    ),
+    (
+        "myhttp-camel",
+        1_797_768_150_000,
+        "Service",
+        "MyHttpClient wrapper in use",
+        "edge",
+    ),
+    (
+        "http-split",
+        1_797_768_170_000,
+        "Service",
+        "Http.Client and Http-Server names",
+        "edge",
+    ),
+    (
+        "httpclient-lower",
+        1_797_768_179_999,
+        "Service",
+        "httpclient raw token",
+        "edge",
+    ),
+    (
+        "http-title-only",
+        1_797_768_020_000,
+        "HttpOnly",
+        "control record starting here",
+        "edge",
+    ),
+    (
+        "http-title-lower-only",
+        1_797_768_025_000,
+        "httpOnly",
+        "control record lower title",
+        "edge",
+    ),
+    (
+        "http-title-upper-only",
+        1_797_768_050_000,
+        "HTTP",
+        "control record upper title",
+        "edge",
+    ),
+];
+
+const WILDCARD_INDEX: &str = "wildcard-logs";
+const WILDCARD_OVERFLOW_INDEX: &str = "wildcard-overflow";
+
+const WILDCARD_FULL_IDS: [&str; 10] = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-title-upper-only",
+    "http-camel",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+];
+
+const WILDCARD_BODY_IDS: [&str; 7] = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-camel",
+    "http-lower",
+];
+
+const WILDCARD_TITLE_IDS: [&str; 5] = [
+    "http-upper",
+    "http-title-upper-only",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+];
+
+fn wildcard_bulk_lines(index: &str) -> String {
+    let mut out = String::new();
+    for (id, ms, title, body, service) in WILDCARD_CORPUS {
+        let action = json!({"index": {"_index": index, "_id": id}});
+        let source = json!({
+            "id": id,
+            "@timestamp": ms,
+            "title": title,
+            "body": body,
+            "service": service,
+        });
+        out.push_str(&format!("{action}\n{source}\n"));
+    }
+    out
+}
+
+async fn wildcard_root() -> (TempDir, TempDir, Namespace, IndexRef) {
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(WILDCARD_INDEX).unwrap();
+    create_index(&index, Some(TS_FIELD)).await;
+    let bulk = wildcard_bulk_lines(WILDCARD_INDEX);
+    load_bulk(&index, batch_dir.path(), "wildcard-seed.ndjson", &bulk, 1).await;
+    (root_dir, batch_dir, ns, index)
+}
+
+async fn wildcard_overflow_root() -> (TempDir, TempDir, Namespace, IndexRef) {
+    let root_dir = TempDir::new().unwrap();
+    let batch_dir = TempDir::new().unwrap();
+    let ns = root(root_dir.path()).namespace("ns").unwrap();
+    let index = ns.index(WILDCARD_OVERFLOW_INDEX).unwrap();
+    create_index(&index, Some(TS_FIELD)).await;
+    let mut bulk = String::new();
+    for i in 0..1_001 {
+        let id = format!("cap-{i}");
+        let action = json!({"index": {"_index": WILDCARD_OVERFLOW_INDEX, "_id": id}});
+        let source = json!({
+            "id": id,
+            "@timestamp": TS_BASE_MS + i as i64,
+            "title": "filler",
+            "body": format!("p{i:04}"),
+        });
+        bulk.push_str(&format!("{action}\n{source}\n"));
+    }
+    load_bulk(
+        &index,
+        batch_dir.path(),
+        "wildcard-overflow.ndjson",
+        &bulk,
+        1,
+    )
+    .await;
+    (root_dir, batch_dir, ns, index)
+}
+
+/// The captured `wildcard-http-star` request replays through HTTP `_search` and `_msearch`
+/// with Spock's analyzed `title`/`body` expected IDs and 1m buckets; the captured regex request
+/// stays a 400; rejected wildcard forms return explicit 400s without storage reads.
+#[tokio::test]
+async fn wildcard_fixtures_replay_spock_expected_hits_and_buckets() {
+    let (_root, _batches, ns, index) = wildcard_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    let body = fixture_request_body("wildcard-http-star.json");
+    assert_eq!(
+        body["query"]["bool"]["filter"][1]["query_string"]["query"],
+        "Http*"
+    );
+    assert_eq!(
+        body["query"]["bool"]["filter"][1]["query_string"]["analyze_wildcard"],
+        true
+    );
+    let first = server.search(WILDCARD_INDEX, body.clone()).await;
+    assert_eq!(hit_ids(&first), WILDCARD_FULL_IDS);
+    assert_eq!(first["hits"]["total"]["value"], 10);
+    assert_eq!(first["hits"]["max_score"], Value::Null);
+    assert!(
+        first["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["_score"].is_null())
+    );
+    assert_eq!(first["aggregations"], pinned_histogram("1", [5, 2, 3]));
+    let full_ids = hit_ids(&first);
+    for included in [
+        "http-title-only",
+        "http-title-lower-only",
+        "http-title-upper-only",
+        "http-camel",
+        "https-lower",
+    ] {
+        assert!(
+            full_ids.iter().any(|id| id == included),
+            "{included}: {full_ids:?}"
+        );
+    }
+    for excluded in ["other", "myhttp-camel"] {
+        assert!(
+            !full_ids.iter().any(|id| id == excluded),
+            "{excluded}: {full_ids:?}"
+        );
+    }
+
+    // Warm repeat returns the same response and reads no storage.
+    let warmed = store.counters().snapshot();
+    let again = server.search(WILDCARD_INDEX, body.clone()).await;
+    assert_eq!(without_took(again), without_took(first.clone()));
+    assert_eq!(
+        store.counters().snapshot(),
+        warmed,
+        "warm wildcard _search read storage"
+    );
+
+    // The captured NDJSON `_msearch` envelope replays with the same Spock response.
+    let exchange = fixture("wildcard-http-star.json")["exchanges"][0].clone();
+    let ndjson = exchange_ndjson(&exchange);
+    let (status, ctype, envelope) = server
+        .send(
+            "POST",
+            "/_msearch?max_concurrent_shard_requests=5",
+            Some(&Value::String(ndjson)),
+        )
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    let items = envelope["responses"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{envelope}");
+    assert_eq!(items[0]["status"], 200, "{envelope}");
+    assert_eq!(
+        without_took_and_status(items[0].clone()),
+        without_took(first.clone()),
+        "captured wildcard _msearch item"
+    );
+
+    // Scoped forms on Spock's analyzed fields, with exact IDs and 1m buckets.
+    for (query, expected_ids, buckets) in [
+        ("body:Http*", &WILDCARD_BODY_IDS[..], [2, 2, 3]),
+        ("title:Http*", &WILDCARD_TITLE_IDS[..], [4, 1, 0]),
+    ] {
+        let mut variant = body.clone();
+        variant["query"]["bool"]["filter"][1]["query_string"]["query"] = json!(query);
+        let resp = server.search(WILDCARD_INDEX, variant).await;
+        assert_eq!(hit_ids(&resp), expected_ids, "{query}");
+        assert_eq!(
+            resp["hits"]["total"]["value"],
+            expected_ids.len() as u64,
+            "{query}"
+        );
+        assert_eq!(
+            resp["aggregations"],
+            pinned_histogram("1", buckets),
+            "{query}"
+        );
+    }
+
+    // The captured regex request remains an explicit 400 `illegal_argument_exception` on both
+    // `_search` and `_msearch`, with no hits or data leaked.
+    let regex_body = fixture_request_body("wildcard-regex-http-dot-star.json");
+    assert_eq!(
+        regex_body["query"]["bool"]["filter"][1]["query_string"]["query"],
+        "/Http.*/"
+    );
+    let (status, _, error) = server
+        .send(
+            "POST",
+            &format!("/{WILDCARD_INDEX}/_search"),
+            Some(&regex_body),
+        )
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"]["type"], "illegal_argument_exception",
+        "{error}"
+    );
+    assert!(error.get("hits").is_none(), "{error}");
+    assert!(
+        error["error"]["reason"].as_str().unwrap().contains("regex"),
+        "{error}"
+    );
+    let regex_exchange = fixture("wildcard-regex-http-dot-star.json")["exchanges"][0].clone();
+    let regex_ndjson = exchange_ndjson(&regex_exchange);
+    let (status, _, regex_envelope) = server
+        .send(
+            "POST",
+            "/_msearch?max_concurrent_shard_requests=5",
+            Some(&Value::String(regex_ndjson)),
+        )
+        .await;
+    assert_eq!(status, 200, "{regex_envelope}");
+    let item = &regex_envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(
+        item["error"]["type"], "illegal_argument_exception",
+        "{item}"
+    );
+    assert!(item.get("hits").is_none(), "{item}");
+
+    // Invalid wildcard shapes reject through `_search` and `_msearch` before any storage read.
+    let bad = json!({
+        "query": {"query_string": {
+            "analyze_wildcard": true,
+            "query": "body:Http.Client*"
+        }},
+        "size": 10
+    });
+    let before = store.counters().snapshot();
+    let (status, _, error) = server
+        .send("POST", &format!("/{WILDCARD_INDEX}/_search"), Some(&bad))
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"]["type"], "illegal_argument_exception",
+        "{error}"
+    );
+    assert!(
+        error["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("exactly one token"),
+        "{error}"
+    );
+    assert!(error.get("hits").is_none(), "{error}");
+    let disabled = json!({
+        "query": {"query_string": {"analyze_wildcard": false, "query": "body:Http*"}},
+        "size": 10
+    });
+    let (status, _, error) = server
+        .send(
+            "POST",
+            &format!("/{WILDCARD_INDEX}/_search"),
+            Some(&disabled),
+        )
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"]["type"], "illegal_argument_exception",
+        "{error}"
+    );
+    assert!(
+        error["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("analyze_wildcard"),
+        "{error}"
+    );
+    let bad_ndjson = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"index": WILDCARD_INDEX})).unwrap(),
+        serde_json::to_string(&bad).unwrap()
+    );
+    let (status, _, envelope) = server
+        .send("POST", "/_msearch", Some(&Value::String(bad_ndjson)))
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    let item = &envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(
+        item["error"]["type"], "illegal_argument_exception",
+        "{item}"
+    );
+    assert!(item.get("hits").is_none(), "{item}");
+    assert_eq!(
+        store.counters().snapshot(),
+        before,
+        "rejected wildcard requests read storage"
+    );
+}
+
+/// Wildcard overflow maps to the existing 400 `illegal_argument_exception` shape on both HTTP
+/// `_search` and `_msearch` before postings are warmed.
+#[tokio::test]
+async fn wildcard_overflow_is_explicit_400_through_search_and_msearch() {
+    let (_root, _batches, ns, index) = wildcard_overflow_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    let body = json!({
+        "query": {"query_string": {"analyze_wildcard": true, "query": "body:p*"}},
+        "size": 0
+    });
+    let (status, _, error) = server
+        .send(
+            "POST",
+            &format!("/{WILDCARD_OVERFLOW_INDEX}/_search"),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"]["type"], "illegal_argument_exception",
+        "{error}"
+    );
+    let reason = error["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("limit 1000"), "{reason}");
+    assert!(reason.contains("field [body]"), "{reason}");
+    assert!(reason.contains("\"p\""), "{reason}");
+    assert!(error.get("hits").is_none(), "{error}");
+
+    // The overflow only reads the dictionary round; it never warms postings or ranges.
+    let ndjson = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"index": WILDCARD_OVERFLOW_INDEX})).unwrap(),
+        serde_json::to_string(&body).unwrap()
+    );
+    let before = store.counters().snapshot();
+    let (status, _, envelope) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    let item = &envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(
+        item["error"]["type"], "illegal_argument_exception",
+        "{item}"
+    );
+    let reason = item["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("limit 1000"), "{reason}");
+    assert!(reason.contains("field [body]"), "{reason}");
+    assert!(item.get("hits").is_none(), "{item}");
+    let delta = store.counters().snapshot().since(&before);
+    assert!(
+        delta.rounds() <= 1,
+        "overflow must not warm postings: {delta:?}"
+    );
+}

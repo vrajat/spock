@@ -6,3 +6,4 @@ pub mod search;
 pub mod sort;
 pub mod synonyms;
 pub mod terms;
+pub mod wildcard;

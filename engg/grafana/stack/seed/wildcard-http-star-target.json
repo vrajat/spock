@@ -1,0 +1,25 @@
+{
+  "refId": "A",
+  "datasource": {
+    "type": "grafana-opensearch-datasource",
+    "uid": "spock-wildcard"
+  },
+  "query": "Http*",
+  "queryType": "lucene",
+  "luceneQueryType": "",
+  "alias": "",
+  "metrics": [
+    {
+      "id": "1",
+      "type": "logs",
+      "settings": {
+        "size": "500"
+      }
+    }
+  ],
+  "bucketAggs": [],
+  "format": "logs",
+  "timeField": "@timestamp",
+  "intervalMs": 60000,
+  "maxDataPoints": 1000
+}

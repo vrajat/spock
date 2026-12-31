@@ -22,6 +22,9 @@ use spock::query::search::{MAX_BUCKETS, SearchRequest};
 use spock::query::terms::{
     self, MAX_CANDIDATE_TERMS, MAX_NESTED_BUCKETS, MAX_OUTER_BUCKETS, MAX_POSTINGS_WARM_BYTES,
 };
+use spock::query::wildcard::{
+    MAX_WILDCARD_PREFIX_BYTES, MAX_WILDCARD_PREFIX_TERMS, validate_prefix,
+};
 use spock::reader::{Reader, ReaderConfig};
 use spock::storage::{Counters, Counts, Kind};
 use spock::table::snapshot::SnapshotBuilder;
@@ -3524,6 +3527,8 @@ async fn query_string_matches_native_inside_filter_and_with_synonyms() {
         ("body:\"w1 w\"*", "body:\"w1 w\"*"),
         ("body:w3^2", "body:w3^2"),
         ("body:IN [w1 w2]", "body:IN [w1 w2]"),
+        ("title:IN [w1 w2*]", "title:IN [w1 w2*]"),
+        ("title:[w* TO w9]", "title:[w* TO w9]"),
         ("body:[w1 TO w5]", "body:[w1 TO w5]"),
     ];
     for (q, native) in cases {
@@ -3547,7 +3552,7 @@ async fn query_string_matches_native_inside_filter_and_with_synonyms() {
         "filter query_string",
     )
     .await;
-    // The native parser's wildcard rejection surfaces unchanged.
+    // A prefix wildcard without analyze_wildcard: true is rejected explicitly before storage.
     let r = open(&f).await;
     let e = r
         .search_dsl(&req(
@@ -3557,7 +3562,7 @@ async fn query_string_matches_native_inside_filter_and_with_synonyms() {
         .unwrap_err();
     assert_eq!(e.status, 400, "{e}");
     assert_eq!(e.kind, "illegal_argument_exception", "{e}");
-    assert!(e.reason.contains("single-word wildcard literal"), "{e}");
+    assert!(e.reason.contains("analyze_wildcard"), "{e}");
 
     // Synonyms compose through the same parser: query_string finds the expanded documents
     // and matches the native query exactly.
@@ -5147,7 +5152,7 @@ async fn query_string_bare_attributes_resolve_like_explicit_attrs() {
         assert!(e.reason.contains(needle), "{q}: {e}");
     }
 
-    // Wildcard and multi-word phrase handling matches the explicit attrs path.
+    // Wildcard attribute queries stay rejected; wildcard expansion covers only title/body.
     let e = r
         .search_dsl(&req(json!({
             "query": {"query_string": {"query": "container:api*", "analyze_wildcard": true}}
@@ -5156,7 +5161,7 @@ async fn query_string_bare_attributes_resolve_like_explicit_attrs() {
         .unwrap_err();
     assert_eq!(e.status, 400, "{e}");
     assert_eq!(e.kind, "illegal_argument_exception", "{e}");
-    assert!(e.reason.contains("single-word wildcard literal"), "{e}");
+    assert!(e.reason.contains("wildcard on field [container]"), "{e}");
 
     let bare_err = r
         .search_dsl(&req(json!({
@@ -6495,4 +6500,837 @@ async fn terms_aggregations_alias_and_date_histogram_wire_compatibility() {
     want.as_object_mut().unwrap().remove("took");
     want.as_object_mut().unwrap().remove("status");
     assert_eq!(got, want);
+}
+
+// ---------------------------------------------------------------------------------------
+// Bounded trailing-prefix wildcard query_string (#43)
+
+/// The twelve-document wildcard corpus from `engg/grafana/stack/seed/wildcard-seed.ndjson`:
+/// `(id, epoch_ms, title, body, service)`.
+const WILDCARD_CORPUS: [(&str, i64, &str, &str, &str); 12] = [
+    (
+        "http-lower",
+        1_797_768_000_000,
+        "HttpService",
+        "http request handled",
+        "edge",
+    ),
+    (
+        "other",
+        1_797_768_005_000,
+        "Other",
+        "database connection timeout",
+        "db",
+    ),
+    (
+        "http-camel",
+        1_797_768_030_000,
+        "Service",
+        "HttpClient opened a connection",
+        "edge",
+    ),
+    (
+        "http-upper",
+        1_797_768_060_000,
+        "HTTP",
+        "HTTP request retried",
+        "edge",
+    ),
+    (
+        "http-standalone",
+        1_797_768_090_000,
+        "Service",
+        "Http response completed",
+        "edge",
+    ),
+    (
+        "https-lower",
+        1_797_768_120_000,
+        "Service",
+        "https endpoint exposed",
+        "edge",
+    ),
+    (
+        "myhttp-camel",
+        1_797_768_150_000,
+        "Service",
+        "MyHttpClient wrapper in use",
+        "edge",
+    ),
+    (
+        "http-split",
+        1_797_768_170_000,
+        "Service",
+        "Http.Client and Http-Server names",
+        "edge",
+    ),
+    (
+        "httpclient-lower",
+        1_797_768_179_999,
+        "Service",
+        "httpclient raw token",
+        "edge",
+    ),
+    (
+        "http-title-only",
+        1_797_768_020_000,
+        "HttpOnly",
+        "control record starting here",
+        "edge",
+    ),
+    (
+        "http-title-lower-only",
+        1_797_768_025_000,
+        "httpOnly",
+        "control record lower title",
+        "edge",
+    ),
+    (
+        "http-title-upper-only",
+        1_797_768_050_000,
+        "HTTP",
+        "control record upper title",
+        "edge",
+    ),
+];
+
+fn wildcard_doc(id: &str, ts: i64, title: &str, body: &str, service: &str) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url: None,
+        fields: BTreeMap::from([
+            ("id".to_string(), Attr::Str(id.to_string())),
+            ("service".to_string(), Attr::Str(service.to_string())),
+        ]),
+        timestamp: Some(ts),
+    }
+}
+
+/// Fillers per segment keep segment files above one 16 KiB block so cold queries read storage.
+const WILDCARD_FILLERS_PER_SEGMENT: usize = 200;
+
+/// Three segments of the wildcard corpus, preserving the seed's timestamps, with non-matching
+/// filler documents like `grafana_fixture` so cold queries fetch blocks during warm-up.
+async fn wildcard_fixture() -> TsFixture {
+    let mut it = WILDCARD_CORPUS
+        .into_iter()
+        .map(|(id, ts, title, body, service)| wildcard_doc(id, ts, title, body, service));
+    let mut segs = vec![
+        it.by_ref().take(4).collect::<Vec<_>>(),
+        it.by_ref().take(4).collect::<Vec<_>>(),
+        it.by_ref().collect::<Vec<_>>(),
+    ];
+    for (n, seg) in segs.iter_mut().enumerate() {
+        for i in 0..WILDCARD_FILLERS_PER_SEGMENT {
+            let id = format!("filler-{n}-{i}");
+            let body = (0..20)
+                .map(|j| format!("u{}x{}x{j}", n, i))
+                .collect::<Vec<_>>()
+                .join(" ");
+            seg.push(Doc {
+                id,
+                title: "filler".to_string(),
+                body,
+                url: None,
+                fields: BTreeMap::new(),
+                timestamp: Some(TS_BASE_MS + (i as i64) * 50 + n as i64),
+            });
+        }
+    }
+    TsFixture::build_segments(segs, &[]).await
+}
+
+/// Spock's legacy analyzer lowercases both `title` and `body`, so `Http*` matches the
+/// title-only controls that stock's keyword `title` excluded (`HttpOnly`, `httpOnly`, `HTTP`).
+const WILDCARD_FULL_IDS: [&str; 10] = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-title-upper-only",
+    "http-camel",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+];
+
+const WILDCARD_BODY_IDS: [&str; 7] = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-camel",
+    "http-lower",
+];
+
+const WILDCARD_TITLE_IDS: [&str; 5] = [
+    "http-upper",
+    "http-title-upper-only",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+];
+
+fn wildcard_request(query: &str) -> Value {
+    let mut body = fixture_request_body("wildcard-http-star.json");
+    body["query"]["bool"]["filter"][1]["query_string"]["query"] = json!(query);
+    body
+}
+
+fn wildcard_hits_by_id(fixture: &Value) -> BTreeMap<String, Value> {
+    fixture["exchanges"][0]["response"]["body"]["responses"][0]["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| (hit["_id"].as_str().unwrap().to_string(), hit.clone()))
+        .collect()
+}
+
+/// Replays the captured Grafana `Http*` request on Spock's analyzed `title`/`body` corpus,
+/// pins the Spock expected hit IDs, sort/fields/source and 1m buckets, and verifies body/title
+/// scopes, camelCase analysis, nested-bool plan collection, zero sync reads and warm repeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn wildcard_prefix_forms_match_spock_corpus_and_buckets() {
+    let f = wildcard_fixture().await;
+    let reader = open_ts(&f).await;
+    let captured = grafana_fixture_file("wildcard-http-star.json");
+    let expected_sources = wildcard_hits_by_id(&captured);
+    let request = Request::parse(&fixture_request_body("wildcard-http-star.json")).unwrap();
+
+    let (resp, cold) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert!(
+        cold.rounds() >= 2,
+        "cold wildcard should have dictionary and postings rounds: {cold:?}"
+    );
+    assert!(
+        cold.total_requests() > 0,
+        "cold wildcard should read storage: {cold:?}"
+    );
+    assert_eq!(
+        ids(&resp),
+        WILDCARD_FULL_IDS,
+        "Spock lowercased title controls match Http*"
+    );
+    assert_eq!(resp.hits.total.value, 10);
+    assert_eq!(resp.hits.max_score, None);
+    assert!(resp.hits.hits.iter().all(|h| h.score.is_none()));
+    let value = serde_json::to_value(&resp).unwrap();
+    assert_eq!(value["aggregations"], pinned_buckets("1", [5, 2, 3]));
+    for (i, hit) in resp.hits.hits.iter().enumerate() {
+        let id = &WILDCARD_FULL_IDS[i];
+        let (_, ts, title, body, service) = WILDCARD_CORPUS
+            .iter()
+            .find(|(cid, ..)| cid == id)
+            .unwrap_or_else(|| panic!("{id} is not in the corpus"));
+        assert_eq!(
+            hit.source.as_ref().unwrap(),
+            &json!({
+                "id": id,
+                "@timestamp": ts,
+                "title": title,
+                "service": service,
+                "body": body,
+            }),
+            "{id}: flattened _source"
+        );
+        assert_eq!(hit.sort, Some(vec![Some(*ts)]), "{id}: sort");
+        let fields = serde_json::to_value(&hit.fields).unwrap();
+        if let Some(expected) = expected_sources.get(*id) {
+            assert_eq!(fields, expected["fields"], "{id}: fields echo");
+            assert_eq!(
+                serde_json::to_value(&hit.sort).unwrap(),
+                expected["sort"],
+                "{id}: sort"
+            );
+        } else {
+            let formatted = match *id {
+                "http-title-lower-only" => "2026-12-20T12:00:25.000Z",
+                "http-title-upper-only" => "2026-12-20T12:00:50.000Z",
+                other => panic!("{other}: missing expected fields echo"),
+            };
+            assert_eq!(
+                fields,
+                json!({"@timestamp": [formatted]}),
+                "{id}: fields echo"
+            );
+        }
+    }
+
+    // Warm repeat: same hits/buckets, zero requests and zero rounds.
+    let warmed = counts_ts(&f);
+    let (again, repeat) = reader.search_dsl_with_counts(&request).await.unwrap();
+    assert_eq!(again.hits, resp.hits);
+    assert_eq!(again.aggregations, resp.aggregations);
+    assert_eq!(repeat.total_requests(), 0, "warm repeat: {repeat:?}");
+    assert_eq!(repeat.rounds(), 0, "warm repeat: {repeat:?}");
+    assert_eq!(counts_ts(&f), warmed, "warm repeat counters");
+
+    // Fresh reader: the async warm reads, then the sync collect step reads zero storage.
+    let sync_reader = open_ts(&f).await;
+    let view = sync_reader.view();
+    let s = view.searcher().unwrap();
+    let query = request.query.translate(s).unwrap();
+    let before_warm = counts_ts(&f);
+    let warmed_query = s.warm(query, 500).await.unwrap();
+    let warm = counts_ts(&f).since(&before_warm);
+    assert!(warm.total_requests() > 0, "cold warm: {warm:?}");
+    assert!(warm.rounds() >= 1, "cold warm rounds: {warm:?}");
+    let before_sync = counts_ts(&f);
+    let collected = warmed_query.collect().await.unwrap();
+    let sync = counts_ts(&f).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe_counts(&sync)
+    );
+    assert_eq!(sync.rounds(), 0, "sync rounds: {sync:?}");
+    let result = warmed_query.hits_page(collected, 0, 500).await.unwrap();
+    assert_eq!(result.hits.len(), 10);
+
+    // body:Http* excludes the title-only controls; title:Http* includes all three controls.
+    let body_request = Request::parse(&wildcard_request("body:Http*")).unwrap();
+    let (body_resp, _) = reader.search_dsl_with_counts(&body_request).await.unwrap();
+    assert_eq!(ids(&body_resp), WILDCARD_BODY_IDS);
+    assert_eq!(body_resp.hits.total.value, 7);
+    assert_eq!(
+        serde_json::to_value(&body_resp).unwrap()["aggregations"],
+        pinned_buckets("1", [2, 2, 3])
+    );
+    let title_request = Request::parse(&wildcard_request("title:Http*")).unwrap();
+    let (title_resp, _) = reader.search_dsl_with_counts(&title_request).await.unwrap();
+    assert_eq!(ids(&title_resp), WILDCARD_TITLE_IDS);
+    assert_eq!(title_resp.hits.total.value, 5);
+    assert_eq!(
+        serde_json::to_value(&title_resp).unwrap()["aggregations"],
+        pinned_buckets("1", [4, 1, 0])
+    );
+
+    // Case is preserved into each configured analyzer, which lowercases both Spock fields.
+    for query in ["HTTP*", "http*", "body:HTTP*", "title:http*"] {
+        let req = Request::parse(&wildcard_request(query)).unwrap();
+        let (got, _) = reader.search_dsl_with_counts(&req).await.unwrap();
+        let want = if query.starts_with("body:") {
+            WILDCARD_BODY_IDS.as_slice()
+        } else if query.starts_with("title:") {
+            WILDCARD_TITLE_IDS.as_slice()
+        } else {
+            WILDCARD_FULL_IDS.as_slice()
+        };
+        assert_eq!(ids(&got), want, "{query}");
+    }
+
+    // CamelCase is not split: Http* misses MyHttpClient, while MyHttp* finds its token.
+    let my_request = Request::parse(&wildcard_request("body:MyHttp*")).unwrap();
+    let (my_resp, _) = reader.search_dsl_with_counts(&my_request).await.unwrap();
+    assert_eq!(ids(&my_resp), ["myhttp-camel"]);
+
+    // Plans are collected through nested bool/filter clauses (not only top-level downcasts),
+    // including multiple wildcard clauses in one bool.
+    let nested = run(
+        &reader,
+        json!({
+            "query": {"bool": {"should": [
+                {"query_string": {"analyze_wildcard": true, "query": "title:Http*"}},
+                {"query_string": {"analyze_wildcard": true, "query": "body:Http*"}}
+            ]}},
+            "size": 100
+        }),
+    )
+    .await;
+    assert_eq!(
+        sorted(ids(&nested)),
+        sorted(WILDCARD_FULL_IDS.iter().map(|s| s.to_string()).collect())
+    );
+    assert_eq!(nested.hits.total.value, 10);
+
+    // Existing match-all and quoted phrase-prefix forms stay on the unchanged parser path.
+    let all = run(
+        &reader,
+        json!({"query": {"query_string": {"query": "*"}}, "size": 100}),
+    )
+    .await;
+    assert_eq!(
+        all.hits.total.value,
+        (12 + 3 * WILDCARD_FILLERS_PER_SEGMENT) as u64
+    );
+    let phrase = run(
+        &reader,
+        json!({"query": {"query_string": {"query": "body:\"http request\"*"}}, "size": 100}),
+    )
+    .await;
+    assert_eq!(sorted(ids(&phrase)), ["http-lower", "http-upper"]);
+}
+
+/// Every rejected wildcard/regex shape is an explicit 400 before any store read, including
+/// nested bool/filter placements and all field/size/character/composition rejections.
+#[tokio::test(flavor = "multi_thread")]
+async fn wildcard_rejects_bad_shapes_before_any_store_read() {
+    let f = wildcard_fixture().await;
+    let reader = open_ts(&f).await;
+    let view = reader.view();
+
+    let empty = validate_prefix("").unwrap_err();
+    assert_eq!(empty.status, 400);
+    assert_eq!(empty.kind, "illegal_argument_exception");
+    assert!(empty.reason.contains("empty"), "{empty}");
+
+    let long = format!("{}*", "a".repeat(MAX_WILDCARD_PREFIX_BYTES + 1));
+    let multibyte = format!("{}*", "é".repeat(129));
+    let cases: Vec<(String, bool, &str)> = vec![
+        ("Http*".into(), false, "analyze_wildcard"),
+        ("body:Http*".into(), false, "analyze_wildcard"),
+        ("title:Http*".into(), false, "analyze_wildcard"),
+        ("*Http".into(), true, "wildcard"),
+        ("H*ttp".into(), true, "wildcard"),
+        ("Http*Service".into(), true, "wildcard"),
+        ("Http**".into(), true, "wildcard"),
+        ("H?ttp".into(), true, "wildcard"),
+        ("Http* Service".into(), true, "wildcard"),
+        ("Http* AND error".into(), true, "wildcard"),
+        ("error AND body:Http*".into(), true, "wildcard"),
+        ("body:\"running sh\"* AND Http*".into(), true, "wildcard"),
+        ("/Http.*/".into(), true, "regex"),
+        ("body:/Http.*/".into(), true, "regex"),
+        ("_id:Http*".into(), true, "_id"),
+        ("attrs.key:Http*".into(), true, "attrs.key"),
+        ("attrs:Http*".into(), true, "attrs"),
+        ("@timestamp:Http*".into(), true, "@timestamp"),
+        ("unknown:Http*".into(), true, "unknown"),
+        ("service:Http*".into(), true, "service"),
+        ("title:Http* AND body:x".into(), true, "wildcard"),
+        ("Http* OR Other*".into(), true, "wildcard"),
+        ("Http*^2".into(), true, "wildcard"),
+        ("-Http*".into(), true, "wildcard"),
+        ("+Http*".into(), true, "wildcard"),
+        ("(Http*)".into(), true, "wildcard"),
+        ("title:(Http*)".into(), true, "wildcard"),
+        ("body:Http* AND title:x".into(), true, "wildcard"),
+        ("Http\\*".into(), true, "wildcard"),
+        ("body: Http*".into(), true, "whitespace"),
+        ("body:Http.Client*".into(), true, "exactly one token"),
+        ("body:http-client*".into(), true, "unsupported character"),
+        ("body:...*".into(), true, "0 tokens"),
+        ("body:Http_Client*".into(), true, "exactly one token"),
+        ("title:IN [w1 w2*] AND body:Http*".into(), true, "wildcard"),
+        ("Http* AND title:[w* TO w9]".into(), true, "wildcard"),
+        (long, true, "more than the maximum"),
+        (multibyte, true, "more than the maximum"),
+    ];
+
+    for (query, analyze_wildcard, needle) in cases {
+        let body = json!({
+            "query": {"query_string": {"analyze_wildcard": analyze_wildcard, "query": query}},
+            "size": 10
+        });
+        let request = Request::parse(&body).unwrap();
+        let before = counts_ts(&f);
+        let (result, counts) = Counters::scope(view.search_dsl(&request)).await;
+        let err = result.expect_err(&format!("{query:?} should reject"));
+        assert_eq!(err.status, 400, "{query:?}: {err}");
+        assert_eq!(err.kind, "illegal_argument_exception", "{query:?}: {err}");
+        assert!(
+            err.reason.contains(needle),
+            "{query:?}: reason {:?} missing {needle:?}",
+            err.reason
+        );
+        assert_eq!(counts.total_requests(), 0, "{query:?}: {counts:?}");
+        assert_eq!(counts.rounds(), 0, "{query:?}: {counts:?}");
+        assert_eq!(counts_ts(&f), before, "{query:?}: storage counters changed");
+    }
+
+    // Nested bool/filter rejections are also pre-read.
+    for body in [
+        json!({"query": {"bool": {"filter": [
+            {"query_string": {"analyze_wildcard": true, "query": "body:Http* AND title:x"}}
+        ]}}}),
+        json!({"query": {"bool": {"must": [
+            {"query_string": {"analyze_wildcard": false, "query": "Http*"}}
+        ]}}}),
+    ] {
+        let request = Request::parse(&body).unwrap();
+        let before = counts_ts(&f);
+        let (result, counts) = Counters::scope(view.search_dsl(&request)).await;
+        let err = result.expect_err("nested bad wildcard should reject");
+        assert_eq!(err.status, 400, "{body}: {err}");
+        assert_eq!(err.kind, "illegal_argument_exception", "{body}: {err}");
+        assert_eq!(counts.total_requests(), 0, "{body}: {counts:?}");
+        assert_eq!(counts.rounds(), 0, "{body}: {counts:?}");
+        assert_eq!(counts_ts(&f), before, "{body}: storage counters changed");
+    }
+}
+
+/// Wildcard characters inside existing `IN [...]` sets and `[...]`/`{...}` range bounds
+/// stay on the existing parser path (where they tokenize away / exact-match per Tantivy
+/// parity), rather than the new prefix wildcard clause; outside-bracket wildcards still reject.
+#[tokio::test(flavor = "multi_thread")]
+async fn query_string_in_sets_and_ranges_keep_wildcard_chars_on_existing_path() {
+    let f = Fixture::build_with(
+        &[1],
+        None,
+        &spock::format::analysis::AnalyzerConfig::legacy(),
+        |_, _| {
+            let probe = |id: &str, title: &str| Doc {
+                id: id.to_string(),
+                title: title.to_string(),
+                body: "body filler".to_string(),
+                url: None,
+                fields: BTreeMap::new(),
+                timestamp: None,
+            };
+            vec![
+                probe("a", "w1"),
+                probe("b", "w2"),
+                probe("c", "w5"),
+                probe("d", "w9"),
+                probe("e", "x"),
+            ]
+        },
+    )
+    .await;
+    let r = open(&f).await;
+    let q = |query: &str, analyze_wildcard: bool| {
+        json!({
+            "query": {"query_string": {
+                "query": query,
+                "analyze_wildcard": analyze_wildcard
+            }},
+            "size": 10
+        })
+    };
+
+    // `w2*` inside an IN set tokenizes away to exact `w2`.
+    for analyze_wildcard in [true, false] {
+        let in_set = run(&r, q("title:IN [w1 w2*]", analyze_wildcard)).await;
+        assert_eq!(sorted(ids(&in_set)), ["a", "b"]);
+        assert_eq!(in_set.hits.total.value, 2);
+        // Range bound `w*` tokenizes to `w`, covering w1..w9 inclusive.
+        let range = run(&r, q("title:[w* TO w9]", analyze_wildcard)).await;
+        assert_eq!(sorted(ids(&range)), ["a", "b", "c", "d"]);
+        assert_eq!(range.hits.total.value, 4);
+        // Brace range bounds route on the existing parser path too.
+        let brace = run(&r, q("title:{w* TO w9}", analyze_wildcard)).await;
+        let native = r
+            .search(&SearchRequest::new("title:{w* TO w9}", 10))
+            .await
+            .unwrap();
+        assert_eq!(brace.hits.total.value, native.total);
+        assert_eq!(sorted(ids(&brace)), sorted(ids_from_search(&native)));
+    }
+
+    // Existing parity check against the in-memory Tantivy reference and native parser.
+    let f = Fixture::build(&[250, 150], Some(19)).await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    for query in ["title:IN [w1 w2*]", "title:[w* TO w9]"] {
+        let dsl = json!({"query_string": {"query": query, "analyze_wildcard": true}});
+        check_cold_dsl(&f, &reference, &dsl, Some(query), None, 10, query).await;
+    }
+}
+
+fn ids_from_search(result: &spock::query::search::SearchResult) -> Vec<String> {
+    result.hits.iter().map(|hit| hit.id.clone()).collect()
+}
+
+fn prefix_cap_docs(total: usize, title_terms: usize) -> Vec<Doc> {
+    (0..total)
+        .map(|i| {
+            let term = format!("p{i:04}");
+            let (title, body) = if i < title_terms {
+                (term, "filler".to_string())
+            } else {
+                ("filler".to_string(), term)
+            };
+            Doc {
+                id: format!("cap-{i}"),
+                title,
+                body,
+                url: None,
+                fields: Default::default(),
+                timestamp: Some(TS_BASE_MS + i as i64),
+            }
+        })
+        .collect()
+}
+
+async fn prefix_cap_fixture(total: usize, title_terms: usize) -> TsFixture {
+    let mut it = prefix_cap_docs(total, title_terms).into_iter();
+    let chunk = total.div_ceil(3);
+    let mut segs = vec![
+        it.by_ref().take(chunk).collect::<Vec<_>>(),
+        it.by_ref().take(chunk).collect::<Vec<_>>(),
+        it.by_ref().collect::<Vec<_>>(),
+    ];
+    for (n, seg) in segs.iter_mut().enumerate() {
+        for i in 0..150 {
+            let id = format!("cap-filler-{n}-{i}");
+            let body = (0..20)
+                .map(|j| format!("u{}x{}x{j}", n, i))
+                .collect::<Vec<_>>()
+                .join(" ");
+            seg.push(Doc {
+                id,
+                title: "filler".to_string(),
+                body,
+                url: None,
+                fields: Default::default(),
+                timestamp: Some(TS_BASE_MS + 2_000 + (i as i64) * 10 + n as i64),
+            });
+        }
+    }
+    TsFixture::build_segments(segs, &[]).await
+}
+
+/// The dictionary-term cap is exact and summed across all searched fields and segments:
+/// 1,000 matching entries are accepted and 1,001 are rejected during dictionary enumeration
+/// before any postings are warmed, with the field/prefix/limit named in the 400 error.
+#[tokio::test(flavor = "multi_thread")]
+async fn wildcard_prefix_cap_is_exact_across_fields_and_segments() {
+    assert_eq!(MAX_WILDCARD_PREFIX_TERMS, 1_000);
+
+    // Exactly 1,000 entries across 600 title terms + 400 body terms in three segments.
+    let accepted_fixture = prefix_cap_fixture(MAX_WILDCARD_PREFIX_TERMS, 600).await;
+    let reader = open_ts(&accepted_fixture).await;
+    let query_terms = |q: &str| {
+        Request::parse(&json!({
+            "query": {"query_string": {"analyze_wildcard": true, "query": q}},
+            "size": 10
+        }))
+        .unwrap()
+    };
+    let (resp, counts) = reader
+        .search_dsl_with_counts(&query_terms("P*"))
+        .await
+        .unwrap();
+    assert_eq!(resp.hits.total.value, MAX_WILDCARD_PREFIX_TERMS as u64);
+    assert!(counts.total_requests() > 0, "{counts:?}");
+    assert!(counts.rounds() >= 2, "accepted warm rounds: {counts:?}");
+    let (titles, _) = reader
+        .search_dsl_with_counts(&query_terms("title:P*"))
+        .await
+        .unwrap();
+    assert_eq!(titles.hits.total.value, 600);
+    let (bodies, _) = reader
+        .search_dsl_with_counts(&query_terms("body:P*"))
+        .await
+        .unwrap();
+    assert_eq!(bodies.hits.total.value, 400);
+
+    // 1,001 entries across 600 title + 401 body terms: overflow during body dictionary
+    // enumeration, before any postings are warmed.
+    let over_fixture = prefix_cap_fixture(MAX_WILDCARD_PREFIX_TERMS + 1, 600).await;
+    let over_reader = open_ts(&over_fixture).await;
+    let view = over_reader.view();
+    let (rejected, counts) = Counters::scope(view.search_dsl(&query_terms("P*"))).await;
+    let err = rejected.expect_err("1,001 matching dictionary entries exceeds the cap");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(err.reason.contains("1000"), "{err}");
+    assert!(err.reason.contains("\"P\""), "{err}");
+    assert!(err.reason.contains("field [body]"), "{err}");
+    assert!(
+        counts.rounds() <= 1,
+        "overflow must stop in the dictionary round before postings/range warm: {counts:?}"
+    );
+
+    // Per-clause cap: title alone has 600 entries, still accepted.
+    let (title_ok, title_counts) = Counters::scope(view.search_dsl(&query_terms("title:P*"))).await;
+    assert_eq!(title_ok.unwrap().hits.total.value, 600);
+    assert!(
+        title_counts.rounds() >= 2,
+        "accepted title wildcard warms postings: {title_counts:?}"
+    );
+
+    // A nested bool/filter overflow rejects before postings as well.
+    let nested = Request::parse(&json!({
+        "query": {"bool": {"filter": [
+            {"query_string": {"analyze_wildcard": true, "query": "P*"}}
+        ]}},
+        "size": 10
+    }))
+    .unwrap();
+    let (nested_rejected, nested_counts) = Counters::scope(view.search_dsl(&nested)).await;
+    let err = nested_rejected.expect_err("nested overflow rejects");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(nested_counts.rounds() <= 1, "{nested_counts:?}");
+
+    // The HTTP additive response path maps overflow to the same 400 shape.
+    let http_request = HttpSearchRequest::parse(&json!({
+        "query": {"query_string": {"analyze_wildcard": true, "query": "P*"}},
+        "size": 0
+    }))
+    .unwrap();
+    let (http_rejected, http_counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &http_request,
+    ))
+    .await;
+    let err = http_rejected.expect_err("HTTP overflow rejects");
+    assert_eq!(err.status, 400, "{err}");
+    assert_eq!(err.kind, "illegal_argument_exception", "{err}");
+    assert!(err.reason.contains("limit 1000"), "{err}");
+    assert!(http_counts.rounds() <= 1, "{http_counts:?}");
+}
+
+/// Existing quoted phrase-prefix literals inside boolean/grouped query strings stay on the
+/// native parser and warmed phrase-prefix path, for either `analyze_wildcard` value. The
+/// native fixture query `body:"running sh"* AND NOT body:shuttle` matches the same docs as
+/// the native parser path, with phrase range warming and zero sync reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn composed_quoted_phrase_prefix_matches_native_and_warms_phrase_ranges() {
+    let f = expansion_fixture().await;
+    assert_eq!(f.segs.len(), 2);
+    // Unlike the native query_parser fixture, `expansion_fixture` has no delete snapshot, so
+    // `b-1` ("running shell beach") remains a valid `sh` prefix match alongside `b-0`/`b-2`.
+    let expected = ["a-0", "b-0", "b-1", "b-2"];
+    let queries = [
+        (
+            "body:\"running sh\"* AND NOT body:shuttle",
+            expected.as_slice(),
+        ),
+        (
+            "(body:\"running sh\"* OR body:\"walking shoes\") AND title:alpha",
+            ["a-0", "a-1", "b-0", "b-1", "b-2"].as_slice(),
+        ),
+    ];
+    for analyze_wildcard in [true, false] {
+        for (q, want) in queries {
+            let dsl = json!({"query_string": {"query": q, "analyze_wildcard": analyze_wildcard}});
+            let r = open(&f).await;
+            let got = run(&r, json!({"query": dsl.clone(), "size": 10})).await;
+            assert_eq!(
+                sorted(ids(&got)),
+                sorted(want.iter().map(|s| s.to_string()).collect()),
+                "{q}: analyze_wildcard={analyze_wildcard}"
+            );
+            assert_eq!(got.hits.total.value as usize, want.len(), "{q}: total");
+
+            // The native parser on the same fixture uses the same normalized AST path.
+            let native = r.search(&SearchRequest::new(q, 10)).await.unwrap();
+            assert_eq!(
+                sorted(native.hits.iter().map(|h| h.id.clone()).collect()),
+                sorted(want.iter().map(|s| s.to_string()).collect()),
+                "{q}: native analyze_wildcard={analyze_wildcard}"
+            );
+            assert_eq!(native.total, got.hits.total.value, "{q}: native total");
+        }
+    }
+
+    // Fresh reader: the phrase-prefix range and positions warm asynchronously, while the sync
+    // collect step reads nothing.
+    let r = open(&f).await;
+    let view = r.view();
+    let s = view.searcher().unwrap();
+    let q = "body:\"running sh\"* AND NOT body:shuttle";
+    let request = req(json!({
+        "query": {"query_string": {"query": q, "analyze_wildcard": true}},
+        "size": 10
+    }));
+    let before = counts(&f);
+    let warmed = s
+        .warm(request.query.translate(s).unwrap(), 10)
+        .await
+        .unwrap();
+    let warm = counts(&f).since(&before);
+    assert!(
+        warm.requests(Kind::RangeGet) > 0 && warm.rounds() >= 2,
+        "phrase-prefix warm should read range blocks: {warm:?}"
+    );
+    let before_sync = counts(&f);
+    let collected = warmed.collect().await.unwrap();
+    let sync = counts(&f).since(&before_sync);
+    assert_eq!(
+        sync.total_requests(),
+        0,
+        "the sync step read: {}",
+        describe_counts(&sync)
+    );
+    assert_eq!(sync.rounds(), 0, "sync rounds: {sync:?}");
+    let result = warmed.hits_page(collected, 0, 10).await.unwrap();
+    assert_eq!(
+        sorted(result.hits.iter().map(|h| h.id.clone()).collect()),
+        sorted(expected.iter().map(|s| s.to_string()).collect())
+    );
+}
+
+/// Ordinary quoted phrases containing literal punctuation (`?`, `*`, commas and `!`) route
+/// through the existing parser unchanged for both `analyze_wildcard` values, matching the
+/// native parser's exact IDs rather than the unquoted wildcard classifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn quoted_punctuation_phrases_match_native_without_wildcard_handling() {
+    use spock::format::analysis::AnalyzerConfig;
+
+    let f = Fixture::build_with(&[1], None, &AnalyzerConfig::legacy(), |_, _| {
+        let doc = |id: &str, body: &str| Doc {
+            id: id.to_string(),
+            title: "title".to_string(),
+            body: body.to_string(),
+            url: None,
+            fields: BTreeMap::new(),
+            timestamp: None,
+        };
+        vec![
+            doc("q1", "what?"),
+            doc("q2", "what now"),
+            doc("s1", "star*token"),
+            doc("s2", "star token"),
+            doc("p1", "hello, world!"),
+            doc("p2", "hello world"),
+            doc("h1", "http request"),
+            doc("h2", "myhttp only"),
+        ]
+    })
+    .await;
+    let reference = Reference::new(&f.all_docs(), &f.deleted);
+    let r = open(&f).await;
+    let cases = [
+        ("body:\"what?\"", vec!["q1", "q2"]),
+        ("body:\"star*token\"", vec!["s1", "s2"]),
+        ("body:\"hello, world!\"", vec!["p1", "p2"]),
+        ("body:\"Http*\"", vec!["h1"]),
+    ];
+    for analyze_wildcard in [true, false] {
+        for (q, want) in &cases {
+            let dsl = json!({"query_string": {"query": q, "analyze_wildcard": analyze_wildcard}});
+            let resp = check_cold_dsl(&f, &reference, &dsl, Some(q), None, 10, q).await;
+            let want = sorted(want.iter().map(|s| s.to_string()).collect());
+            assert_eq!(
+                sorted(ids(&resp)),
+                want,
+                "{q}: analyze_wildcard={analyze_wildcard}"
+            );
+            let native = r.search(&SearchRequest::new(q, 10)).await.unwrap();
+            let native_ids = sorted(native.hits.iter().map(|h| h.id.clone()).collect());
+            assert_eq!(
+                native_ids, want,
+                "{q}: native analyze_wildcard={analyze_wildcard}"
+            );
+            assert_eq!(native.total, resp.hits.total.value, "{q}: native total");
+        }
+
+        // A NOT composition with quoted punctuation also stays on the native parser path.
+        let q = "body:\"what?\" AND NOT body:\"now\"";
+        let resp = run(
+            &r,
+            json!({"query": {"query_string": {"query": q, "analyze_wildcard": analyze_wildcard}}, "size": 10}),
+        )
+        .await;
+        assert_eq!(
+            sorted(ids(&resp)),
+            ["q1"],
+            "{q}: analyze_wildcard={analyze_wildcard}"
+        );
+        let native = r.search(&SearchRequest::new(q, 10)).await.unwrap();
+        assert_eq!(
+            sorted(native.hits.iter().map(|h| h.id.clone()).collect()),
+            ["q1"],
+            "{q}: native analyze_wildcard={analyze_wildcard}"
+        );
+    }
 }

@@ -31,6 +31,9 @@ use crate::format::schema::{Attr, SpockSchema};
 use crate::format::synonyms::SynonymConfig;
 use crate::query::sort::{TimestampDocCollector, TimestampDocKey, TimestampDocOrder};
 use crate::query::synonyms::{self, ResolvedSynonyms};
+use crate::query::wildcard::{
+    WildcardPlan, WildcardWarmError, prepare_wildcard_expansion, warm_wildcard_postings,
+};
 use crate::storage::Store;
 use crate::{Error, Result};
 
@@ -357,13 +360,26 @@ pub(crate) fn planned_query(
     ranges: Vec<RangeWarm>,
     fast_fields: Vec<Field>,
 ) -> Box<dyn Query> {
-    if ranges.is_empty() && fast_fields.is_empty() {
+    planned_query_with_wildcards(inner, ranges, fast_fields, Vec::new())
+}
+
+/// [`planned_query`] with the bounded trailing-prefix wildcard plans collected while
+/// translating a query tree (including nested `bool`/`filter` clauses). Wildcard plans are
+/// prepared (dictionary enumeration and overflow check) before any postings are warmed.
+pub(crate) fn planned_query_with_wildcards(
+    inner: Box<dyn Query>,
+    ranges: Vec<RangeWarm>,
+    fast_fields: Vec<Field>,
+    wildcards: Vec<WildcardPlan>,
+) -> Box<dyn Query> {
+    if ranges.is_empty() && fast_fields.is_empty() && wildcards.is_empty() {
         inner
     } else {
         Box::new(SpockQuery {
             inner,
             ranges,
             fast_fields,
+            wildcards,
         })
     }
 }
@@ -387,6 +403,7 @@ struct SpockQuery {
     inner: Box<dyn Query>,
     ranges: Vec<RangeWarm>,
     fast_fields: Vec<Field>,
+    wildcards: Vec<WildcardPlan>,
 }
 
 impl Clone for SpockQuery {
@@ -395,6 +412,7 @@ impl Clone for SpockQuery {
             inner: self.inner.box_clone(),
             ranges: self.ranges.clone(),
             fast_fields: self.fast_fields.clone(),
+            wildcards: self.wildcards.clone(),
         }
     }
 }
@@ -1462,10 +1480,11 @@ impl SnapshotSearcher {
         query.query_terms(&mut |term, positions| {
             *wanted.entry(term.clone()).or_default() |= positions;
         });
-        let (ranges, mut fast_fields): (Vec<RangeWarm>, Vec<Field>) = query
-            .downcast_ref::<SpockQuery>()
-            .map(|q| (q.ranges.clone(), q.fast_fields.clone()))
-            .unwrap_or_default();
+        let (ranges, mut fast_fields, wildcards): (Vec<RangeWarm>, Vec<Field>, Vec<WildcardPlan>) =
+            query
+                .downcast_ref::<SpockQuery>()
+                .map(|q| (q.ranges.clone(), q.fast_fields.clone(), q.wildcards.clone()))
+                .unwrap_or_default();
         fast_fields.extend_from_slice(extra_fast_fields);
         if let Some(sort) = &sort {
             fast_fields.push(sort.field);
@@ -1482,9 +1501,29 @@ impl SnapshotSearcher {
             .collect();
         let terms: Vec<_> = wanted.into_iter().collect();
         let counters = self.store.counters();
+        // Wildcard expansion is bounded by counting matching dictionary entries across every
+        // searched field and segment before any postings are warmed. An overflow rejects here,
+        // before exact-term lookups, range warming or wildcard postings warming.
+        let mut wildcard_expansions = Vec::new();
+        if !wildcards.is_empty() {
+            let raw = self.raw_searcher().clone();
+            let expansions = counters
+                .count_rounds(1, async {
+                    let mut out = Vec::with_capacity(wildcards.len());
+                    for plan in &wildcards {
+                        out.push(prepare_wildcard_expansion(&raw, plan).await?);
+                    }
+                    Ok::<_, WildcardWarmError>(out)
+                })
+                .await;
+            wildcard_expansions = expansions.map_err(WildcardWarmError::into_library_error)?;
+        }
+        let wildcard_futures = wildcard_expansions
+            .iter()
+            .map(|expansion| async move { warm_wildcard_postings(expansion).await });
         let need_inverted = !terms.is_empty() || !ranges.is_empty();
         let need_fast = !fast_fields.is_empty();
-        if need_inverted || need_fast {
+        if need_inverted || need_fast || !wildcard_expansions.is_empty() {
             let segments = self.searcher.segment_readers().len();
             let opened = if need_inverted {
                 let mut fields: BTreeSet<Field> = terms.iter().map(|(t, _)| t.field()).collect();
@@ -1520,7 +1559,14 @@ impl SnapshotSearcher {
                 Ok(())
             };
             if !need_inverted {
-                counters.count_rounds(1, fast_warm).await?;
+                let wild_fut = try_join_all(wildcard_futures);
+                counters
+                    .count_rounds(1, async {
+                        wild_fut.await?;
+                        fast_warm.await?;
+                        Ok::<(), Error>(())
+                    })
+                    .await?;
             } else {
                 let mut lookups = vec![];
                 for n in 0..segments {
@@ -1567,15 +1613,19 @@ impl SnapshotSearcher {
                     .collect();
                 let postings_fut = try_join_all(postings);
                 let ranges_fut = try_join_all(range_ops);
+                let wild_fut = try_join_all(wildcard_futures);
                 // Each expansion reads its term dictionary and then its postings/positions, so
                 // it adds a second round to the postings phase; plain exact-term queries keep
-                // the original two rounds. The fast-field file reads are independent of both
-                // and ride in the same final round.
+                // the original two rounds. Wildcard postings were already enumerated in their
+                // own counted dictionary round, so they warm alongside the final postings
+                // round. The fast-field file reads are independent of both and ride in the same
+                // final round.
                 let rounds = if ranges.is_empty() { 1 } else { 2 };
                 counters
                     .count_rounds(rounds, async {
                         let (_postings, _ranges) =
                             futures::future::try_join(postings_fut, ranges_fut).await?;
+                        wild_fut.await?;
                         fast_warm.await?;
                         Ok::<(), Error>(())
                     })

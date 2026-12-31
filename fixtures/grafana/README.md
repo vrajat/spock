@@ -103,6 +103,8 @@ kept verbatim) become `<node>` and `<uuid>`. Everything else is verbatim.
 | `terms-only` | The same Count grouped by `container` with only the Terms bucket (`3`): one `_msearch`, no `_settings`; buckets `worker=3, db=1, api=1` |
 | `raw-data-sort` | The stock `Raw Data` query type: one `_msearch` with `sort: [@timestamp desc, _doc desc]` (the two-entry sort behind GitHub #2 item 5's `[sort] supports a single field` report), `fields` echo, `size: 500`; hits `at-end, success, other-service, retry, at-start`; the corpus has no equal timestamps |
 | `raw-data-sort-ties` | The Raw Data equal-timestamp tie reference (#42): two `_msearch` exchanges, desc then asc, over `raw-sort-ties` (eight docs with a three-doc tie at 1797768060000 and a two-doc tie at 1797768120000); pins `sort: [@timestamp order, _doc order]`, exact hit order and `[timestamp_ms, _doc]` arrays (`[1797768060000, 5/3/1]` desc, `[1797768060000, 1/3/5]` asc) |
+| `wildcard-http-star` | Stock Grafana Lucene logs wildcard `Http*` over `wildcard-logs`: one `_msearch` with `query_string {analyze_wildcard: true, query: "Http*"}`, the range/sort/fields envelope and a `1m` `date_histogram`; the stock response is 8 hits and buckets `[3, 2, 3]`. Spock's analyzed fields answer with 10 hits and buckets `[5, 2, 3]` (see [Wildcard/regex](#wildcardregex-43)) |
+| `wildcard-regex-http-dot-star` | The same stock Grafana logs request with `query_string.query: "/Http.*/"`; stock answers the same 8 hits as `Http*`. Spock rejects the regex as a 400 `illegal_argument_exception` in the #43 first slice |
 | `msearch-item-error` | Two `_msearch` items: a success beside a 404 `index_not_found_exception` item — the per-item error shape the server reproduces |
 | `prefix-*` | Historical capture evidence from the wave-0 prefix probe: the prefixed twins of every flow above, with the data source base URL `http://…/spock`; six distinct paths, all with the prefix intact (`GET /spock/`, `/spock/_cat/indices`, `/spock/checkout-logs/_field_caps`, `/spock/checkout-logs/_mapping`, `/spock/checkout-missing/_field_caps`, `POST /spock/_msearch`). This is evidence about the API paths, not a deployed route: the deployed data source URL is `http://<spock-host>:<port>` with no prefix |
 | `prelude` | The rig's own seeding (mapping, bulk, refresh) — not Grafana traffic, included for reproduction |
@@ -283,6 +285,60 @@ values; multi-segment tests compute expected ordinals from each segment's
 cd engg/grafana/stack
 flock /tmp/spock-grafana-stack.lock bash -c './run.sh && ./drive_raw_sort.sh'
 ```
+
+## Wildcard/regex (#43)
+
+`wildcard-http-star` and `wildcard-regex-http-dot-star` capture stock Grafana
+13.4.1's unquoted trailing-star wildcard and slash-delimited regex from the
+Lucene logs pane over the twelve-document `wildcard-logs` corpus
+(`engg/grafana/stack/seed/wildcard-seed.ndjson`). Both are one
+`POST /_msearch?max_concurrent_shard_requests=5` with
+`query_string {analyze_wildcard: true, query}` inside the same bool filter,
+range, timestamp sort, `fields` echo and `1m` histogram envelope as the other
+Explore logs captures. Stock OpenSearch's keyword `title` is case-sensitive
+and its `body` standard analyzer lowercases and splits punctuation, so the
+stock reference returns the same eight hits for both queries:
+`httpclient-lower, http-split, https-lower, http-standalone, http-upper,
+http-camel, http-title-only, http-lower`, with buckets `[3, 2, 3]`.
+
+**Spock analyzer caveat:** Spock's built-in `title` and `body` are both
+analyzed text fields using the configured analyzer (`SimpleTokenizer` +
+lowercase by default), not a keyword `title`; the Spock prefix wildcard
+analyzes its prefix with each searched field's analyzer and matches the
+resulting dictionary terms. The stock fixture bytes remain the compatibility
+reference; Spock behavior is pinned by the implementation tests and
+`engg/grafana/verify/verify.sh`:
+
+| Query | Spock hit IDs (timestamp desc) | 1m buckets |
+|---|---|---|
+| `Http*` (default `title`+`body`) | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-title-upper-only, http-camel, http-title-lower-only, http-title-only, http-lower` (10) | `[5, 2, 3]` |
+| `body:Http*` | `httpclient-lower, http-split, https-lower, http-standalone, http-upper, http-camel, http-lower` (7) | `[2, 2, 3]` |
+| `title:Http*` | `http-upper, http-title-upper-only, http-title-lower-only, http-title-only, http-lower` (5) | `[4, 1, 0]` |
+
+The lowercased Spock analyzer therefore includes the title-only controls
+`http-title-only`, `http-title-lower-only` and `http-title-upper-only` that
+the stock keyword-title mapping excluded; `body:Http*` excludes all three.
+CamelCase is not split by either analyzer, so `Http*` excludes
+`myhttp-camel` (`MyHttpClient` tokenizes to `myhttpclient`), while `other`
+does not match. Spock rejects the captured `/Http.*/` regex request with 400
+`illegal_argument_exception` (regex execution remains out of the first
+slice), on both `_search` and `_msearch`.
+
+Regenerate with the same stack (serialize stack commands under the shared
+flock):
+
+```sh
+cd engg/grafana/stack
+flock /tmp/spock-grafana-stack.lock bash -lc './run.sh && ./drive_wildcard.sh'
+python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
+```
+
+`drive_wildcard.sh` seeds `wildcard-logs` from
+`seed/wildcard-seed.ndjson`, creates the transient API data source
+`spock-wildcard`, resets the capture log and runs `drive_wildcard.py` with
+the target models `seed/wildcard-http-star-target.json` and
+`seed/wildcard-regex-http-dot-star-target.json`. The two fixtures are
+additive; the tree then has 29 JSON fixtures plus this README.
 
 ## What the capture proves
 

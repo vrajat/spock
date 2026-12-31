@@ -208,6 +208,31 @@ sanitized exchange is installed as `fixtures/grafana/raw-data-sort-ties.json`;
 existing fixtures are untouched. Both flows are recorded under the single
 marker `raw-data-sort-ties`.
 
+### Wildcard/regex capture (#31 item / #43)
+
+    flock /tmp/spock-grafana-stack.lock bash -lc './run.sh && ./drive_wildcard.sh'
+    python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
+
+`drive_wildcard.sh` seeds the separate `wildcard-logs` index from
+`seed/wildcard-mapping.json` and `seed/wildcard-seed.ndjson` (twelve events
+with mixed-case, camelCase and lowercase `Http` tokens), registers the
+transient API data source `spock-wildcard` (file-provisioned data sources are
+read-only), resets the capture log, and drives stock Grafana's
+`POST /api/ds/query` with the Lucene logs target models
+`seed/wildcard-http-star-target.json` (`Http*`) and
+`seed/wildcard-regex-http-dot-star-target.json` (`/Http.*/`).
+`drive_wildcard.py` asserts the stock Grafana logs frames, the exact captured
+requests and the stock OpenSearch responses before sanitizing them into
+`fixtures/grafana/wildcard-http-star.json` and
+`fixtures/grafana/wildcard-regex-http-dot-star.json`. Both fixtures are
+additive and existing fixtures are untouched. They pin stock OpenSearch's
+case-sensitive keyword `title` behavior (eight hits for both forms); Spock's
+analyzed `title`/`body` fields answer the wildcard with different expected
+hit sets and reject the regex in the #43 first slice, as recorded in
+`fixtures/grafana/README.md` and `engg/grafana/wildcard-regex.md`. The stack
+is shared across capture work, so serialize stack commands under the shared
+flock.
+
 ## Sanitizing
 
     python3 sanitize.py .state/captures/capture.jsonl --out ../../../fixtures/grafana
@@ -235,8 +260,11 @@ sequence is simply `./run.sh && ./drive.sh` followed by sanitizing.
     drive_attributes.sh, drive_filter_for_value.js  attribute click capture (Playwright)
     drive_terms.sh, drive_terms.py  terms-by-attribute panel + Raw Data capture
     drive_raw_sort.sh, drive_raw_sort.py  Raw Data equal-timestamp tie capture (#42)
+    drive_wildcard.sh, drive_wildcard.py  wildcard/regex logs capture (#43)
     seed/terms-*-target.json, seed/raw-data-target.json  panel target models
     seed/raw-sort-ties-mapping.json, seed/raw-sort-ties-seed.ndjson  tie corpus (#42)
     seed/raw-sort-ties-target.json, seed/raw-sort-ties-asc-target.json  tie targets (#42)
+    seed/wildcard-mapping.json, seed/wildcard-seed.ndjson  wildcard corpus (#43)
+    seed/wildcard-*-target.json  wildcard/regex targets (#43)
     sanitize.py, samples/           capture → fixtures, with a selftest
     .state/                          scratch (git-ignored): plugins, captures

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verify stock Grafana 13.4.1 (grafana-opensearch-datasource 2.34.9) pointed
 # directly at a running `spock serve` (#23 task C, #34 attribute filter, #41 terms,
-# #42 Raw Data sort). No OpenSearch server or OpenSearch plugin is involved.
+# #42 Raw Data sort, #43 wildcard query_string). No OpenSearch server or OpenSearch
+# plugin is involved.
 #
 #   bash engg/grafana/verify/verify.sh [--keep]
 #   NODE_PATH=/path/to/node_modules bash engg/grafana/verify/verify.sh [--keep]
@@ -9,8 +10,9 @@
 # Run from anywhere (paths resolve from this file); usually from the repo root.
 # Builds spock with --features server, seeds a fresh file:// root with the
 # seven-event checkout corpus (#26), the seven-event attribute corpus
-# (#31/#34), the eight-event equal-timestamp Raw Data corpus (#42) and a
-# built-in collision document through the CLI, starts
+# (#31/#34), the eight-event equal-timestamp Raw Data corpus (#42), the
+# twelve-event wildcard/regex corpus (#43) and a built-in collision document
+# through the CLI, starts
 # `spock serve` on 127.0.0.1, runs Grafana (network host, bound to 127.0.0.1)
 # with the pinned data source plugin mounted read-only, creates the data
 # sources through the admin API, and runs the checks below. Every check prints
@@ -86,14 +88,17 @@ DS_UID=spock-checkout
 ATTRIBUTE_DS_UID=spock-attributes
 COLLISION_DS_UID=spock-collision
 RAW_SORT_DS_UID=spock-raw-sort
+WILDCARD_DS_UID=spock-wildcard
 NAMESPACE=verify
 INDEX=checkout-logs
 ATTRIBUTE_INDEX=attribute-logs
 COLLISION_INDEX=collision-logs
 RAW_SORT_INDEX=raw-sort-ties
+WILDCARD_INDEX=wildcard-logs
 SEED="$REPO_ROOT/engg/grafana/stack/seed/seed.ndjson"
 ATTRIBUTE_SEED="$REPO_ROOT/engg/grafana/stack/seed/attribute-seed.ndjson"
 RAW_SORT_SEED="$REPO_ROOT/engg/grafana/stack/seed/raw-sort-ties-seed.ndjson"
+WILDCARD_SEED="$REPO_ROOT/engg/grafana/stack/seed/wildcard-seed.ndjson"
 FIXTURES_DIR="$REPO_ROOT/fixtures/grafana"
 VERIFY_DIR="$SCRIPT_DIR"
 
@@ -332,6 +337,14 @@ echo ">> seeding $RAW_SORT_INDEX (eight-event equal-timestamp Raw Data corpus)"
         load --batch "$RAW_SORT_SEED" --batch-id 1
 } >"$LOGS/seed-raw-sort.log" 2>&1
 
+echo ">> seeding $WILDCARD_INDEX (twelve-event wildcard/regex corpus)"
+{
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$WILDCARD_INDEX" \
+        create --timestamp-field @timestamp
+    "$SPOCK" --root "$ROOT_URL" --namespace "$NAMESPACE" --index "$WILDCARD_INDEX" \
+        load --batch "$WILDCARD_SEED" --batch-id 1
+} >"$LOGS/seed-wildcard.log" 2>&1
+
 # --- 3. start spock serve and Grafana --------------------------------------
 pick_port() {
     python3 - <<'PY'
@@ -419,11 +432,13 @@ export DS_UID
 export ATTRIBUTE_DS_UID
 export COLLISION_DS_UID
 export RAW_SORT_DS_UID
+export WILDCARD_DS_UID
 export SPOCK_VERSION
 export DUMPS
 export ATTRIBUTE_INDEX
 export COLLISION_INDEX
 export RAW_SORT_INDEX
+export WILDCARD_INDEX
 export FIXTURES_DIR
 
 python3 - <<'PY'
@@ -441,6 +456,7 @@ DS_UID = os.environ["DS_UID"]
 ATTRIBUTE_DS_UID = os.environ["ATTRIBUTE_DS_UID"]
 COLLISION_DS_UID = os.environ["COLLISION_DS_UID"]
 RAW_SORT_DS_UID = os.environ["RAW_SORT_DS_UID"]
+WILDCARD_DS_UID = os.environ["WILDCARD_DS_UID"]
 SPOCK_VERSION = os.environ["SPOCK_VERSION"]
 DUMPS = Path(os.environ["DUMPS"])
 DUMPS.mkdir(parents=True, exist_ok=True)
@@ -448,6 +464,7 @@ AUTH = "Basic " + base64.b64encode(b"admin:admin").decode()
 ATTRIBUTE_INDEX = os.environ["ATTRIBUTE_INDEX"]
 COLLISION_INDEX = os.environ["COLLISION_INDEX"]
 RAW_SORT_INDEX = os.environ["RAW_SORT_INDEX"]
+WILDCARD_INDEX = os.environ["WILDCARD_INDEX"]
 FIXTURES_DIR = Path(os.environ["FIXTURES_DIR"])
 
 FROM_MS = 1797768000000
@@ -467,6 +484,37 @@ ATTRIBUTE_TITLE_BODIES_DESC = [
 ]
 MAX_REQUEST_BYTES = 1_048_576
 MAX_MSEARCH_ITEMS = 64
+# Spock's analyzed title/body legacy analyzer lowercases both fields, so the Spock
+# expected hit sets differ from the stock keyword-title capture (the title-only
+# controls match on Spock). Newest first, at the captured desc timestamp sort.
+WILDCARD_FULL_IDS = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-title-upper-only",
+    "http-camel",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+]
+WILDCARD_BODY_IDS = [
+    "httpclient-lower",
+    "http-split",
+    "https-lower",
+    "http-standalone",
+    "http-upper",
+    "http-camel",
+    "http-lower",
+]
+WILDCARD_TITLE_IDS = [
+    "http-upper",
+    "http-title-upper-only",
+    "http-title-lower-only",
+    "http-title-only",
+    "http-lower",
+]
 
 
 def http(method, url, data=None, headers=None, timeout=30):
@@ -544,9 +592,14 @@ def check_seed_count():
     raw_sort = jbody("seed-raw-sort-count", raw)
     assert status == 200, f"raw-sort HTTP {status}: {raw_sort}"
     assert raw_sort.get("count") == 8, f"expected 8 raw-sort-ties docs, got {raw_sort.get('count')!r}"
+    status, _, raw = http("GET", f"{SPOCK}/{WILDCARD_INDEX}/_count")
+    wildcard = jbody("seed-wildcard-count", raw)
+    assert status == 200, f"wildcard HTTP {status}: {wildcard}"
+    assert wildcard.get("count") == 12, f"expected 12 wildcard docs, got {wildcard.get('count')!r}"
     return (
         "/checkout-logs/_count count=7; /attribute-logs/_count count=7; "
-        "/collision-logs/_count count=2; /raw-sort-ties/_count count=8"
+        "/collision-logs/_count count=2; /raw-sort-ties/_count count=8; "
+        "/wildcard-logs/_count count=12"
     )
 
 
@@ -603,7 +656,16 @@ def create_datasource():
         RAW_SORT_INDEX,
         "datasource-create-raw-sort",
     )
-    return f"checkout: {summary}; attribute: {add}; collision: {coll}; raw-sort: {raw_sort}"
+    wildcard = create_generic_datasource(
+        "Spock wildcard logs",
+        WILDCARD_DS_UID,
+        WILDCARD_INDEX,
+        "datasource-create-wildcard",
+    )
+    return (
+        f"checkout: {summary}; attribute: {add}; collision: {coll}; "
+        f"raw-sort: {raw_sort}; wildcard: {wildcard}"
+    )
 
 
 def check_save_test():
@@ -1213,6 +1275,153 @@ def check_raw_sort_direct_fixtures():
     return "; ".join(notes) + "; mismatched _doc direction -> 400 parsing_exception"
 
 
+def wildcard_expected_aggregations(counts):
+    return {
+        "1": {
+            "buckets": [
+                {
+                    "key_as_string": str(key),
+                    "key": key,
+                    "doc_count": count,
+                }
+                for key, count in zip(BUCKET_STARTS, counts)
+            ]
+        }
+    }
+
+
+def wildcard_direct_request(body, tag):
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{WILDCARD_INDEX}/_search",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    resp = jbody(f"wildcard-direct-{tag}", raw)
+    assert status == 200, f"{tag}: HTTP {status}: {resp}"
+    return resp
+
+
+def check_wildcard_direct_fixtures():
+    fixture = json.loads((FIXTURES_DIR / "wildcard-http-star.json").read_text())
+    exchange = fixture["exchanges"][0]
+    body = exchange["request"]["body"]["ndjson"][1]
+    assert body["query"]["bool"]["filter"][1]["query_string"] == {
+        "analyze_wildcard": True,
+        "query": "Http*",
+    }, body["query"]
+    expected_full = (WILDCARD_FULL_IDS, (5, 2, 3))
+    expected_body = (WILDCARD_BODY_IDS, (2, 2, 3))
+    expected_title = (WILDCARD_TITLE_IDS, (4, 1, 0))
+
+    def variant(query, tag):
+        item = json.loads(json.dumps(body))
+        item["query"]["bool"]["filter"][1]["query_string"]["query"] = query
+        return wildcard_direct_request(item, tag)
+
+    full = variant("Http*", "full")
+    for tag, resp, (want_ids, buckets) in [
+        ("full", full, expected_full),
+        ("body", variant("body:Http*", "body"), expected_body),
+        ("title", variant("title:Http*", "title"), expected_title),
+    ]:
+        ids = [hit["_id"] for hit in resp["hits"]["hits"]]
+        assert ids == want_ids, f"{tag}: ids={ids!r}, expected {want_ids!r}"
+        assert resp["hits"]["total"] == {"value": len(want_ids), "relation": "eq"}, resp["hits"]["total"]
+        assert resp["hits"]["max_score"] is None, resp["hits"]
+        assert all(hit["_score"] is None for hit in resp["hits"]["hits"]), resp["hits"]
+        assert resp["aggregations"] == wildcard_expected_aggregations(buckets), (
+            f"{tag}: aggregations={resp['aggregations']!r}"
+        )
+    full_ids = [hit["_id"] for hit in full["hits"]["hits"]]
+    for included in (
+        "http-title-only",
+        "http-title-lower-only",
+        "http-title-upper-only",
+        "http-camel",
+        "https-lower",
+    ):
+        assert included in full_ids, f"missing Spock expected {included}: {full_ids!r}"
+    for excluded in ("other", "myhttp-camel"):
+        assert excluded not in full_ids, f"unexpected {excluded}: {full_ids!r}"
+    body_ids = [hit["_id"] for hit in variant("body:Http*", "body-check")["hits"]["hits"]]
+    for excluded in ("http-title-only", "http-title-lower-only", "http-title-upper-only"):
+        assert excluded not in body_ids, f"body:Http* included title-only {excluded}: {body_ids!r}"
+
+    # Replay the exact captured NDJSON `_msearch` envelope: same Spock hits and buckets.
+    ndjson = "\n".join(json.dumps(line) for line in exchange["request"]["body"]["ndjson"]) + "\n"
+    status, ctype, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+        data=ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    envelope = jbody("wildcard-direct-msearch", raw)
+    assert status == 200, f"wildcard _msearch HTTP {status}: {envelope}"
+    assert ctype.startswith("application/json"), f"wildcard _msearch content-type {ctype!r}"
+    items = envelope.get("responses")
+    assert isinstance(items, list) and len(items) == 1, envelope
+    item = items[0]
+    assert item.get("status") == 200, item
+    assert item.get("hits") == full["hits"], f"_msearch hits={item.get('hits')!r}"
+    assert item.get("aggregations") == full["aggregations"], item.get("aggregations")
+
+    # The captured regex request stays a 400 illegal_argument_exception on both routes.
+    regex_fixture = json.loads((FIXTURES_DIR / "wildcard-regex-http-dot-star.json").read_text())
+    regex_exchange = regex_fixture["exchanges"][0]
+    regex_body = regex_exchange["request"]["body"]["ndjson"][1]
+    assert regex_body["query"]["bool"]["filter"][1]["query_string"]["query"] == "/Http.*/"
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{WILDCARD_INDEX}/_search",
+        data=json.dumps(regex_body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    err = jbody("wildcard-direct-regex", raw)
+    assert status == 400, f"regex _search HTTP {status}: {err}"
+    assert_opensearch_error(err, 400, "illegal_argument_exception", "regex _search")
+    assert "regex" in err["error"]["reason"], err
+    assert "hits" not in err, err
+    regex_ndjson = (
+        "\n".join(json.dumps(line) for line in regex_exchange["request"]["body"]["ndjson"]) + "\n"
+    )
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+        data=regex_ndjson.encode(),
+        headers={"Content-Type": "application/x-ndjson"},
+    )
+    regex_envelope = jbody("wildcard-direct-regex-msearch", raw)
+    assert status == 200, f"regex _msearch HTTP {status}: {regex_envelope}"
+    regex_item = regex_envelope["responses"][0]
+    assert regex_item.get("status") == 400, regex_item
+    assert regex_item.get("error", {}).get("type") == "illegal_argument_exception", regex_item
+    assert "hits" not in regex_item, regex_item
+
+    # Disabled analysis on a wildcard form is rejected before storage reads.
+    disabled = json.loads(json.dumps(body))
+    disabled["query"]["bool"]["filter"][1]["query_string"]["analyze_wildcard"] = False
+    status, _, raw = http(
+        "POST",
+        f"{SPOCK}/{WILDCARD_INDEX}/_search",
+        data=json.dumps(disabled).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    disabled_err = jbody("wildcard-direct-disabled", raw)
+    assert status == 400, f"disabled wildcard HTTP {status}: {disabled_err}"
+    assert_opensearch_error(disabled_err, 400, "illegal_argument_exception", "disabled wildcard")
+    assert "analyze_wildcard" in disabled_err["error"]["reason"], disabled_err
+    assert "hits" not in disabled_err, disabled_err
+
+    return (
+        "Spock expected Http* 10 ids buckets [5,2,3] including title controls "
+        "(http-title-only/lower-only/upper-only) and excluding myhttp-camel/other; "
+        "body:Http* 7 ids [2,2,3] excluding title-only; title:Http* 5 ids [4,1,0]; "
+        "captured _msearch matches; regex /Http.*/ 400 illegal_argument_exception on "
+        "_search and _msearch; analyze_wildcard:false 400"
+    )
+
+
 def string_column(res, name):
     for frame in res["frames"]:
         fields = frame.get("schema", {}).get("fields", [])
@@ -1422,6 +1631,43 @@ def check_terms_grafana_panels():
         "stock Grafana terms service breakdown: series worker=[2,1,0] db=[0,1,0] "
         "api=[0,0,1]; terms-only table worker=3 db=1 api=1"
     )
+
+
+def check_wildcard_grafana():
+    notes = []
+    for query, label, expected in [
+        ("Http*", "full", WILDCARD_FULL_IDS),
+        ("body:Http*", "body", WILDCARD_BODY_IDS),
+        ("title:Http*", "title", WILDCARD_TITLE_IDS),
+    ]:
+        res = ds_query(
+            f"g7-wildcard-{label}",
+            query,
+            logs_extras(),
+            uid=WILDCARD_DS_UID,
+        )
+        ids = string_column(res, "_id")
+        assert ids == expected, (
+            f"stock Grafana {query}: ids={ids!r}, expected {expected!r}"
+        )
+        notes.append(f"{query} -> {ids}")
+    res_hist = ds_query(
+        "g7-wildcard-histogram",
+        "Http*",
+        histogram_extras("60s"),
+        uid=WILDCARD_DS_UID,
+    )
+    got_points = time_series_points(res_hist)
+    want_points = [
+        (BUCKET_STARTS[0], 5),
+        (BUCKET_STARTS[1], 2),
+        (BUCKET_STARTS[2], 3),
+    ]
+    assert got_points == want_points, (
+        f"stock Grafana Http* histogram: got {got_points!r}, expected {want_points!r}"
+    )
+    notes.append(f"Http* 1m histogram points={got_points}")
+    return "; ".join(notes)
 
 
 def check_raw_data_grafana():
@@ -1657,6 +1903,7 @@ check("d.count-panel", check_counts)
 check("d.attribute-direct-fixtures", check_attribute_direct_fixtures)
 check("d.terms-direct-fixtures", check_terms_direct_fixtures)
 check("d.raw-sort-direct-fixtures", check_raw_sort_direct_fixtures)
+check("d.wildcard-direct-fixtures", check_wildcard_direct_fixtures)
 check("e.msearch-item-error", check_msearch_item_error)
 check("f.unknown-index-field-caps", check_unknown_index_field_caps)
 check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
@@ -1666,6 +1913,7 @@ check("f.over-item-cap-400", check_over_item_cap_msearch)
 check("f.recovery-after-failures", check_recovery_after_failures)
 check("g.attribute-grafana-filter-for-value", check_attribute_grafana_filter_for_value)
 check("g.terms-grafana-panels", check_terms_grafana_panels)
+check("g.wildcard-grafana", check_wildcard_grafana)
 check("g.raw-data-grafana", check_raw_data_grafana)
 check("g.collision-direct-http", check_collision_direct_http)
 check("g.collision-grafana", check_collision_grafana)

@@ -28,8 +28,9 @@ use crate::format::schema::{Attr, MAX_TIMESTAMP_MS, TimestampConfig, date_time_f
 use crate::query::search::{
     DateHistogramPlan, Filter, HistogramFruit, MAX_BUCKETS, MAX_K, PHRASE_PREFIX_MAX_EXPANSIONS,
     RangeWarm, SnapshotSearcher, SortField, SortOrder, filter_term, histogram_buckets,
-    planned_query, prefix_bounds,
+    planned_query_with_wildcards, prefix_bounds,
 };
+use crate::query::wildcard::{WildcardPlan, parse_query_string_wildcard};
 
 /// Default `size` of a `_search`.
 pub const DEFAULT_SIZE: usize = 10;
@@ -359,8 +360,11 @@ pub enum Clause {
     /// errors; JSON ranges and phrase/phrase-prefix on `attrs` fail as unsupported.
     /// `default_field` and `fields` are rejected: the shared parser's default fields are
     /// fixed to `title` and `body`, and naming fields in the query text is supported.
-    /// `analyze_wildcard` is accepted as true/false and is a no-op because the supported
-    /// subset has no wildcard terms.
+    /// `analyze_wildcard` must be `true` for the single unquoted trailing-prefix wildcard
+    /// forms `PREFIX*`, `body:PREFIX*` and `title:PREFIX*`, which expand against the configured
+    /// analyzers and term dictionaries with a bounded term cap. `analyze_wildcard: false` on a
+    /// query without wildcards remains accepted; wildcard forms are rejected as 400
+    /// `illegal_argument_exception` before any store read.
     QueryString {
         query: String,
         analyze_wildcard: bool,
@@ -2186,8 +2190,14 @@ impl Clause {
     pub fn translate(&self, s: &SnapshotSearcher) -> Parsed<Box<dyn Query>> {
         let mut ranges = vec![];
         let mut fast_fields = vec![];
-        let query = self.translate_into(s, &mut ranges, &mut fast_fields)?;
-        Ok(planned_query(query, ranges, fast_fields))
+        let mut wildcards: Vec<WildcardPlan> = vec![];
+        let query = self.translate_into(s, &mut ranges, &mut fast_fields, &mut wildcards)?;
+        Ok(planned_query_with_wildcards(
+            query,
+            ranges,
+            fast_fields,
+            wildcards,
+        ))
     }
 
     fn translate_into(
@@ -2195,6 +2205,7 @@ impl Clause {
         s: &SnapshotSearcher,
         ranges: &mut Vec<RangeWarm>,
         fast_fields: &mut Vec<Field>,
+        wildcards: &mut Vec<WildcardPlan>,
     ) -> Parsed<Box<dyn Query>> {
         match self {
             Clause::MatchAll => Ok(Box::new(AllQuery)),
@@ -2513,10 +2524,16 @@ impl Clause {
                 query,
                 analyze_wildcard,
             } => {
-                let _ = analyze_wildcard;
-                let (q, string_ranges) = s.parse_query_string_opensearch(query)?;
-                ranges.extend(string_ranges);
-                Ok(q)
+                if let Some(plan) =
+                    parse_query_string_wildcard(s.index(), s.fields(), query, *analyze_wildcard)?
+                {
+                    wildcards.push(plan.clone());
+                    Ok(plan.into_query())
+                } else {
+                    let (q, string_ranges) = s.parse_query_string_opensearch(query)?;
+                    ranges.extend(string_ranges);
+                    Ok(q)
+                }
             }
             Clause::Bool(b) => {
                 let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![];
@@ -2526,14 +2543,14 @@ impl Clause {
                     (Occur::MustNot, &b.must_not),
                 ] {
                     for c in list {
-                        clauses.push((occur, c.translate_into(s, ranges, fast_fields)?));
+                        clauses.push((occur, c.translate_into(s, ranges, fast_fields, wildcards)?));
                     }
                 }
                 for c in &b.filter {
                     clauses.push((
                         Occur::Must,
                         Box::new(ConstScoreQuery::new(
-                            c.translate_into(s, ranges, fast_fields)?,
+                            c.translate_into(s, ranges, fast_fields, wildcards)?,
                             0.0,
                         )),
                     ));
