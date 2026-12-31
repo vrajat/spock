@@ -2196,3 +2196,221 @@ async fn bare_field_collision_contract_through_http() {
         assert_eq!(v["error"]["type"], "illegal_argument_exception", "{q}: {v}");
     }
 }
+
+/// The captured `_msearch` exchange of a fixture that also carries a `_settings` GET.
+fn fixture_msearch_exchange(name: &str) -> Value {
+    fixture(name)["exchanges"]
+        .as_array()
+        .expect("fixture exchanges")
+        .iter()
+        .find(|e| e["request"]["path"] == "/_msearch")
+        .unwrap_or_else(|| panic!("{name}: no _msearch exchange"))
+        .clone()
+}
+
+fn fixture_msearch_request_body(name: &str) -> Value {
+    fixture_msearch_exchange(name)["request"]["body"]["ndjson"][1].clone()
+}
+
+fn fixture_msearch_response_item(name: &str) -> Value {
+    fixture_msearch_exchange(name)["response"]["body"]["responses"][0].clone()
+}
+
+fn fixture_msearch_ndjson(name: &str) -> String {
+    let exchange = fixture_msearch_exchange(name);
+    let lines = exchange["request"]["body"]["ndjson"].as_array().unwrap();
+    format!(
+        "{}\n",
+        lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+fn without_took(mut v: Value) -> Value {
+    v.as_object_mut().unwrap().remove("took");
+    v
+}
+
+fn without_took_and_status(mut v: Value) -> Value {
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("took");
+    obj.remove("status");
+    v
+}
+
+/// Captured terms-only and terms-service-breakdown fixtures replay exactly through HTTP
+/// `_search` and the captured `_msearch` envelope (including the service-breakdown
+/// `_settings` shard lookup), with pinned hits/buckets and zero store reads on warm repeats.
+#[tokio::test]
+async fn terms_fixtures_return_pinned_buckets_through_search_and_msearch() {
+    let (_root, _batches, ns, index) = attribute_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    for name in ["terms-only.json", "terms-service-breakdown.json"] {
+        if name == "terms-service-breakdown.json" {
+            let settings = server
+                .get("/attribute-logs/_settings/index.number_of_shards?flat_settings=true")
+                .await;
+            assert_eq!(
+                settings,
+                fixture(name)["exchanges"][0]["response"]["body"],
+                "{name}: _settings body"
+            );
+        }
+        let body = fixture_msearch_request_body(name);
+        let expected = fixture_msearch_response_item(name);
+
+        let first = server.search(ATTRIBUTE_INDEX, body.clone()).await;
+        assert_eq!(
+            without_took(first.clone()),
+            without_took_and_status(expected.clone()),
+            "{name}: _search response"
+        );
+        let buckets = first["aggregations"]["3"]["buckets"].as_array().unwrap();
+        let got: Vec<(String, u64)> = buckets
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("worker".to_string(), 3),
+                ("db".to_string(), 1),
+                ("api".to_string(), 1),
+            ],
+            "{name}"
+        );
+        assert_eq!(first["aggregations"]["3"]["doc_count_error_upper_bound"], 0);
+        assert_eq!(first["aggregations"]["3"]["sum_other_doc_count"], 0);
+        if name == "terms-service-breakdown.json" {
+            let series = |key: &str| -> Vec<u64> {
+                buckets.iter().find(|b| b["key"] == key).unwrap()["2"]["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|inner| inner["doc_count"].as_u64().unwrap())
+                    .collect()
+            };
+            assert_eq!(series("worker"), [2, 1, 0]);
+            assert_eq!(series("db"), [0, 1, 0]);
+            assert_eq!(series("api"), [0, 0, 1]);
+        } else {
+            for bucket in buckets {
+                assert!(bucket.get("2").is_none(), "{name}: {bucket}");
+                assert!(bucket.get("key_as_string").is_none(), "{name}: {bucket}");
+            }
+        }
+
+        // Warm repeat over HTTP returns the same body and reads no storage.
+        let warmed = store.counters().snapshot();
+        let again = server.search(ATTRIBUTE_INDEX, body).await;
+        assert_eq!(
+            without_took(again),
+            without_took(first),
+            "{name}: warm _search response"
+        );
+        assert_eq!(
+            store.counters().snapshot(),
+            warmed,
+            "{name}: warm _search read storage"
+        );
+
+        // Captured _msearch envelope: exact item including per-item status.
+        let ndjson = fixture_msearch_ndjson(name);
+        let (status, ctype, envelope) = server
+            .send(
+                "POST",
+                "/_msearch?max_concurrent_shard_requests=5",
+                Some(&Value::String(ndjson)),
+            )
+            .await;
+        assert_eq!(status, 200, "{name}: {envelope}");
+        assert!(ctype.starts_with("application/json"), "{name}: {ctype}");
+        let items = envelope["responses"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{name}: {envelope}");
+        assert_eq!(
+            without_took(items[0].clone()),
+            without_took(expected),
+            "{name}: _msearch item"
+        );
+        assert_eq!(
+            envelope["took"].as_u64().unwrap(),
+            items[0]["took"].as_u64().unwrap(),
+            "{name}: {envelope}"
+        );
+    }
+}
+
+/// Terms aggregations reject unsupported fields and attributes as explicit 400s through
+/// both `_search` and `_msearch`, with no partial success or extra response keys.
+#[tokio::test]
+async fn terms_rejections_are_explicit_through_search_and_msearch() {
+    let (_root, _batches, ns, index) = attribute_root().await;
+    let store = index.store().clone();
+    let server = Server::start(ns, config(Duration::from_secs(3600))).await;
+
+    // Open the index view once so the counters below measure only the rejected request.
+    let _ = server.search(ATTRIBUTE_INDEX, json!({"size": 0})).await;
+    let bad = json!({
+        "size": 0,
+        "aggs": {"3": {"terms": {
+            "field": "title",
+            "size": 10,
+            "order": {"_key": "desc"},
+            "min_doc_count": 1,
+        }}},
+    });
+    let before = store.counters().snapshot();
+    let (status, _, error) = server
+        .send("POST", &format!("/{ATTRIBUTE_INDEX}/_search"), Some(&bad))
+        .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"]["type"], "parsing_exception", "{error}");
+    assert!(
+        error["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("built-in field [title]"),
+        "{error}"
+    );
+    assert_eq!(
+        store.counters().snapshot(),
+        before,
+        "error must not read storage"
+    );
+
+    let ndjson = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&json!({"index": ATTRIBUTE_INDEX})).unwrap(),
+        serde_json::to_string(&bad).unwrap()
+    );
+    let before_msearch = store.counters().snapshot();
+    let (status, _, envelope) = server
+        .send("POST", "/_msearch", Some(&Value::String(ndjson)))
+        .await;
+    assert_eq!(status, 200, "{envelope}");
+    let item = &envelope["responses"][0];
+    assert_eq!(item["status"], 400, "{item}");
+    assert_eq!(item["error"]["type"], "parsing_exception", "{item}");
+    assert!(
+        item["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("built-in field [title]"),
+        "{item}"
+    );
+    assert_eq!(
+        store.counters().snapshot(),
+        before_msearch,
+        "msearch rejection must not read storage"
+    );
+}

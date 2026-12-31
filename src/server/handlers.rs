@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::query::opensearch::{Clause, OsError, Request, flatten_source};
+use crate::query::opensearch::{self, Clause, HttpSearchRequest, OsError, Request, flatten_source};
 use crate::server::App;
 
 type Api<T = Response> = Result<T, OsError>;
@@ -136,13 +136,20 @@ pub(crate) async fn search(
 ) -> Api {
     check_params(query)?;
     let req = if blank(&body) {
-        Request::default()
+        HttpSearchRequest::from_request(Request::default())
     } else {
-        Request::from_slice(&body)?
+        HttpSearchRequest::from_slice(&body)?
     };
     let view = app.index(&index).await?.view().await;
-    let response = view.search_dsl(&req).await?;
-    Ok(json_response(StatusCode::OK, &response))
+    if req.terms().is_some() {
+        let response =
+            opensearch::search_http_response(&index, view.searcher(), view.timestamp(), &req)
+                .await?;
+        Ok(json_response(StatusCode::OK, &response))
+    } else {
+        let response = view.search_dsl(req.request()).await?;
+        Ok(json_response(StatusCode::OK, &response))
+    }
 }
 
 pub(crate) async fn count(

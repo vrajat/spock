@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify stock Grafana 13.4.1 (grafana-opensearch-datasource 2.34.9) pointed
-# directly at a running `spock serve` (#23 task C, #34 attribute filter). No
+# directly at a running `spock serve` (#23 task C, #34 attribute filter, #41 terms). No
 # OpenSearch server or OpenSearch plugin is involved.
 #
 #   bash engg/grafana/verify/verify.sh [--keep]
@@ -999,6 +999,104 @@ def check_attribute_direct_fixtures():
     return "; ".join(notes) + " (flattened _source top-level container=api)"
 
 
+def check_terms_direct_fixtures():
+    notes = []
+    for name in ("terms-only.json", "terms-service-breakdown.json"):
+        fixture = json.loads((FIXTURES_DIR / name).read_text())
+        if name == "terms-service-breakdown.json":
+            settings_exchange = fixture["exchanges"][0]
+            assert settings_exchange["request"]["path"] == (
+                "/attribute-logs/_settings/index.number_of_shards"
+            ), settings_exchange["request"]
+            status, _, raw = http(
+                "GET",
+                f"{SPOCK}/{ATTRIBUTE_INDEX}/_settings/index.number_of_shards?flat_settings=true",
+            )
+            settings_body = jbody(f"terms-settings-{name}", raw)
+            assert status == 200, f"{name}: _settings HTTP {status}: {settings_body}"
+            assert settings_body == settings_exchange["response"]["body"], (
+                f"{name}: _settings body {settings_body!r}, expected "
+                f"{settings_exchange['response']['body']!r}"
+            )
+        exchange = next(
+            e
+            for e in fixture["exchanges"]
+            if e["request"]["method"] == "POST" and e["request"]["path"] == "/_msearch"
+        )
+        request_body = exchange["request"]["body"]["ndjson"][1]
+        expected_item = exchange["response"]["body"]["responses"][0]
+
+        status, _, raw = http(
+            "POST",
+            f"{SPOCK}/{ATTRIBUTE_INDEX}/_search",
+            data=json.dumps(request_body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        response = jbody(f"terms-search-{name}", raw)
+        assert status == 200, f"{name}: _search HTTP {status}: {response}"
+        got = json.loads(json.dumps(response))
+        got.pop("took", None)
+        want = json.loads(json.dumps(expected_item))
+        want.pop("took", None)
+        want.pop("status", None)
+        assert got == want, f"{name}: _search response {got!r}, expected {want!r}"
+
+        buckets = response["aggregations"]["3"]["buckets"]
+        got_buckets = [(b["key"], b["doc_count"]) for b in buckets]
+        assert got_buckets == [("worker", 3), ("db", 1), ("api", 1)], (
+            f"{name}: buckets {got_buckets!r}"
+        )
+        assert response["aggregations"]["3"]["doc_count_error_upper_bound"] == 0
+        assert response["aggregations"]["3"]["sum_other_doc_count"] == 0
+        if name == "terms-service-breakdown.json":
+            series = {
+                b["key"]: [inner["doc_count"] for inner in b["2"]["buckets"]]
+                for b in buckets
+            }
+            assert series == {"worker": [2, 1, 0], "db": [0, 1, 0], "api": [0, 0, 1]}, (
+                f"{name}: nested series {series!r}"
+            )
+            assert [b["key"] for b in response["aggregations"]["3"]["buckets"]] == [
+                "worker",
+                "db",
+                "api",
+            ]
+            for b in buckets:
+                inner = b["2"]["buckets"]
+                assert [x["key"] for x in inner] == BUCKET_STARTS, (b["key"], inner)
+                assert [x["key_as_string"] for x in inner] == [
+                    str(k) for k in BUCKET_STARTS
+                ], (b["key"], inner)
+        else:
+            for b in buckets:
+                assert "key_as_string" not in b and "2" not in b, b
+
+        lines = exchange["request"]["body"]["ndjson"]
+        ndjson = "\n".join(json.dumps(line) for line in lines) + "\n"
+        status, ctype, raw = http(
+            "POST",
+            f"{SPOCK}/_msearch?max_concurrent_shard_requests=5",
+            data=ndjson.encode(),
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+        envelope = jbody(f"terms-msearch-{name}", raw)
+        assert status == 200, f"{name}: _msearch HTTP {status}: {envelope}"
+        assert ctype.startswith("application/json"), f"{name}: content-type {ctype!r}"
+        items = envelope["responses"]
+        assert len(items) == 1, f"{name}: responses {items!r}"
+        got = json.loads(json.dumps(items[0]))
+        got.pop("took", None)
+        want = json.loads(json.dumps(expected_item))
+        want.pop("took", None)
+        assert got == want, f"{name}: _msearch item {got!r}, expected {want!r}"
+        notes.append(
+            f"{name}: _search/_msearch exact buckets worker=3 db=1 api=1"
+            + (", series worker=[2,1,0] db=[0,1,0] api=[0,0,1]" if "breakdown" in name else "")
+            + ("; _settings exact" if "breakdown" in name else "")
+        )
+    return "; ".join(notes)
+
+
 def string_column(res, name):
     for frame in res["frames"]:
         fields = frame.get("schema", {}).get("fields", [])
@@ -1109,6 +1207,104 @@ def check_attribute_grafana_filter_for_value():
         f"container:\"api\" -> {got} ({msg_field!r}) ids=['at-end']; "
         f"built-in title:\"checkout\" -> {got_title} newest first ({title_field!r}) "
         "ids=['at-end','success','retry','at-start']; 500ms histograms 360 points exact"
+    )
+
+
+def check_terms_grafana_panels():
+    service_extras = {
+        "alias": "",
+        "luceneQueryType": "Metric",
+        "format": "time_series",
+        "timeField": "@timestamp",
+        "metrics": [{"type": "count", "id": "1"}],
+        "bucketAggs": [
+            {
+                "id": "3",
+                "type": "terms",
+                "field": "container",
+                "settings": {
+                    "min_doc_count": "1",
+                    "size": "10",
+                    "order": "desc",
+                    "orderBy": "_term",
+                },
+            },
+            {
+                "id": "2",
+                "type": "date_histogram",
+                "field": "@timestamp",
+                "settings": {
+                    "interval": "auto",
+                    "min_doc_count": "0",
+                    "trimEdges": "0",
+                },
+            },
+        ],
+    }
+    res = ds_query(
+        "g5-terms-service-breakdown",
+        "*",
+        service_extras,
+        uid=ATTRIBUTE_DS_UID,
+    )
+    got = {}
+    for frame in res["frames"]:
+        fields = {}
+        for i, field in enumerate(frame.get("schema", {}).get("fields", [])):
+            fields[field.get("name", field.get("type"))] = frame["data"]["values"][i]
+        labels = None
+        for field in frame["schema"]["fields"]:
+            if field.get("type") == "number":
+                labels = field.get("labels")
+        assert labels and set(labels) == {"container"}, labels
+        got[labels["container"]] = (fields["Time"], fields["Value"])
+    assert list(got) == ["worker", "db", "api"], list(got)
+    for key, expected in (
+        ("worker", [2, 1, 0]),
+        ("db", [0, 1, 0]),
+        ("api", [0, 0, 1]),
+    ):
+        times, values = got[key]
+        assert times == BUCKET_STARTS, (key, times)
+        assert values == expected, (key, values, expected)
+
+    terms_extras = {
+        "alias": "",
+        "luceneQueryType": "Metric",
+        "format": "time_series",
+        "timeField": "@timestamp",
+        "metrics": [{"type": "count", "id": "1"}],
+        "bucketAggs": [
+            {
+                "id": "3",
+                "type": "terms",
+                "field": "container",
+                "settings": {
+                    "min_doc_count": "1",
+                    "size": "10",
+                    "order": "desc",
+                    "orderBy": "_term",
+                },
+            },
+        ],
+    }
+    res_terms = ds_query(
+        "g5-terms-only",
+        "*",
+        terms_extras,
+        uid=ATTRIBUTE_DS_UID,
+    )
+    frames = res_terms["frames"]
+    assert len(frames) == 1, f"terms-only frames: {frames!r}"
+    fields = {
+        field.get("name", field.get("type")): frames[0]["data"]["values"][i]
+        for i, field in enumerate(frames[0].get("schema", {}).get("fields", []))
+    }
+    got_terms = list(zip(fields["container"], fields["Count"]))
+    assert got_terms == [("worker", 3), ("db", 1), ("api", 1)], got_terms
+    return (
+        "stock Grafana terms service breakdown: series worker=[2,1,0] db=[0,1,0] "
+        "api=[0,0,1]; terms-only table worker=3 db=1 api=1"
     )
 
 
@@ -1248,6 +1444,7 @@ check("c.cat-indices", check_cat_indices)
 check("d.explore-logs", check_explore_logs)
 check("d.count-panel", check_counts)
 check("d.attribute-direct-fixtures", check_attribute_direct_fixtures)
+check("d.terms-direct-fixtures", check_terms_direct_fixtures)
 check("e.msearch-item-error", check_msearch_item_error)
 check("f.unknown-index-field-caps", check_unknown_index_field_caps)
 check("f.wildcard-mixed-discovery", check_wildcard_mixed_discovery)
@@ -1256,6 +1453,7 @@ check("f.oversized-msearch-413", check_oversized_msearch)
 check("f.over-item-cap-400", check_over_item_cap_msearch)
 check("f.recovery-after-failures", check_recovery_after_failures)
 check("g.attribute-grafana-filter-for-value", check_attribute_grafana_filter_for_value)
+check("g.terms-grafana-panels", check_terms_grafana_panels)
 check("g.collision-direct-http", check_collision_direct_http)
 check("g.collision-grafana", check_collision_grafana)
 

@@ -100,7 +100,7 @@ Get Version detects the OpenSearch flavor and reads the Spock version
 | `_source` | `false` leaves the document out of each hit |
 | `sort` | Timestamp sort: `[{"<configured field>": {"order": "asc"\|"desc", "unmapped_type": "boolean"}}]`. Only the timestamp field and one entry; a sorted search has `_score: null` and `max_score: null` and echoes `sort: [<epoch_ms>]` per hit |
 | `docvalue_fields`, `fields` | Echo the configured timestamp as `fields: {"@timestamp": ["2026-12-20T12:02:59.999Z"]}`. `fields` takes `{"field", "format"}` with `strict_date_optional_time_nanos` or `strict_date_optional_time` |
-| `aggs`, `aggregations` | One named `date_histogram` on the configured timestamp field (see [Aggregations](#aggregations)) |
+| `aggs`, `aggregations` | One named aggregation: a `date_histogram` on the configured timestamp field or a `terms` group-by over one string attribute (see [Aggregations](#aggregations)) |
 
 ### Query clauses
 
@@ -207,7 +207,7 @@ In `query_string` only, a bare field name that is not a schema field resolves to
 
 ## Aggregations
 
-`aggs` and `aggregations` are aliases and answer one named `date_histogram` on the configured timestamp field. The count-panel request for the checkout corpus:
+`aggs` and `aggregations` are aliases and answer one named top-level aggregation: a `date_histogram` on the configured timestamp field, or a `terms` group-by over one string attribute (see [Terms by attribute](#terms-by-attribute)). The count-panel request for the checkout corpus:
 
 ```sh
 curl -s localhost:9200/checkout-logs/_search -H 'content-type: application/json' -d '{
@@ -255,7 +255,31 @@ Buckets are grid-aligned epochs: a document with timestamp `ts` counts in bucket
 
 The aggregation counts every matching live document (deletes applied) in the existing sync pass, reading the warmed timestamp fast column, so it adds no store request. It is independent of `size`: `size: 0` returns empty hits with `max_score: null` and the buckets, while `size > 0` returns the hit page and the same buckets even when more documents match than the page holds.
 
-Unsupported shapes are explicit 400s before any read: more than one named aggregation, nested aggregations, any other aggregation type, `calendar_interval`/`fixed_interval`, unknown options (including `time_zone`), duplicate `aggs`/`aggregations`, a non-configured or missing `field`, a missing or non-`epoch_millis` `format`, malformed `min_doc_count`/`extended_bounds`, and an aggregation on an index without `spock.timestamp-field`.
+Unsupported date-histogram shapes are explicit 400s before any read: more than one named aggregation, nested aggregations, any other aggregation type, `calendar_interval`/`fixed_interval`, unknown options (including `time_zone`), duplicate `aggs`/`aggregations`, a non-configured or missing `field`, a missing or non-`epoch_millis` `format`, malformed `min_doc_count`/`extended_bounds`, and a `date_histogram` on an index without `spock.timestamp-field`.
+
+### Terms by attribute
+
+A top-level `terms` aggregation groups exact string attribute values for one attribute field. A bare name resolves like the OpenSearch bare-field path (schema fields and the configured timestamp win collisions; explicit `attrs.<key>` addresses the attribute even on collision); numeric/boolean attributes and built-in/non-attribute fields are rejected. Accepted keys are `field`, `size` (default 10), `min_doc_count` (default 1), and `order` (required, only `{"_key":"desc"}`), plus an optional single nested `date_histogram` using the same options and interval rules above.
+
+Counts are exact over every matching live document and independent of hit `size` (`size: 0` returns empty hits plus buckets): buckets are ordered `_key` descending, carry `doc_count`, and the response includes `doc_count_error_upper_bound: 0` and exact `sum_other_doc_count` for eligible buckets beyond `size` (no truncation). With a nested histogram, each outer bucket carries the inner aggregation under its name (`2` in the captured service-breakdown): `worker` has `[2,1,0]`, `db` has `[0,1,0]`, and `api` has `[0,0,1]` over the three one-minute buckets. A terms-only capture is:
+
+```json
+{
+  "aggregations": {
+    "3": {
+      "doc_count_error_upper_bound": 0,
+      "sum_other_doc_count": 0,
+      "buckets": [
+        {"key": "worker", "doc_count": 3},
+        {"key": "db", "doc_count": 1},
+        {"key": "api", "doc_count": 1}
+      ]
+    }
+  }
+}
+```
+
+The terms aggregation uses the existing `attrs` JSON term dictionary and postings: dictionary enumeration, contiguous postings warming, the base query and the timestamp fast column are warmed asynchronously; blocking collection intersects the warmed postings with the live matching documents with zero synchronous store reads/rounds. Warm repeats make zero requests. Deterministic caps reject explicitly with 400 before reads or postings fetch: 10,000 distinct candidate string terms across segments (checked after dictionary enumeration, before postings warm), 10,000 requested/returned outer buckets, 10,000 total nested histogram buckets (planned pre-check before reads and expanded-grid recheck), and a request-wide 8 MiB cap on the actual attribute postings byte ranges summed across segments (checked before fetching any range, no partial fetch); accepted counts are never truncated. Unsupported shapes, options, orders, fields or nested/multiple combinations are 400 `parsing_exception`; over-cap or over-budget requests are 400 `illegal_argument_exception`. Existing `date_histogram` responses and the public Rust `Response.aggregations` type are unchanged.
 
 ## Field discovery and mapping
 
@@ -460,9 +484,9 @@ Errors have the OpenSearch shape:
 | Status | Type | When |
 |---|---|---|
 | 400 | `parsing_exception` | An unknown clause or key (top level or inside a clause), an unsupported field, a wrong type, an empty or multi-bound range, or a malformed `minimum_should_match` |
-| 400 | `parsing_exception` | An aggregation shape outside one named `date_histogram` (multiple or nested aggregations, another type, calendar or sub-millisecond or long-form millisecond or malformed interval, missing or non-`epoch_millis` `format`, another field, malformed `extended_bounds`/`min_doc_count`, unknown option), a `date_histogram` without `extended_bounds` on a query lacking both sides of a timestamp range in guaranteed `must`/`filter` clauses, `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key (including `aggs`) on an index without `spock.timestamp-field` |
+| 400 | `parsing_exception` | An aggregation shape outside one supported aggregation (one `date_histogram`, or one string-attribute `terms` with optional one nested `date_histogram`; multiple or other nested aggregations, another type/option/order, numeric or boolean terms, built-in/non-attribute terms, calendar or sub-millisecond or long-form millisecond or malformed interval, missing or non-`epoch_millis` `format`, another field, malformed `extended_bounds`/`min_doc_count`, unknown option), a `date_histogram` without `extended_bounds` on a query lacking both sides of a timestamp range in guaranteed `must`/`filter` clauses, `query_string` with `default_field` or `fields`, a `sort`/`docvalue_fields`/`fields` entry naming another field or using another format, a non-epoch timestamp `range` format or string bound, or any timestamp-contract key (including `aggs`) on an index without `spock.timestamp-field` |
 | 400 | `parsing_exception` | A malformed `_msearch` envelope (empty body, blank line, odd line count, non-UTF-8 body, or a non-object line) for the whole request; a per-item bad header (unknown key, non-string index, wildcard/comma/invalid index name, non-boolean `ignore_unavailable`, or a `search_type` other than `query_then_fetch`) or a malformed item body |
-| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, an empty or dotted attribute key in `query_string` `attrs.<key>`, a negative `min_doc_count`, an out-of-range or misordered `extended_bounds`, a non-positive direct-construction `interval_ms`, an aggregation whose requested or match-expanded grid spans more than 10,000 buckets, a timestamp range bound outside the representable epoch-millisecond range, `_field_caps` with missing or empty `fields`, `_cat/indices` without `format=json` or with an unknown `h` column, or `_settings` with another setting name or without `flat_settings=true` |
+| 400 | `illegal_argument_exception` | `from + size` over 1,000, a negative `from` or `size`, a negative boost or slop, `max_expansions: 0`, a text clause value that analyzes to the wrong number of tokens (more than one, or none for a range/terms bound), a wildcard in `query_string` text, an empty or dotted attribute key in `query_string` `attrs.<key>`, a negative `min_doc_count`, an out-of-range or misordered `extended_bounds`, a non-positive direct-construction `interval_ms`, an aggregation whose requested or match-expanded grid spans more than 10,000 buckets, more than 10,000 distinct candidate terms or 10,000 outer/nested terms buckets, a terms request whose summed attribute postings byte ranges exceed 8 MiB, a timestamp range bound outside the representable epoch-millisecond range, `_field_caps` with missing or empty `fields`, `_cat/indices` without `format=json` or with an unknown `h` column, or `_settings` with another setting name or without `flat_settings=true` |
 | 400 | `illegal_argument_exception` | A query-string parameter the body carries (`q`, `size`, `from`, `sort`, `_source`, `_source_includes`, `_source_excludes`, `track_total_hits`, `default_operator`) on `_search`, `_count` or `_msearch`; put it in the body. Also `_msearch` with more header/body pairs than `--max-msearch-items` (default 64), rejected before any item is parsed or executed |
 | 404 | `index_not_found_exception` | No such index in the server's namespace, or a missing, wildcard, comma-separated, mixed or invalid index name (on index routes, and per item in `_msearch` for a valid missing index) |
 | 413 | `content_too_large_exception` | A request body larger than `--max-request-bytes` (default 1,048,576), rejected before any index or storage read |
@@ -473,4 +497,4 @@ On the CLI, `spock query --dsl <file>` (`-` reads stdin) prints the `_search` re
 
 ## What is not supported
 
-No writes over HTTP (use `spock load`), no `update`, and only the single `date_histogram` aggregation (multiple or nested aggregations and other aggregation types are refused), no highlighting or snippets. The server exposes only its bound namespace, and only the routes in the table above: PPL (`_plugins/_ppl`), alerting, ingestion over the HTTP API, and wildcard or mixed-index queries (including wildcard, comma-separated or mixed index names in `_msearch` headers) are follow-up or unsupported scope and are refused with the errors above rather than approximated. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer. The stock OpenSearch 3.10.1 capture in `fixtures/grafana/` remains the compatibility reference; the deployed integration is Grafana connecting directly to `spock serve` with no plugin or path prefix.
+No writes over HTTP (use `spock load`), no `update`, and only one supported aggregation: a single `date_histogram` or the string-attribute `terms` slice with `_key: desc` and an optional single nested `date_histogram` (numeric/boolean terms, other orders, general multi-field aggregations, multiple/nested beyond that, and other aggregation types or sort shapes are refused), no highlighting or snippets. The server exposes only its bound namespace, and only the routes in the table above: PPL (`_plugins/_ppl`), alerting, ingestion over the HTTP API, and wildcard or mixed-index queries (including wildcard, comma-separated or mixed index names in `_msearch` headers) are follow-up or unsupported scope and are refused with the errors above rather than approximated. `exists`, fuzzy matching (`fuzziness` on `match`/`multi_match`; the standalone `fuzzy` query is an unknown query), `regexp`, `wildcard`, ranges or prefixes on `attrs`, and conditional `minimum_should_match` expressions (`"2<75%"`) are refused with the errors above rather than approximated. Two OpenSearch options are narrower on purpose: `match_phrase_prefix` accepts only `{query, max_expansions, boost}` (OpenSearch also allows `slop` and `zero_terms_query` there; both are a 400 here), and per-request `analyzer` overrides are not supported — analysis always comes from the index's configured analyzer. The stock OpenSearch 3.10.1 capture in `fixtures/grafana/` remains the compatibility reference; the deployed integration is Grafana connecting directly to `spock serve` with no plugin or path prefix.

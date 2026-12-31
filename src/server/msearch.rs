@@ -22,10 +22,15 @@ use axum::response::Response as HttpResponse;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::validate_name;
-use crate::query::opensearch::{OsError, Request, Response as SearchResponse};
+use crate::query::opensearch::{self, HttpSearchRequest, OsError, Response as SearchResponse};
 use crate::reader::View;
 use crate::server::App;
 use crate::server::handlers::{check_params, json_response};
+
+enum ItemResponse {
+    Standard(SearchResponse),
+    Detailed(opensearch::SearchResponse),
+}
 
 pub(crate) async fn msearch(
     State(app): State<Arc<App>>,
@@ -46,10 +51,18 @@ pub(crate) async fn msearch(
     let mut took = 0u64;
     for (header, body) in items {
         match run_item(&app, &mut views, &header, &body).await {
-            Ok(response) => {
+            Ok(ItemResponse::Standard(response)) => {
                 took += response.took;
                 let mut item =
                     serde_json::to_value(&response).expect("a search response serializes");
+                item.as_object_mut()
+                    .expect("a search response is an object")
+                    .insert("status".to_string(), Value::from(200));
+                responses.push(item);
+            }
+            Ok(ItemResponse::Detailed(response)) => {
+                took += response.took();
+                let mut item = response.to_json();
                 item.as_object_mut()
                     .expect("a search response is an object")
                     .insert("status".to_string(), Value::from(200));
@@ -194,18 +207,27 @@ async fn run_item(
     views: &mut HashMap<String, Arc<View>>,
     header: &Map<String, Value>,
     body: &Value,
-) -> Result<SearchResponse, OsError> {
+) -> Result<ItemResponse, OsError> {
     let index = parse_header(header)?;
-    let request = Request::parse(body)?;
+    let request = HttpSearchRequest::parse(body)?;
     let view = match views.get(&index) {
         Some(view) => Arc::clone(view),
         None => {
             // Resolve the index and its current view once per batch. Errors return before
             // this insert, so a failed open is not cached and a later item can retry it.
             let view = app.index(&index).await?.view().await;
-            views.insert(index, Arc::clone(&view));
+            views.insert(index.clone(), Arc::clone(&view));
             view
         }
     };
-    view.search_dsl(&request).await
+    if request.terms().is_some() {
+        let response =
+            opensearch::search_http_response(&index, view.searcher(), view.timestamp(), &request)
+                .await?;
+        Ok(ItemResponse::Detailed(response))
+    } else {
+        Ok(ItemResponse::Standard(
+            view.search_dsl(request.request()).await?,
+        ))
+    }
 }

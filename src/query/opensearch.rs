@@ -424,6 +424,26 @@ pub struct DateHistogramRequest {
     pub extended_bounds: Option<DateHistogramBounds>,
 }
 
+/// The one ordering supported by the first terms aggregation slice: lexicographic descending
+/// by `_key` (`order: {"_key": "desc"}`). Other order modes are rejected at parse time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermsOrder {
+    KeyDesc,
+}
+
+/// A named `terms` aggregation over one string attribute, with an optional single nested
+/// `date_histogram`. Parsed from `aggs`/`aggregations`; the field resolves against the
+/// snapshot's string attributes with built-in precedence when executed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermsRequest {
+    pub name: String,
+    pub field: String,
+    pub size: usize,
+    pub min_doc_count: u64,
+    pub order: TermsOrder,
+    pub nested: Option<DateHistogramRequest>,
+}
+
 /// A `_search` request: `{"query", "from", "size", "_source", "sort", "docvalue_fields",
 /// "fields", "aggs"/"aggregations"}`. The timestamp-contract keys are optional; `None` means
 /// absent (an empty array is present and is validated against the contract too).
@@ -456,6 +476,107 @@ impl Default for Request {
     }
 }
 
+/// The HTTP `_search`/`_msearch` request representation: the public [`Request`] plus an
+/// optional parsed `terms` aggregation, which is accepted only on the HTTP routes. The
+/// public [`Request::parse`] keeps its pre-terms behavior.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpSearchRequest {
+    request: Request,
+    terms: Option<TermsRequest>,
+}
+
+impl HttpSearchRequest {
+    /// Parses an HTTP request body, including a `terms` aggregation.
+    pub fn from_slice(body: &[u8]) -> Parsed<HttpSearchRequest> {
+        let value: Value =
+            serde_json::from_slice(body).map_err(|e| OsError::parsing(format!("bad JSON: {e}")))?;
+        HttpSearchRequest::parse(&value)
+    }
+
+    /// Parses an HTTP request value, including a `terms` aggregation.
+    pub fn parse(v: &Value) -> Parsed<HttpSearchRequest> {
+        let (request, terms) = parse_request(v, AggregationMode::Http)?;
+        Ok(HttpSearchRequest { request, terms })
+    }
+
+    /// The common request fields.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// The parsed `terms` aggregation, when present.
+    pub fn terms(&self) -> Option<&TermsRequest> {
+        self.terms.as_ref()
+    }
+
+    /// Wraps a public request that has no `terms` aggregation.
+    pub(crate) fn from_request(request: Request) -> HttpSearchRequest {
+        HttpSearchRequest {
+            request,
+            terms: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AggregationMode {
+    Public,
+    Http,
+}
+
+fn parse_request(v: &Value, mode: AggregationMode) -> Parsed<(Request, Option<TermsRequest>)> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| OsError::parsing("the request body must be an object"))?;
+    let mut req = Request::default();
+    let mut terms = None;
+    for (key, val) in obj {
+        match key.as_str() {
+            "query" => req.query = parse_clause(val)?,
+            "from" => req.from = non_negative(key, val)?,
+            "size" => req.size = non_negative(key, val)?,
+            "_source" => {
+                req.source = val.as_bool().ok_or_else(|| {
+                    OsError::parsing("[_source] must be true or false in this subset")
+                })?;
+            }
+            "sort" => req.sort = Some(parse_sort(val)?),
+            "docvalue_fields" => req.docvalue_fields = Some(parse_docvalue_fields(val)?),
+            "fields" => req.fields = Some(parse_fields(val)?),
+            "aggs" | "aggregations" => {
+                if req.aggs.is_some() || terms.is_some() {
+                    return Err(OsError::parsing(format!(
+                        "[{key}] duplicates the request's aggregation; use either [aggs] or \
+                         [aggregations]"
+                    )));
+                }
+                match mode {
+                    AggregationMode::Public => {
+                        req.aggs = Some(parse_aggs_public(key, val)?);
+                    }
+                    AggregationMode::Http => match parse_aggs(key, val)? {
+                        ParsedAggregation::DateHistogram(agg) => req.aggs = Some(agg),
+                        ParsedAggregation::Terms(agg) => terms = Some(agg),
+                    },
+                }
+            }
+            other => {
+                return Err(OsError::parsing(format!(
+                    "unknown key [{other}] in the search request"
+                )));
+            }
+        }
+    }
+    if req.from.checked_add(req.size).is_none_or(|n| n > MAX_K) {
+        return Err(OsError::illegal(format!(
+            "Result window is too large, from + size must be less than or equal to: \
+             [{MAX_K}] but was [{}]",
+            req.from.saturating_add(req.size)
+        )));
+    }
+    Ok((req, terms))
+}
+
 impl Request {
     /// Parses a request body.
     pub fn from_slice(body: &[u8]) -> Parsed<Request> {
@@ -467,47 +588,7 @@ impl Request {
     /// Parses a request. Keys other than `query`, `from`, `size` and `_source` are a
     /// `parsing_exception`, and so is any clause or clause key outside the subset.
     pub fn parse(v: &Value) -> Parsed<Request> {
-        let obj = v
-            .as_object()
-            .ok_or_else(|| OsError::parsing("the request body must be an object"))?;
-        let mut req = Request::default();
-        for (key, val) in obj {
-            match key.as_str() {
-                "query" => req.query = parse_clause(val)?,
-                "from" => req.from = non_negative(key, val)?,
-                "size" => req.size = non_negative(key, val)?,
-                "_source" => {
-                    req.source = val.as_bool().ok_or_else(|| {
-                        OsError::parsing("[_source] must be true or false in this subset")
-                    })?;
-                }
-                "sort" => req.sort = Some(parse_sort(val)?),
-                "docvalue_fields" => req.docvalue_fields = Some(parse_docvalue_fields(val)?),
-                "fields" => req.fields = Some(parse_fields(val)?),
-                "aggs" | "aggregations" => {
-                    if req.aggs.is_some() {
-                        return Err(OsError::parsing(format!(
-                            "[{key}] duplicates the request's aggregation; use either [aggs] or \
-                             [aggregations]"
-                        )));
-                    }
-                    req.aggs = Some(parse_aggs(key, val)?);
-                }
-                other => {
-                    return Err(OsError::parsing(format!(
-                        "unknown key [{other}] in the search request"
-                    )));
-                }
-            }
-        }
-        if req.from.checked_add(req.size).is_none_or(|n| n > MAX_K) {
-            return Err(OsError::illegal(format!(
-                "Result window is too large, from + size must be less than or equal to: \
-                 [{MAX_K}] but was [{}]",
-                req.from.saturating_add(req.size)
-            )));
-        }
-        Ok(req)
+        parse_request(v, AggregationMode::Public).map(|(request, _)| request)
     }
 
     /// Parses a `_count` body: `{}` or `{"query": ...}`, nothing else.
@@ -641,9 +722,13 @@ fn parse_fields(val: &Value) -> Parsed<Vec<FieldSpec>> {
     Ok(out)
 }
 
-/// Parses `aggs`/`aggregations`: exactly one named aggregation whose body is a single
-/// `date_histogram`. The name is arbitrary and echoed verbatim.
-fn parse_aggs(key: &str, val: &Value) -> Parsed<DateHistogramRequest> {
+enum ParsedAggregation {
+    DateHistogram(DateHistogramRequest),
+    Terms(TermsRequest),
+}
+
+/// The pre-terms public `aggs`/`aggregations` parser: exactly one named `date_histogram`.
+fn parse_aggs_public(key: &str, val: &Value) -> Parsed<DateHistogramRequest> {
     let obj = val
         .as_object()
         .ok_or_else(|| OsError::parsing(format!("[{key}] must be an object")))?;
@@ -691,6 +776,232 @@ fn parse_aggs(key: &str, val: &Value) -> Parsed<DateHistogramRequest> {
         ))
     })?;
     parse_date_histogram(name, body)
+}
+
+/// Parses `aggs`/`aggregations`: exactly one named aggregation whose body is a single
+/// `date_histogram` or `terms`. The name is arbitrary and echoed verbatim. A `terms`
+/// aggregation may carry one nested aggregation next to its `terms` body under `aggs` or
+/// `aggregations` (the captured Grafana shape); other siblings are rejected.
+fn parse_aggs(key: &str, val: &Value) -> Parsed<ParsedAggregation> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| OsError::parsing(format!("[{key}] must be an object")))?;
+    match obj.len() {
+        0 => {
+            return Err(OsError::parsing(format!(
+                "[{key}] must name exactly one aggregation"
+            )));
+        }
+        1 => {}
+        n => {
+            return Err(OsError::parsing(format!(
+                "[{key}] supports exactly one named aggregation, got {n}"
+            )));
+        }
+    }
+    let (name, spec) = obj.iter().next().expect("one aggregation");
+    let spec = spec.as_object().ok_or_else(|| {
+        OsError::parsing(format!("[{key}] aggregation [{name}] must be an object"))
+    })?;
+    if spec.is_empty() {
+        return Err(OsError::parsing(format!(
+            "[{key}] aggregation [{name}] must not be empty"
+        )));
+    }
+    let mut agg_type: Option<(&str, &Value)> = None;
+    let mut nested: Option<&Value> = None;
+    for (k, v) in spec {
+        match k.as_str() {
+            "aggs" | "aggregations" => {
+                if nested.is_some() {
+                    return Err(OsError::parsing(format!(
+                        "[{key}] aggregation [{name}] duplicates nested aggregations; use \
+                         either [aggs] or [aggregations]"
+                    )));
+                }
+                nested = Some(v);
+            }
+            "date_histogram" | "terms" => {
+                if agg_type.is_some() {
+                    return Err(OsError::parsing(format!(
+                        "[{key}] aggregation [{name}] supports one aggregation type; multiple \
+                         or nested aggregations are not supported"
+                    )));
+                }
+                agg_type = Some((k, v));
+            }
+            other => {
+                if agg_type.is_none() {
+                    return Err(OsError::parsing(format!(
+                        "[{key}] aggregation [{name}] type [{other}] is not supported; only \
+                         [date_histogram] and [terms] are supported"
+                    )));
+                }
+                return Err(OsError::parsing(format!(
+                    "[{key}] aggregation [{name}] supports one aggregation type; multiple or \
+                     nested aggregations are not supported"
+                )));
+            }
+        }
+    }
+    let Some((kind, body)) = agg_type else {
+        return Err(OsError::parsing(format!(
+            "[{key}] aggregation [{name}] must name exactly one aggregation type"
+        )));
+    };
+    match kind {
+        "date_histogram" => {
+            if nested.is_some() {
+                return Err(OsError::parsing(format!(
+                    "[{key}] aggregation [{name}] supports one aggregation type; multiple or \
+                     nested aggregations are not supported on [date_histogram]"
+                )));
+            }
+            let body = body.as_object().ok_or_else(|| {
+                OsError::parsing(format!(
+                    "[date_histogram] on aggregation [{name}] must be an object"
+                ))
+            })?;
+            Ok(ParsedAggregation::DateHistogram(parse_date_histogram(
+                name, body,
+            )?))
+        }
+        "terms" => {
+            let body = body.as_object().ok_or_else(|| {
+                OsError::parsing(format!("[terms] on aggregation [{name}] must be an object"))
+            })?;
+            Ok(ParsedAggregation::Terms(parse_terms_aggregation(
+                name, body, nested,
+            )?))
+        }
+        other => Err(OsError::parsing(format!(
+            "[{key}] aggregation [{name}] type [{other}] is not supported; only [date_histogram] \
+             and [terms] are supported"
+        ))),
+    }
+}
+
+/// Parses one named `terms` aggregation: the captured string-attribute slice with `field`,
+/// `size`, `min_doc_count`, `order: {"_key": "desc"}` and an optional single nested
+/// `date_histogram` parsed by the existing date-histogram parser (same interval/bounds rules).
+fn parse_terms_aggregation(
+    name: &str,
+    body: &Map<String, Value>,
+    nested: Option<&Value>,
+) -> Parsed<TermsRequest> {
+    if let Some(bad) = body
+        .keys()
+        .find(|k| !matches!(k.as_str(), "field" | "size" | "min_doc_count" | "order"))
+    {
+        return Err(OsError::parsing(format!(
+            "[terms] on aggregation [{name}] does not support [{bad}]"
+        )));
+    }
+    let field = body.get("field").and_then(Value::as_str).ok_or_else(|| {
+        OsError::parsing(format!(
+            "[terms] on aggregation [{name}] needs a string [field]"
+        ))
+    })?;
+    if field.is_empty() {
+        return Err(OsError::parsing(format!(
+            "[terms] field on aggregation [{name}] must not be empty"
+        )));
+    }
+    let size = match body.get("size") {
+        None => 10,
+        Some(v) => non_negative("size", v)?,
+    };
+    let min_doc_count = match body.get("min_doc_count") {
+        None => 1,
+        Some(v) => {
+            let n = non_negative("min_doc_count", v)?;
+            u64::try_from(n).map_err(|_| OsError::illegal("[min_doc_count] is too large"))?
+        }
+    };
+    let order_val = body.get("order").ok_or_else(|| {
+        OsError::parsing(format!(
+            "[terms] on aggregation [{name}] requires order {{\"_key\": \"desc\"}}"
+        ))
+    })?;
+    let order = order_val.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[terms] order on aggregation [{name}] must be {{\"_key\": \"desc\"}}"
+        ))
+    })?;
+    if order.len() != 1 || order.get("_key").and_then(Value::as_str) != Some("desc") {
+        return Err(OsError::parsing(format!(
+            "[terms] on aggregation [{name}] supports only order {{\"_key\": \"desc\"}}"
+        )));
+    }
+    let nested = nested
+        .map(|sub| parse_terms_nested(name, sub))
+        .transpose()?;
+    Ok(TermsRequest {
+        name: name.to_string(),
+        field: field.to_string(),
+        size,
+        min_doc_count,
+        order: TermsOrder::KeyDesc,
+        nested,
+    })
+}
+
+/// Parses the optional nested aggregation under a terms aggregation: exactly one named
+/// `date_histogram`, using the existing date-histogram parser unchanged.
+fn parse_terms_nested(name: &str, val: &Value) -> Parsed<DateHistogramRequest> {
+    let obj = val.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[terms] nested aggregations on aggregation [{name}] must be an object"
+        ))
+    })?;
+    match obj.len() {
+        0 => {
+            return Err(OsError::parsing(format!(
+                "[terms] nested aggregations on aggregation [{name}] must name exactly one \
+                 [date_histogram]"
+            )));
+        }
+        1 => {}
+        n => {
+            return Err(OsError::parsing(format!(
+                "[terms] on aggregation [{name}] supports one nested aggregation, got {n}"
+            )));
+        }
+    }
+    let (inner_name, spec) = obj.iter().next().expect("one nested aggregation");
+    let spec = spec.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[terms] nested aggregation [{inner_name}] on aggregation [{name}] must be an object"
+        ))
+    })?;
+    let mut it = spec.iter();
+    let (kind, body) = match (it.next(), it.next()) {
+        (Some((kind, body)), None) => (kind, body),
+        (None, _) => {
+            return Err(OsError::parsing(format!(
+                "[terms] nested aggregation [{inner_name}] on aggregation [{name}] must not be \
+                 empty"
+            )));
+        }
+        _ => {
+            return Err(OsError::parsing(format!(
+                "[terms] nested aggregation [{inner_name}] on aggregation [{name}] supports one \
+                 aggregation type"
+            )));
+        }
+    };
+    if kind != "date_histogram" {
+        return Err(OsError::parsing(format!(
+            "[terms] nested aggregation [{inner_name}] on aggregation [{name}] type [{kind}] is \
+             not supported; only one nested [date_histogram] is supported"
+        )));
+    }
+    let body = body.as_object().ok_or_else(|| {
+        OsError::parsing(format!(
+            "[date_histogram] on aggregation [{inner_name}] must be an object"
+        ))
+    })?;
+    parse_date_histogram(inner_name, body)
 }
 
 fn parse_date_histogram(name: &str, body: &Map<String, Value>) -> Parsed<DateHistogramRequest> {
@@ -2487,6 +2798,73 @@ impl Response {
     }
 }
 
+/// One aggregation result on the additive heterogeneous response path. The existing public
+/// [`Response::aggregations`] field remains `Option<BTreeMap<String, DateHistogramResult>>`
+/// for date histograms; terms aggregations (and their nested date histograms) use this
+/// internal wire type so existing serialization stays byte-compatible.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AggregationResult {
+    DateHistogram(DateHistogramResult),
+    Terms(crate::query::terms::TermsResultWire),
+}
+
+/// Additive search response carrying either the existing `Response` or a terms aggregation
+/// that cannot be represented by the public `Response.aggregations` type. Internal HTTP
+/// `_search` and `_msearch` paths and library callers use this; existing date-histogram
+/// requests still serialize through [`Response`] unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResponse {
+    response: Response,
+    aggregations: Option<BTreeMap<String, AggregationResult>>,
+    terms_stats: Option<crate::query::terms::WarmStats>,
+}
+
+impl SearchResponse {
+    /// The existing response fields (hits, took, shards). For terms requests
+    /// `response.aggregations` is `None`; the wire `aggregations` are in [`Self::to_json`].
+    pub fn response(&self) -> &Response {
+        &self.response
+    }
+
+    /// `took` in milliseconds, used by the `_msearch` envelope.
+    pub fn took(&self) -> u64 {
+        self.response.took
+    }
+
+    /// Warm statistics for a terms aggregation request.
+    pub fn terms_stats(&self) -> Option<&crate::query::terms::WarmStats> {
+        self.terms_stats.as_ref()
+    }
+
+    /// Serializes the additive response to a JSON value. Existing date-histogram responses
+    /// have no additive map and equal `serde_json::to_value(&response)`.
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).expect("a search response serializes")
+    }
+}
+
+impl Serialize for SearchResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(aggregations) = &self.aggregations else {
+            return self.response.serialize(serializer);
+        };
+        if self.response.aggregations.is_some() {
+            return Err(serde::ser::Error::custom(
+                "both public and additive aggregations are set on one response",
+            ));
+        }
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry("took", &self.response.took)?;
+        map.serialize_entry("timed_out", &self.response.timed_out)?;
+        map.serialize_entry("_shards", &self.response.shards)?;
+        map.serialize_entry("hits", &self.response.hits)?;
+        map.serialize_entry("aggregations", aggregations)?;
+        map.end()
+    }
+}
+
 /// The stored document `{id, title, body, url?, fields, <timestamp>?}` as `{title, body,
 /// url?, ...fields, <timestamp>?}`, which `_bulk` accepts as a source line. The configured
 /// timestamp is a top-level source key (issue #24 task A) and is echoed top-level; the
@@ -2525,6 +2903,34 @@ struct Resolved {
     echo: Vec<String>,
 }
 
+fn check_timestamp_contract(
+    key: &str,
+    field: Option<&str>,
+    timestamp_name: Option<&str>,
+) -> Parsed<()> {
+    if timestamp_name.is_none() {
+        let on = field
+            .map(|f| format!(" on field [{f}]"))
+            .unwrap_or_default();
+        return Err(OsError::parsing(format!(
+            "[{key}]{on} requires the timestamp contract (spock.timestamp-field), but this \
+             index has none"
+        )));
+    }
+    Ok(())
+}
+
+fn check_timestamp_field(key: &str, field: &str, timestamp_name: Option<&str>) -> Parsed<()> {
+    let configured = timestamp_name.expect("contract checked");
+    if field != configured {
+        return Err(OsError::parsing(format!(
+            "[{key}] on field [{field}] is not supported: this index's timestamp contract names \
+             [{configured}]; only the configured timestamp field is valid here"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates the timestamp-contract keys against the index's contract before any store read.
 /// A key on an index without a contract is rejected outright; a field other than the
 /// configured timestamp field is rejected naming the field and the configured contract.
@@ -2535,26 +2941,10 @@ fn resolve_request(
     timestamp_field: Option<Field>,
 ) -> Parsed<Resolved> {
     let check_contract = |key: &str, field: Option<&str>| -> Parsed<()> {
-        if timestamp_name.is_none() {
-            let on = field
-                .map(|f| format!(" on field [{f}]"))
-                .unwrap_or_default();
-            return Err(OsError::parsing(format!(
-                "[{key}]{on} requires the timestamp contract (spock.timestamp-field), but \
-                 this index has none"
-            )));
-        }
-        Ok(())
+        check_timestamp_contract(key, field, timestamp_name)
     };
     let check_field = |key: &str, field: &str| -> Parsed<()> {
-        let configured = timestamp_name.expect("contract checked");
-        if field != configured {
-            return Err(OsError::parsing(format!(
-                "[{key}] on field [{field}] is not supported: this index's timestamp contract \
-                 names [{configured}]; only the configured timestamp field is valid here"
-            )));
-        }
-        Ok(())
+        check_timestamp_field(key, field, timestamp_name)
     };
 
     let mut sort = None;
@@ -2696,10 +3086,23 @@ fn collect_timestamp_range_bounds(
 /// request is rejected with an explicit 400 asking for `extended_bounds` or a bounded range.
 /// The span is capped at [`MAX_BUCKETS`] grid buckets.
 fn resolve_histogram(req: &Request, configured: Option<&str>) -> Parsed<Option<DateHistogramPlan>> {
-    let Some(agg) = &req.aggs else {
-        return Ok(None);
-    };
-    let configured = configured.expect("aggregation contract validated before resolution");
+    req.aggs
+        .as_ref()
+        .map(|agg| resolve_histogram_plan(agg, &req.query, configured))
+        .transpose()
+}
+
+/// Resolves one `date_histogram` request's bucket grid against the index's timestamp contract
+/// and the request query's guaranteed range bounds, before any store read. Shared by the
+/// top-level date histogram and the nested histogram under a terms aggregation.
+pub(crate) fn resolve_histogram_plan(
+    agg: &DateHistogramRequest,
+    query: &Clause,
+    timestamp_name: Option<&str>,
+) -> Parsed<DateHistogramPlan> {
+    check_timestamp_contract("date_histogram", Some(&agg.field), timestamp_name)?;
+    check_timestamp_field("date_histogram", &agg.field, timestamp_name)?;
+    let configured = timestamp_name.expect("aggregation contract validated before resolution");
     if agg.interval_ms <= 0 {
         return Err(OsError::illegal(format!(
             "[date_histogram] on aggregation [{}] has invalid interval width [{}ms]: the \
@@ -2731,7 +3134,7 @@ fn resolve_histogram(req: &Request, configured: Option<&str>) -> Parsed<Option<D
         }
         None => {
             let (mut lower, mut upper) = (None, None);
-            collect_timestamp_range_bounds(&req.query, configured, &mut lower, &mut upper);
+            collect_timestamp_range_bounds(query, configured, &mut lower, &mut upper);
             match (lower, upper) {
                 (Some(min), Some(max)) => (min, max),
                 _ => {
@@ -2767,24 +3170,61 @@ fn resolve_histogram(req: &Request, configured: Option<&str>) -> Parsed<Option<D
             agg.name
         ))
     })?;
-    Ok(Some(DateHistogramPlan {
+    Ok(DateHistogramPlan {
         name: agg.name.clone(),
         field: configured.to_string(),
         interval_ms: agg.interval_ms,
         min_key,
         bucket_count: count as usize,
         min_doc_count: agg.min_doc_count,
-    }))
+    })
 }
 
-/// Runs `req` on one snapshot. The total is exact: the sync step counts every match while it
-/// collects the top `from + size`, so there is no separate count pass to run.
+/// Runs `req` on one snapshot for the existing public `Response` surface. Date-histogram and
+/// aggregation-less requests keep this path unchanged; a `terms` aggregation is carried by
+/// [`HttpSearchRequest`] and served through [`search_http_response`].
 pub(crate) async fn search(
     index: &str,
     searcher: Option<&SnapshotSearcher>,
     timestamp: &TimestampConfig,
     req: &Request,
 ) -> Result<Response, OsError> {
+    Ok(search_response(index, searcher, timestamp, req)
+        .await?
+        .response)
+}
+
+/// Runs `req` on one snapshot and returns the additive response carrying either the existing
+/// `Response` or a terms aggregation wire result. Existing date-histogram requests produce a
+/// `SearchResponse` whose serialization is byte-compatible with [`Response`].
+pub async fn search_response(
+    index: &str,
+    searcher: Option<&SnapshotSearcher>,
+    timestamp: &TimestampConfig,
+    req: &Request,
+) -> Result<SearchResponse, OsError> {
+    search_http_response(
+        index,
+        searcher,
+        timestamp,
+        &HttpSearchRequest::from_request(req.clone()),
+    )
+    .await
+}
+
+/// Runs an HTTP `_search`/`_msearch` request on one snapshot and returns the additive
+/// response. Existing date-histogram requests produce a `SearchResponse` whose serialization
+/// is byte-compatible with [`Response`].
+pub async fn search_http_response(
+    index: &str,
+    searcher: Option<&SnapshotSearcher>,
+    timestamp: &TimestampConfig,
+    http_req: &HttpSearchRequest,
+) -> Result<SearchResponse, OsError> {
+    let HttpSearchRequest {
+        request: req,
+        terms,
+    } = http_req;
     let start = Instant::now();
     let (configured_name, configured_field) = match searcher {
         Some(s) => (s.fields().timestamp_name(), s.fields().timestamp_field()),
@@ -2792,6 +3232,112 @@ pub(crate) async fn search(
     };
     let resolved = resolve_request(req, configured_name, configured_field)?;
     validate_timestamp_clauses(&req.query, configured_name)?;
+    if req.aggs.is_some() && terms.is_some() {
+        return Err(OsError::parsing(
+            "a request supports one aggregation: either [date_histogram] or [terms]",
+        ));
+    }
+    if let Some(terms_req) = terms {
+        let k = req.from.saturating_add(req.size).max(1);
+        let extra_fast: Vec<Field> = if resolved.echo.is_empty() {
+            Vec::new()
+        } else {
+            searcher
+                .and_then(|s| s.fields().timestamp_field())
+                .into_iter()
+                .collect()
+        };
+        let prepared = crate::query::terms::prepare_with_warm(
+            searcher,
+            timestamp,
+            terms_req,
+            &req.query,
+            k,
+            resolved.sort.clone(),
+            &extra_fast,
+            crate::query::terms::MAX_POSTINGS_WARM_BYTES,
+        )
+        .await?;
+        let stats = prepared.stats().clone();
+        let terms_result = prepared.collect().await?;
+        let wire = terms_result.to_wire();
+        let (total, max_score, hits) = match searcher {
+            None => (0, None, vec![]),
+            Some(s) => {
+                if req.size == 0 {
+                    (terms_result.total_matching_docs, None, vec![])
+                } else {
+                    let warmed = prepared.warmed().ok_or_else(|| {
+                        OsError::new(
+                            500,
+                            "exception",
+                            "terms preparation did not retain the warmed base query",
+                        )
+                    })?;
+                    let sorted = resolved.sort.is_some();
+                    let collected = warmed.collect().await?;
+                    let max = collected.max_score();
+                    let (total, loaded) = warmed
+                        .hits_page_detailed(collected, req.from, req.size)
+                        .await?;
+                    let stamps = if resolved.echo.is_empty() {
+                        vec![]
+                    } else {
+                        let addrs: Vec<DocAddress> = loaded.iter().map(|l| l.addr).collect();
+                        s.timestamp_values(&addrs)?
+                    };
+                    let hits = loaded
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, loaded)| {
+                            let fields = if resolved.echo.is_empty() {
+                                None
+                            } else {
+                                let mut map = Map::new();
+                                if let Some(ms) = stamps.get(i).copied().flatten() {
+                                    let formatted = format_rfc3339_millis(ms);
+                                    for name in &resolved.echo {
+                                        map.insert(name.clone(), json!([formatted]));
+                                    }
+                                }
+                                Some(map)
+                            };
+                            HitJson {
+                                index: index.to_string(),
+                                id: loaded.hit.id,
+                                score: if sorted { None } else { Some(loaded.hit.score) },
+                                source: req.source.then(|| flatten_source(&loaded.hit.source)),
+                                fields,
+                                sort: sorted.then(|| vec![loaded.sort]),
+                            }
+                        })
+                        .collect();
+                    (total, max, hits)
+                }
+            }
+        };
+        let response = Response {
+            took: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            shards: Shards::default(),
+            hits: Hits {
+                total: Total {
+                    value: total,
+                    relation: "eq".to_string(),
+                },
+                max_score,
+                hits,
+            },
+            aggregations: None,
+        };
+        let mut aggregations = BTreeMap::new();
+        aggregations.insert(terms_req.name.clone(), AggregationResult::Terms(wire));
+        return Ok(SearchResponse {
+            response,
+            aggregations: Some(aggregations),
+            terms_stats: Some(stats),
+        });
+    }
     let histogram = resolve_histogram(req, configured_name)?;
     let (total, max_score, hits, buckets) = match searcher {
         None => {
@@ -2886,18 +3432,22 @@ pub(crate) async fn search(
         out.insert(agg.name.clone(), DateHistogramResult { buckets });
         out
     });
-    Ok(Response {
-        took: start.elapsed().as_millis() as u64,
-        timed_out: false,
-        shards: Shards::default(),
-        hits: Hits {
-            total: Total {
-                value: total,
-                relation: "eq".to_string(),
+    Ok(SearchResponse {
+        response: Response {
+            took: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            shards: Shards::default(),
+            hits: Hits {
+                total: Total {
+                    value: total,
+                    relation: "eq".to_string(),
+                },
+                max_score,
+                hits,
             },
-            max_score,
-            hits,
+            aggregations,
         },
-        aggregations,
+        aggregations: None,
+        terms_stats: None,
     })
 }

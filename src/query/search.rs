@@ -161,7 +161,7 @@ pub(crate) struct HistogramFruit {
 }
 
 impl HistogramFruit {
-    fn observe(&mut self, key: i64, count: u64) {
+    pub(crate) fn observe(&mut self, key: i64, count: u64) {
         self.min_key = Some(match self.min_key {
             Some(cur) => cur.min(key),
             None => key,
@@ -712,6 +712,16 @@ impl SnapshotSearcher {
 
     pub(crate) fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// The underlying Tantivy searcher of this snapshot (used by warmed terms aggregation).
+    pub(crate) fn raw_searcher(&self) -> &Searcher {
+        &self.searcher
+    }
+
+    /// The store counters shared by every call on this snapshot.
+    pub(crate) fn counters(&self) -> &crate::storage::Counters {
+        self.store.counters()
     }
 
     /// The Tantivy query of a request with the default parser settings
@@ -1621,7 +1631,7 @@ impl SnapshotSearcher {
 
     /// The inverted index of each (segment, field), opened on a blocking thread: opening reads
     /// the term dictionary's footer synchronously, which may go to the disk tier or fetch.
-    async fn open_inverted(
+    pub(crate) async fn open_inverted(
         &self,
         wanted: Vec<(usize, Field)>,
     ) -> Result<HashMap<(usize, Field), Arc<InvertedIndexReader>>> {

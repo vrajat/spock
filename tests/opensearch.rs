@@ -15,12 +15,15 @@ use common::{
 use serde_json::{Value, json};
 use spock::format::schema::{Attr, Doc, SpockSchema};
 use spock::query::opensearch::{
-    Clause, CountResponse, DateHistogramBounds, DateHistogramRequest, OsError, RangeBound,
-    RangeField, Request, Response,
+    Clause, CountResponse, DateHistogramBounds, DateHistogramRequest, HttpSearchRequest, OsError,
+    RangeBound, RangeField, Request, Response, SearchResponse, TermsOrder, search_http_response,
 };
 use spock::query::search::{MAX_BUCKETS, SearchRequest};
+use spock::query::terms::{
+    self, MAX_CANDIDATE_TERMS, MAX_NESTED_BUCKETS, MAX_OUTER_BUCKETS, MAX_POSTINGS_WARM_BYTES,
+};
 use spock::reader::{Reader, ReaderConfig};
-use spock::storage::{Counts, Kind};
+use spock::storage::{Counters, Counts, Kind};
 use spock::table::snapshot::SnapshotBuilder;
 use tantivy::query::{
     BooleanQuery, BoostQuery, DisjunctionMaxQuery, Occur, PhraseQuery, Query, RangeQuery,
@@ -3018,6 +3021,7 @@ async fn date_histogram_unsupported_shapes_are_explicit_errors() {
         "sum",
         "cardinality",
         "histogram",
+        "range",
     ] {
         let mut spec = serde_json::Map::new();
         spec.insert(kind.to_string(), json!({"field": "@timestamp"}));
@@ -4476,4 +4480,1211 @@ async fn direct_request_timestamp_bound_is_checked() {
     // The greatest representable value is accepted (and matches nothing in the fixture).
     let ok = r.search_dsl(&range(9_223_372_036_854i64)).await.unwrap();
     assert_eq!(ok.hits.total.value, 0);
+}
+
+/// The restored public `Request` parser keeps its pre-terms behavior: a
+/// `date_histogram` request parses as before, while a `terms` aggregation is rejected with
+/// the original error. The HTTP request parser additionally accepts `terms`.
+#[test]
+fn public_request_parser_retains_pre_terms_behavior() {
+    let dh_body = json!({
+        "size": 0,
+        "aggs": {"2": {"date_histogram": {
+            "field": TS_FIELD,
+            "interval": "1m",
+            "format": "epoch_millis",
+            "extended_bounds": {"min": TS_BASE_MS, "max": TS_BASE_MS + 60_000},
+        }}},
+    });
+    let req = Request::parse(&dh_body).unwrap();
+    let agg = req.aggs.as_ref().expect("date_histogram accepted");
+    assert_eq!(agg.name, "2");
+    assert_eq!(agg.field, TS_FIELD);
+    assert_eq!(agg.interval_ms, 60_000);
+    assert_eq!(
+        agg.extended_bounds,
+        Some(DateHistogramBounds {
+            min: TS_BASE_MS,
+            max: TS_BASE_MS + 60_000,
+        })
+    );
+
+    let terms_body = json!({
+        "aggs": {"3": {"terms": {
+            "field": "container",
+            "order": {"_key": "desc"},
+        }}},
+    });
+    let err = Request::parse(&terms_body).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.kind, "parsing_exception");
+    assert_eq!(
+        err.reason,
+        "[aggs] aggregation [3] type [terms] is not supported; only [date_histogram] is \
+         supported"
+    );
+
+    let http = HttpSearchRequest::parse(&terms_body).unwrap();
+    assert_eq!(http.terms().unwrap().name, "3");
+    assert!(http.request().aggs.is_none());
+}
+
+/// A downstream complete `Request` literal using only the eight pre-change public fields
+/// (no `..Default`) compiles and runs a search.
+#[tokio::test(flavor = "multi_thread")]
+async fn public_request_complete_eight_field_literal_searches() {
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let request = Request {
+        query: Clause::MatchAll,
+        from: 0,
+        size: 2,
+        source: true,
+        sort: None,
+        docvalue_fields: None,
+        fields: None,
+        aggs: None,
+    };
+    let response = r.search_dsl(&request).await.unwrap();
+    assert_eq!(response.hits.total.value, 7);
+    assert_eq!(response.hits.hits.len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Terms-by-attribute aggregation (#41)
+
+fn fixture_msearch_request(name: &str) -> Value {
+    let f = grafana_fixture_file(name);
+    let exchanges = f["exchanges"].as_array().expect("fixture exchanges");
+    let exchange = exchanges
+        .iter()
+        .find(|e| e["request"]["path"] == "/_msearch")
+        .unwrap_or_else(|| panic!("{name}: no _msearch exchange"));
+    exchange["request"]["body"]["ndjson"][1].clone()
+}
+
+fn fixture_msearch_response(name: &str) -> Value {
+    let f = grafana_fixture_file(name);
+    let exchanges = f["exchanges"].as_array().expect("fixture exchanges");
+    let exchange = exchanges
+        .iter()
+        .find(|e| e["request"]["path"] == "/_msearch")
+        .unwrap_or_else(|| panic!("{name}: no _msearch exchange"));
+    exchange["response"]["body"]["responses"][0].clone()
+}
+
+async fn terms_response(r: &Reader, body: &Value) -> Result<SearchResponse, OsError> {
+    let request = HttpSearchRequest::parse(body)?;
+    let view = r.view();
+    search_http_response("idx", view.searcher(), view.timestamp(), &request).await
+}
+
+async fn terms_search(r: &Reader, body: &Value) -> SearchResponse {
+    terms_response(r, body).await.unwrap()
+}
+
+fn terms_spec(id: &str, terms: Value) -> Value {
+    let mut aggs = serde_json::Map::new();
+    aggs.insert(id.to_string(), json!({"terms": terms}));
+    json!({"aggs": Value::Object(aggs), "size": 0})
+}
+
+fn terms_nested_spec(id: &str, terms: Value, nested_id: &str, histogram: Value) -> Value {
+    let mut agg = serde_json::Map::new();
+    agg.insert("terms".to_string(), terms);
+    let mut sub = serde_json::Map::new();
+    sub.insert(nested_id.to_string(), json!({"date_histogram": histogram}));
+    agg.insert("aggs".to_string(), Value::Object(sub));
+    let mut aggs = serde_json::Map::new();
+    aggs.insert(id.to_string(), Value::Object(agg));
+    json!({"aggs": Value::Object(aggs), "size": 0})
+}
+
+/// One document for a custom attribute corpus, always carrying the configured timestamp.
+fn attr_doc(id: &str, ts: i64, title: &str, fields: BTreeMap<String, Attr>) -> Doc {
+    Doc {
+        id: id.to_string(),
+        title: title.to_string(),
+        body: "attribute body".to_string(),
+        url: None,
+        fields,
+        timestamp: Some(ts),
+    }
+}
+
+fn str_attr(key: &str, value: &str) -> BTreeMap<String, Attr> {
+    BTreeMap::from([(key.to_string(), Attr::Str(value.to_string()))])
+}
+
+/// The captured terms-only and terms-service-breakdown requests match the seven-event
+/// attribute corpus exactly through the additive response path: pinned hits and aggregation
+/// wire JSON (outer `worker` 3, `db` 1, `api` 1; nested `worker [2,1,0]`, `db [0,1,0]`,
+/// `api [0,0,1]`), cold collect with zero store reads, warm repeat with zero reads/rounds.
+#[tokio::test(flavor = "multi_thread")]
+async fn captured_terms_aggregations_match_the_fixtures_cold_and_warm() {
+    let f = attribute_fixture().await;
+    for name in ["terms-only.json", "terms-service-breakdown.json"] {
+        let body = fixture_msearch_request(name);
+        let request = HttpSearchRequest::parse(&body).unwrap();
+        let terms_req = request.terms().expect("terms aggregation parsed");
+        assert_eq!(terms_req.name, "3", "{name}");
+        assert_eq!(terms_req.field, "container", "{name}");
+        assert_eq!(terms_req.size, 10, "{name}");
+        assert_eq!(terms_req.min_doc_count, 1, "{name}");
+        assert_eq!(terms_req.order, TermsOrder::KeyDesc, "{name}");
+        if name.contains("breakdown") {
+            let nested = terms_req.nested.as_ref().expect("nested histogram parsed");
+            assert_eq!(nested.name, "2");
+            assert_eq!(nested.field, TS_FIELD);
+            assert_eq!(nested.interval_ms, 60_000);
+            assert_eq!(nested.min_doc_count, 0);
+            assert_eq!(
+                nested.extended_bounds,
+                Some(DateHistogramBounds {
+                    min: TS_BASE_MS,
+                    max: TS_BASE_MS + 179_999,
+                })
+            );
+        } else {
+            assert!(
+                terms_req.nested.is_none(),
+                "{name}: terms-only has no nested agg"
+            );
+        }
+
+        let expected = fixture_msearch_response(name);
+        let expected_aggs = &expected["aggregations"];
+        assert_eq!(expected_aggs["3"]["doc_count_error_upper_bound"], 0);
+        assert_eq!(expected_aggs["3"]["sum_other_doc_count"], 0);
+        let collapsed: Vec<(String, u64)> = expected_aggs["3"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            collapsed,
+            [
+                ("worker".to_string(), 3),
+                ("db".to_string(), 1),
+                ("api".to_string(), 1),
+            ],
+            "{name}"
+        );
+
+        let reader = open_ts(&f).await;
+        let view = reader.view();
+        let (resp, _cold_counts) = Counters::scope(search_http_response(
+            "idx",
+            view.searcher(),
+            view.timestamp(),
+            &request,
+        ))
+        .await;
+        let resp = resp.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let value = resp.to_json();
+        let stats = resp.terms_stats().expect("terms warm stats exposed");
+        assert_eq!(stats.candidate_terms, 3, "{name}");
+        assert_eq!(stats.segments, 3, "{name}");
+        assert_eq!(stats.postings_terms, 5, "{name}");
+        assert!(stats.postings_range_bytes > 0, "{name}: {stats:?}");
+        assert!(
+            stats.postings_range_bytes <= stats.postings_range_cap_bytes,
+            "{name}: {stats:?}"
+        );
+        assert_eq!(
+            stats.postings_range_cap_bytes, MAX_POSTINGS_WARM_BYTES,
+            "{name}"
+        );
+        assert!(stats.prepared_structure_bytes > 0, "{name}: {stats:?}");
+        assert_eq!(value["hits"], expected["hits"], "{name}: pinned hits");
+        assert_eq!(
+            &value["aggregations"], expected_aggs,
+            "{name}: pinned aggregation wire shape"
+        );
+        if name.contains("breakdown") {
+            let buckets = value["aggregations"]["3"]["buckets"].as_array().unwrap();
+            let series = |key: &str| -> Vec<u64> {
+                let bucket = buckets
+                    .iter()
+                    .find(|b| b["key"] == key)
+                    .unwrap_or_else(|| panic!("{name}: missing outer bucket {key}"));
+                bucket["2"]["buckets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|inner| inner["doc_count"].as_u64().unwrap())
+                    .collect()
+            };
+            assert_eq!(series("worker"), [2, 1, 0], "{name}");
+            assert_eq!(series("db"), [0, 1, 0], "{name}");
+            assert_eq!(series("api"), [0, 0, 1], "{name}");
+        } else {
+            for bucket in value["aggregations"]["3"]["buckets"].as_array().unwrap() {
+                assert!(
+                    bucket.get("2").is_none(),
+                    "{name}: unexpected nested: {bucket}"
+                );
+                assert!(bucket.get("key_as_string").is_none(), "{name}: {bucket}");
+            }
+        }
+
+        // A warm repeat on the same view returns the same result and reads nothing.
+        let warmed = counts_ts(&f);
+        let (again, warm_counts) = Counters::scope(search_http_response(
+            "idx",
+            view.searcher(),
+            view.timestamp(),
+            &request,
+        ))
+        .await;
+        let again = again.unwrap();
+        let mut warm_value = again.to_json();
+        warm_value.as_object_mut().unwrap().remove("took");
+        let mut cold_value = value.clone();
+        cold_value.as_object_mut().unwrap().remove("took");
+        assert_eq!(warm_value, cold_value, "{name}: warm repeat value");
+        assert_eq!(warm_counts.total_requests(), 0, "{name}: warm repeat read");
+        assert_eq!(warm_counts.rounds(), 0, "{name}: warm repeat rounds");
+        assert_eq!(counts_ts(&f), warmed, "{name}: warm repeat counters");
+
+        // Cold sync collect: preparation warmed dictionary, postings and timestamp column;
+        // the blocking intersection step reads no store and uses no rounds.
+        let sync_reader = open_ts(&f).await;
+        let sync_view = sync_reader.view();
+        let searcher = sync_view.searcher().unwrap();
+        let (prepared, _prepare_counts) = Counters::scope(terms::prepare(
+            Some(searcher),
+            sync_view.timestamp(),
+            terms_req,
+            &request.request().query,
+        ))
+        .await;
+        let prepared = prepared.unwrap();
+        assert_eq!(
+            prepared.stats().postings_range_bytes,
+            stats.postings_range_bytes,
+            "{name}: same postings range accounting"
+        );
+        let before_sync = counts_ts(&f);
+        let (collected, sync_counts) = Counters::scope(prepared.collect()).await;
+        let collected = collected.unwrap();
+        assert_eq!(
+            sync_counts.total_requests(),
+            0,
+            "{name}: sync collect read storage"
+        );
+        assert_eq!(sync_counts.rounds(), 0, "{name}: sync collect rounds");
+        assert_eq!(counts_ts(&f), before_sync, "{name}: sync collect counters");
+        assert_eq!(collected.total_matching_docs, 5, "{name}");
+        assert_eq!(collected.doc_count_error_upper_bound, 0, "{name}");
+        assert_eq!(
+            serde_json::to_value(collected.to_wire()).unwrap(),
+            expected_aggs["3"],
+            "{name}: collect wire equals fixture"
+        );
+    }
+}
+
+/// Exact `min_doc_count`, `size`, `_key: desc` ordering and `sum_other_doc_count`, plus
+/// `size: 0` empty hits and non-zero hits/from/sort/fields through the additive path.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_counts_min_doc_count_size_order_and_hits_are_exact() {
+    let t0 = TS_BASE_MS;
+    let mut docs = Vec::new();
+    for (i, (container, title)) in [
+        ("worker", "match"),
+        ("worker", "match"),
+        ("worker", "match"),
+        ("db", "match"),
+        ("db", "match"),
+        ("api", "match"),
+        ("unmatched", "skip"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        docs.push(attr_doc(
+            &format!("d{i}"),
+            t0 + (i as i64) * 1_000,
+            title,
+            str_attr("container", container),
+        ));
+    }
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let query = json!({"match": {"title": "match"}});
+
+    // min_doc_count 0: every indexed candidate value, including a zero-count one whose doc
+    // does not match the query; _key desc and exact sum_other_doc_count over eligible
+    // buckets not returned.
+    let mut body = terms_spec(
+        "3",
+        json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 0}),
+    );
+    body["query"] = query.clone();
+    let all = terms_search(&r, &body).await.to_json();
+    let buckets: Vec<(String, u64)> = all["aggregations"]["3"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            (
+                b["key"].as_str().unwrap().to_string(),
+                b["doc_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        buckets,
+        [
+            ("worker".to_string(), 3),
+            ("unmatched".to_string(), 0),
+            ("db".to_string(), 2),
+            ("api".to_string(), 1),
+        ]
+    );
+    assert_eq!(all["aggregations"]["3"]["doc_count_error_upper_bound"], 0);
+    assert_eq!(all["aggregations"]["3"]["sum_other_doc_count"], 0);
+    assert_eq!(all["hits"]["total"]["value"], 6);
+    assert_eq!(all["hits"]["hits"], json!([]));
+    assert!(all["hits"]["max_score"].is_null());
+
+    let mut body = terms_spec(
+        "3",
+        json!({"field": "container", "size": 2, "order": {"_key": "desc"}, "min_doc_count": 0}),
+    );
+    body["query"] = query.clone();
+    let top2 = terms_search(&r, &body).await.to_json();
+    assert_eq!(
+        top2["aggregations"]["3"]["buckets"],
+        json!([
+            {"key": "worker", "doc_count": 3},
+            {"key": "unmatched", "doc_count": 0},
+        ])
+    );
+    // Eligible not returned: db(2) + api(1); the zero-count bucket contributes nothing.
+    assert_eq!(top2["aggregations"]["3"]["sum_other_doc_count"], 3);
+
+    let mut body = terms_spec(
+        "3",
+        json!({"field": "container", "size": 2, "order": {"_key": "desc"}, "min_doc_count": 1}),
+    );
+    body["query"] = query.clone();
+    let filtered = terms_search(&r, &body).await.to_json();
+    assert_eq!(
+        filtered["aggregations"]["3"]["buckets"],
+        json!([
+            {"key": "worker", "doc_count": 3},
+            {"key": "db", "doc_count": 2},
+        ])
+    );
+    assert_eq!(filtered["aggregations"]["3"]["sum_other_doc_count"], 1);
+
+    let mut body = terms_spec(
+        "3",
+        json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 2}),
+    );
+    body["query"] = query.clone();
+    let min2 = terms_search(&r, &body).await.to_json();
+    assert_eq!(
+        min2["aggregations"]["3"]["buckets"],
+        json!([
+            {"key": "worker", "doc_count": 3},
+            {"key": "db", "doc_count": 2},
+        ])
+    );
+    assert_eq!(min2["aggregations"]["3"]["sum_other_doc_count"], 0);
+
+    let mut size_zero = terms_spec(
+        "3",
+        json!({"field": "container", "size": 0, "order": {"_key": "desc"}, "min_doc_count": 1}),
+    );
+    size_zero["query"] = query.clone();
+    let zero_buckets = terms_search(&r, &size_zero).await.to_json();
+    assert_eq!(zero_buckets["aggregations"]["3"]["buckets"], json!([]));
+    assert_eq!(zero_buckets["aggregations"]["3"]["sum_other_doc_count"], 6);
+
+    // `attrs.<key>` addresses the same attribute as the bare name.
+    let mut explicit = terms_spec(
+        "3",
+        json!({"field": "attrs.container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+    );
+    explicit["query"] = query.clone();
+    let explicit = terms_search(&r, &explicit).await.to_json();
+    assert_eq!(
+        explicit["aggregations"]["3"]["buckets"],
+        json!([
+            {"key": "worker", "doc_count": 3},
+            {"key": "db", "doc_count": 2},
+            {"key": "api", "doc_count": 1},
+        ])
+    );
+
+    // Hits/from/sort/fields behave as for any search while counts stay independent of paging.
+    let mut paged = terms_spec(
+        "3",
+        json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+    );
+    paged["query"] = query;
+    paged["from"] = json!(1);
+    paged["size"] = json!(2);
+    paged["sort"] = json!([{"@timestamp": {"order": "desc"}}]);
+    paged["fields"] = json!([{"field": "@timestamp", "format": "strict_date_optional_time"}]);
+    let paged = terms_search(&r, &paged).await.to_json();
+    assert_eq!(paged["hits"]["total"]["value"], 6);
+    assert_eq!(paged["hits"]["hits"].as_array().unwrap().len(), 2);
+    for hit in paged["hits"]["hits"].as_array().unwrap() {
+        assert!(hit["_score"].is_null(), "{hit}");
+        assert_eq!(hit["sort"].as_array().unwrap().len(), 1, "{hit}");
+        assert_eq!(
+            hit["fields"]["@timestamp"].as_array().unwrap().len(),
+            1,
+            "{hit}"
+        );
+    }
+    let sort0 = paged["hits"]["hits"][0]["sort"][0].as_i64().unwrap();
+    let sort1 = paged["hits"]["hits"][1]["sort"][0].as_i64().unwrap();
+    assert!(sort0 > sort1, "descending sort: {sort0} {sort1}");
+    assert_eq!(
+        paged["aggregations"]["3"]["buckets"],
+        explicit["aggregations"]["3"]["buckets"]
+    );
+}
+
+/// A nested `date_histogram` under terms follows the existing 500ms interval, extended-bounds
+/// zero-fill, observed-grid expansion and `min_doc_count` rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_nested_histogram_follows_existing_grid_and_bounds_rules() {
+    let t0 = TS_BASE_MS;
+    let docs = vec![
+        attr_doc("b0", t0, "match", str_attr("container", "b")),
+        attr_doc("b1", t0 + 500, "match", str_attr("container", "b")),
+        attr_doc("b2", t0 + 500, "match", str_attr("container", "b")),
+        attr_doc("a0", t0 + 1_200, "match", str_attr("container", "a")),
+    ];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let histogram = |min: i64, max: i64, min_doc_count: u64| {
+        json!({
+            "field": "@timestamp",
+            "interval": "500ms",
+            "min_doc_count": min_doc_count,
+            "extended_bounds": {"min": min, "max": max},
+            "format": "epoch_millis",
+        })
+    };
+
+    // Three 500ms buckets from extended_bounds: t0, t0+500, t0+1000.
+    let body = terms_nested_spec(
+        "3",
+        json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+        "2",
+        histogram(t0, t0 + 1_499, 0),
+    );
+    let v = terms_search(&r, &body).await.to_json();
+    let outer = v["aggregations"]["3"]["buckets"].as_array().unwrap();
+    assert_eq!(outer.len(), 2);
+    assert_eq!(outer[0]["key"], "b");
+    assert_eq!(outer[0]["doc_count"], 3);
+    assert_eq!(outer[1]["key"], "a");
+    assert_eq!(outer[1]["doc_count"], 1);
+    let counts = |bucket: &Value| -> Vec<(i64, u64)> {
+        bucket["2"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["key"].as_i64().unwrap(), b["doc_count"].as_u64().unwrap()))
+            .collect()
+    };
+    assert_eq!(counts(&outer[0]), [(t0, 1), (t0 + 500, 2), (t0 + 1_000, 0)]);
+    assert_eq!(counts(&outer[1]), [(t0, 0), (t0 + 500, 0), (t0 + 1_000, 1)]);
+    for bucket in outer {
+        for inner in bucket["2"]["buckets"].as_array().unwrap() {
+            assert_eq!(
+                inner["key_as_string"].as_str().unwrap(),
+                inner["key"].as_i64().unwrap().to_string()
+            );
+        }
+    }
+
+    // Observed matches outside extended_bounds expand the grid; min_doc_count 0 zero-fills
+    // the expanded span, min_doc_count 1 drops zero buckets.
+    for (min_doc_count, want_a, want_b) in [
+        (
+            0u64,
+            vec![(t0, 0), (t0 + 500, 0), (t0 + 1_000, 1)],
+            vec![(t0, 1), (t0 + 500, 2)],
+        ),
+        (1, vec![(t0 + 1_000, 1)], vec![(t0, 1), (t0 + 500, 2)]),
+    ] {
+        let body = terms_nested_spec(
+            "3",
+            json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+            "2",
+            histogram(t0, t0, min_doc_count),
+        );
+        let v = terms_search(&r, &body).await.to_json();
+        let outer = v["aggregations"]["3"]["buckets"].as_array().unwrap();
+        assert_eq!(outer[0]["key"], "b");
+        assert_eq!(counts(&outer[0]), want_b, "min_doc_count {min_doc_count}");
+        assert_eq!(outer[1]["key"], "a");
+        assert_eq!(counts(&outer[1]), want_a, "min_doc_count {min_doc_count}");
+    }
+}
+
+/// The nested GPU: a per-histogram grid over `MAX_BUCKETS` and a total expanded nested
+/// bucket count over `MAX_NESTED_BUCKETS` are explicit 400s; the conservative planned check
+/// (`size × inner grid`) rejects before any store read.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_nested_histogram_bounds_are_enforced() {
+    let t0 = TS_BASE_MS;
+    let minute = 60_000i64;
+    // Two outer terms each spanning 6000 one-minute buckets when observed far outside the
+    // single-bucket extended bound; planned size 2 × 1 = 2 passes, the expanded total 12000
+    // fails the total nested cap.
+    let mut docs = Vec::new();
+    for (term, ts, id) in [
+        ("b", t0, "b0"),
+        ("b", t0 + 5_999 * minute, "b1"),
+        ("a", t0, "a0"),
+        ("a", t0 + 5_999 * minute, "a1"),
+    ] {
+        docs.push(attr_doc(id, ts, "match", str_attr("container", term)));
+    }
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let body = terms_nested_spec(
+        "3",
+        json!({"field": "container", "size": 2, "order": {"_key": "desc"}, "min_doc_count": 1}),
+        "2",
+        json!({
+            "field": "@timestamp",
+            "interval": "1m",
+            "min_doc_count": 0,
+            "extended_bounds": {"min": t0, "max": t0},
+            "format": "epoch_millis",
+        }),
+    );
+    // Planned 2 × 1 = 2 buckets is under the cap; the expanded grids fail after collection.
+    let e = terms_response(&r, &body).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(
+        e.reason.contains("expanded nested date_histogram buckets"),
+        "{e}"
+    );
+    assert!(e.reason.contains(&MAX_NESTED_BUCKETS.to_string()), "{e}");
+
+    // Per-histogram expanded span over MAX_BUCKETS (10,001 one-minute buckets).
+    let docs = vec![
+        attr_doc("f0", t0, "match", str_attr("container", "far")),
+        attr_doc(
+            "f1",
+            t0 + 10_000 * minute,
+            "match",
+            str_attr("container", "far"),
+        ),
+    ];
+    let f2 = TsFixture::build_segments(vec![docs], &[]).await;
+    let r2 = open_ts(&f2).await;
+    let body = terms_nested_spec(
+        "3",
+        json!({"field": "container", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+        "2",
+        json!({
+            "field": "@timestamp",
+            "interval": "1m",
+            "min_doc_count": 0,
+            "extended_bounds": {"min": t0, "max": t0},
+            "format": "epoch_millis",
+        }),
+    );
+    let e = terms_response(&r2, &body).await.unwrap_err();
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(
+        e.reason.contains(&format!("maximum of {MAX_BUCKETS}")),
+        "{e}"
+    );
+}
+
+/// Terms aggregation request parsing rejects unsupported shapes, options, aggregation types
+/// and orders with explicit 400 errors before any snapshot or store access.
+#[test]
+fn terms_parse_rejects_unsupported_shapes_options_types_and_orders() {
+    let valid = json!({
+        "field": "container",
+        "size": 10,
+        "order": {"_key": "desc"},
+        "min_doc_count": 1,
+    });
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"aggs": {"a": {"terms": valid.clone()}, "b": {"terms": valid.clone()}}}),
+            "exactly one named aggregation",
+        ),
+        (
+            json!({
+                "aggs": {"3": {"terms": valid.clone()}},
+                "aggregations": {"3": {"terms": valid.clone()}},
+            }),
+            "duplicates the request's aggregation",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "terms": valid.clone(),
+                "date_histogram": {"field": "@timestamp", "interval": "1m"},
+            }}}),
+            "one aggregation type",
+        ),
+        (
+            json!({"aggs": {"3": {"avg": {"field": "container"}}}}),
+            "only [date_histogram] and [terms] are supported",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_key": "desc"},
+                "unknown": 1,
+            }}}}),
+            "does not support [unknown]",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_count": "desc"},
+            }}}}),
+            "supports only order {\"_key\": \"desc\"}",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_key": "asc"},
+            }}}}),
+            "supports only order {\"_key\": \"desc\"}",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_key": "desc", "_count": "desc"},
+            }}}}),
+            "supports only order {\"_key\": \"desc\"}",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {"field": "container"}}}}),
+            "requires order {\"_key\": \"desc\"}",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {"field": "container", "order": "desc"}}}}),
+            "must be {\"_key\": \"desc\"}",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "",
+                "order": {"_key": "desc"},
+            }}}}),
+            "must not be empty",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "size": 1,
+                "order": {"_key": "desc"},
+            }}}}),
+            "needs a string [field]",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": "container"}}}),
+            "must be an object",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_key": "desc"},
+                "size": -1,
+            }}}}),
+            "cannot be negative",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": {
+                "field": "container",
+                "order": {"_key": "desc"},
+                "min_doc_count": "1",
+            }}}}),
+            "non-negative integer",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "terms": valid.clone(),
+                "aggs": {
+                    "2": {"date_histogram": {"field": "@timestamp", "interval": "1m"}},
+                    "4": {"terms": valid.clone()},
+                },
+            }}}),
+            "supports one nested aggregation",
+        ),
+        (
+            json!({"aggs": {"3": {"terms": valid.clone(), "aggs": {}}}}),
+            "must name exactly one [date_histogram]",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "terms": valid.clone(),
+                "aggs": {"2": {"terms": valid.clone()}},
+            }}}),
+            "only one nested [date_histogram] is supported",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "terms": valid.clone(),
+                "aggs": {"2": {
+                    "date_histogram": {"field": "@timestamp", "interval": "1m"},
+                    "aggs": {"4": valid.clone()},
+                }},
+            }}}),
+            "supports one",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "terms": valid.clone(),
+                "aggs": {"2": {"date_histogram": {"field": "@timestamp", "interval": "1us"}}},
+            }}}),
+            "sub-millisecond",
+        ),
+        (
+            json!({"aggs": {"3": {
+                "date_histogram": {"field": "@timestamp", "interval": "1m"},
+                "aggs": {"2": {"terms": valid.clone()}},
+            }}}),
+            "nested aggregations are not supported on [date_histogram]",
+        ),
+        (
+            json!({
+                "aggs": {"3": {"terms": {"field": "container", "order": {"_key": "desc"}}}},
+                "aggregations": {"3": {"terms": valid.clone()}},
+            }),
+            "duplicates the request's aggregation",
+        ),
+        (
+            json!({
+                "aggs": {
+                    "3": {"terms": {"field": "container", "order": {"_key": "desc"}}},
+                    "4": {"terms": valid},
+                },
+            }),
+            "exactly one named aggregation",
+        ),
+    ];
+    for (body, needle) in cases {
+        let e = HttpSearchRequest::parse(&body).expect_err(&format!("should reject {body}"));
+        assert_eq!(e.status, 400, "{body}: {e}");
+        assert!(
+            matches!(
+                e.kind.as_str(),
+                "parsing_exception" | "illegal_argument_exception"
+            ),
+            "{body}: kind={} {e}",
+            e.kind
+        );
+        assert!(e.reason.contains(needle), "{body}: {needle:?} not in {e}");
+    }
+}
+
+/// Terms field resolution: built-in precedence rejects bare schema fields (title, body, _id,
+/// attrs, configured timestamp) before any store read, bare custom names resolve to that
+/// attribute, explicit `attrs.<key>` addresses a colliding attribute, and invalid paths are
+/// 400 errors. Unsupported numeric/bool attribute values reject explicitly before postings.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_field_resolution_collisions_and_rejected_types_are_explicit() {
+    let docs = vec![Doc {
+        id: "d0".to_string(),
+        title: "builtin-title".to_string(),
+        body: "builtin-body".to_string(),
+        url: None,
+        fields: BTreeMap::from([
+            ("title".to_string(), Attr::Str("attr-title".to_string())),
+            ("custom".to_string(), Attr::Str("custom-value".to_string())),
+            ("score".to_string(), Attr::Num(serde_json::Number::from(7))),
+            ("active".to_string(), Attr::Bool(true)),
+        ]),
+        timestamp: Some(TS_BASE_MS),
+    }];
+    let f = TsFixture::build_segments(vec![docs], &[]).await;
+    let r = open_ts(&f).await;
+    let view = r.view();
+
+    for (field, needle) in [
+        ("title", "built-in field [title]"),
+        ("body", "built-in field [body]"),
+        ("_id", "built-in field [_id]"),
+        ("attrs", "built-in field [attrs]"),
+        (TS_FIELD, "built-in field [@timestamp]"),
+        ("attrs.", "must be non-empty"),
+        ("attrs.a.b", "no '.'"),
+        ("a.b", "bare attribute name or attrs.<key>"),
+        ("score", "string attributes only"),
+        ("score", "numeric"),
+        ("active", "string attributes only"),
+        ("active", "boolean"),
+    ] {
+        let body = terms_spec(
+            "3",
+            json!({"field": field, "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+        );
+        let request = HttpSearchRequest::parse(&body).unwrap();
+        let (res, counts) = Counters::scope(search_http_response(
+            "idx",
+            view.searcher(),
+            view.timestamp(),
+            &request,
+        ))
+        .await;
+        let e = res.expect_err(&format!("field [{field}] should be rejected"));
+        assert_eq!(e.status, 400, "{field}: {e}");
+        assert_eq!(e.kind, "parsing_exception", "{field}: {e}");
+        assert!(e.reason.contains(needle), "{field}: {needle:?} not in {e}");
+        assert_eq!(
+            counts.total_requests(),
+            0,
+            "{field}: rejected request read storage: {counts:?}"
+        );
+        assert_eq!(counts.rounds(), 0, "{field}: rejected request took rounds");
+    }
+
+    for field in ["attrs.title", "attrs.custom", "custom"] {
+        let expected_key = if field == "attrs.title" {
+            "attr-title"
+        } else {
+            "custom-value"
+        };
+        let body = terms_spec(
+            "3",
+            json!({"field": field, "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+        );
+        let request = HttpSearchRequest::parse(&body).unwrap();
+        let value = search_http_response("idx", view.searcher(), view.timestamp(), &request)
+            .await
+            .unwrap()
+            .to_json();
+        let got: Vec<(String, u64)> = value["aggregations"]["3"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["key"].as_str().unwrap().to_string(),
+                    b["doc_count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [(expected_key.to_string(), 1)],
+            "field {field}: {value}"
+        );
+        assert_eq!(value["aggregations"]["3"]["sum_other_doc_count"], 0);
+        assert_eq!(value["aggregations"]["3"]["doc_count_error_upper_bound"], 0);
+        assert_eq!(value["hits"]["total"]["value"], 1);
+    }
+
+    // A valid missing attribute returns zero buckets, not an error.
+    let body = terms_spec(
+        "3",
+        json!({"field": "missing", "size": 10, "order": {"_key": "desc"}, "min_doc_count": 1}),
+    );
+    let request = HttpSearchRequest::parse(&body).unwrap();
+    let missing = search_http_response("idx", view.searcher(), view.timestamp(), &request)
+        .await
+        .unwrap()
+        .to_json();
+    assert_eq!(missing["aggregations"]["3"]["buckets"], json!([]));
+    assert_eq!(missing["aggregations"]["3"]["sum_other_doc_count"], 0);
+    assert_eq!(missing["hits"]["total"]["value"], 1);
+}
+
+/// Cap boundaries and the request-wide postings byte-range cap are explicit 400s; rejected
+/// requests fetch no postings ranges and make zero store requests/rounds. Warm stats expose the
+/// exact candidate/postings/range accounting.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_caps_and_postings_budget_are_exact_and_pre_read() {
+    let f = attribute_fixture().await;
+    let r = open_ts(&f).await;
+    let view = r.view();
+
+    let with_size = |name: &str, size: u64| -> Value {
+        let mut body = fixture_msearch_request(name);
+        body["aggs"]["3"]["terms"]["size"] = json!(size);
+        body
+    };
+
+    // Outer bucket cap: 10,000 accepted, 10,001 rejected before any store read.
+    let accepted = terms_response(&r, &with_size("terms-only.json", MAX_OUTER_BUCKETS as u64))
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.to_json()["aggregations"]["3"]["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let request =
+        HttpSearchRequest::parse(&with_size("terms-only.json", MAX_OUTER_BUCKETS as u64 + 1))
+            .unwrap();
+    let (rejected, counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let e = rejected.expect_err("size 10001 exceeds outer cap");
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("10001"), "{e}");
+    assert!(e.reason.contains(&MAX_OUTER_BUCKETS.to_string()), "{e}");
+    assert_eq!(counts.total_requests(), 0, "{counts:?}");
+    assert_eq!(counts.rounds(), 0, "{counts:?}");
+
+    // Nested total bucket cap: planned size × inner grid. 3333 × 3 = 9999 accepted;
+    // 3334 × 3 = 10002 rejected before any store read.
+    let nested_accepted = terms_response(
+        &r,
+        &with_size(
+            "terms-service-breakdown.json",
+            (MAX_NESTED_BUCKETS / 3) as u64,
+        ),
+    )
+    .await
+    .unwrap();
+    let nested_json = nested_accepted.to_json();
+    for bucket in nested_json["aggregations"]["3"]["buckets"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(bucket["2"]["buckets"].as_array().unwrap().len(), 3);
+    }
+    let request = HttpSearchRequest::parse(&with_size(
+        "terms-service-breakdown.json",
+        (MAX_NESTED_BUCKETS / 3) as u64 + 1,
+    ))
+    .unwrap();
+    let (rejected, counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let e = rejected.expect_err("size 3334 × 3 planned buckets exceeds nested cap");
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("10002"), "{e}");
+    assert!(e.reason.contains("3334 × inner grid 3"), "{e}");
+    assert!(e.reason.contains(&MAX_NESTED_BUCKETS.to_string()), "{e}");
+    assert_eq!(counts.total_requests(), 0, "{counts:?}");
+    assert_eq!(counts.rounds(), 0, "{counts:?}");
+
+    // Postings range accounting and exact request-wide cap boundary across segments.
+    let request = HttpSearchRequest::parse(&fixture_msearch_request("terms-only.json")).unwrap();
+    let terms_req = request.terms().unwrap();
+    let (prepared, _) = Counters::scope(terms::prepare(
+        view.searcher(),
+        view.timestamp(),
+        terms_req,
+        &request.request().query,
+    ))
+    .await;
+    let prepared = prepared.unwrap();
+    let stats = prepared.stats().clone();
+    assert_eq!(stats.candidate_terms, 3);
+    assert_eq!(stats.segments, 3);
+    assert_eq!(stats.postings_terms, 5);
+    assert_eq!(stats.postings_bytes, 7, "{stats:?}");
+    assert_eq!(
+        stats.postings_range_bytes, 7,
+        "contiguous range accounting: {stats:?}"
+    );
+    assert!(stats.prepared_structure_bytes > 0, "{stats:?}");
+    assert_eq!(stats.postings_range_cap_bytes, MAX_POSTINGS_WARM_BYTES);
+
+    let exact = stats.postings_range_bytes;
+    let (ok, _) = Counters::scope(terms::prepare_with_postings_limit(
+        view.searcher(),
+        view.timestamp(),
+        terms_req,
+        &request.request().query,
+        exact,
+    ))
+    .await;
+    let ok = ok.expect("range bytes exactly at the cap are accepted");
+    assert_eq!(ok.stats().postings_range_bytes, exact);
+
+    for limit in [exact.saturating_sub(1), 0] {
+        let (rejected, counts) = Counters::scope(terms::prepare_with_postings_limit(
+            view.searcher(),
+            view.timestamp(),
+            terms_req,
+            &request.request().query,
+            limit,
+        ))
+        .await;
+        let e = rejected.expect_err("range bytes over the cap are rejected");
+        assert_eq!(e.status, 400, "limit {limit}: {e}");
+        assert_eq!(e.kind, "illegal_argument_exception", "limit {limit}: {e}");
+        assert!(e.reason.contains(&exact.to_string()), "limit {limit}: {e}");
+        assert!(e.reason.contains(&limit.to_string()), "limit {limit}: {e}");
+        assert_eq!(counts.total_requests(), 0, "limit {limit}: {counts:?}");
+        assert_eq!(counts.rounds(), 0, "limit {limit}: {counts:?}");
+    }
+}
+
+fn distinct_container_docs(start: usize, count: usize, total_values: usize) -> Vec<Doc> {
+    (0..count)
+        .map(|j| {
+            let i = start + j;
+            let value = format!("c{:05}", i % total_values);
+            Doc {
+                id: format!("distinct-{i}"),
+                title: "checkout".to_string(),
+                body: "distinct attribute row".to_string(),
+                url: None,
+                fields: BTreeMap::from([("container".to_string(), Attr::Str(value))]),
+                timestamp: Some(TS_BASE_MS + ((i as i64 * 6) % 180_000)),
+            }
+        })
+        .collect()
+}
+
+/// The union of distinct string attribute values across segments is bounded by
+/// `MAX_CANDIDATE_TERMS`: exactly 10,000 accepted with exact counts and
+/// `sum_other_doc_count`; the 10,001st value is rejected explicitly during dictionary
+/// enumeration, before postings warm or the synchronous collection step.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_candidate_cap_boundary_rejects_the_10001st_value() {
+    let body = fixture_msearch_request("terms-only.json");
+    let request = HttpSearchRequest::parse(&body).unwrap();
+
+    // Exactly 10,000 distinct values across three segments: accepted.
+    let accepted_fixture = TsFixture::build_segments(
+        vec![
+            distinct_container_docs(0, 3_334, MAX_CANDIDATE_TERMS),
+            distinct_container_docs(3_334, 3_333, MAX_CANDIDATE_TERMS),
+            distinct_container_docs(6_667, 3_333, MAX_CANDIDATE_TERMS),
+        ],
+        &[],
+    )
+    .await;
+    let reader = open_ts(&accepted_fixture).await;
+    let view = reader.view();
+    let (resp, _counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let resp = resp.expect("exactly 10,000 candidate terms is accepted");
+    let stats = resp.terms_stats().unwrap();
+    assert_eq!(stats.candidate_terms, MAX_CANDIDATE_TERMS);
+    assert_eq!(stats.segments, 3);
+    assert_eq!(stats.postings_terms, MAX_CANDIDATE_TERMS);
+    let value = resp.to_json();
+    let buckets = value["aggregations"]["3"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 10);
+    assert_eq!(buckets[0]["key"], "c09999");
+    assert_eq!(buckets[0]["doc_count"], 1);
+    assert_eq!(
+        value["aggregations"]["3"]["sum_other_doc_count"],
+        (MAX_CANDIDATE_TERMS - 10) as u64
+    );
+    assert_eq!(value["aggregations"]["3"]["doc_count_error_upper_bound"], 0);
+    assert_eq!(value["hits"]["total"]["value"], MAX_CANDIDATE_TERMS as u64);
+
+    // 10,001 distinct values across three segments: rejected while enumerating the
+    // dictionary, before the postings range warm and before collection.
+    let over_fixture = TsFixture::build_segments(
+        vec![
+            distinct_container_docs(0, 3_334, MAX_CANDIDATE_TERMS + 1),
+            distinct_container_docs(3_334, 3_334, MAX_CANDIDATE_TERMS + 1),
+            distinct_container_docs(6_668, 3_333, MAX_CANDIDATE_TERMS + 1),
+        ],
+        &[],
+    )
+    .await;
+    let reader = open_ts(&over_fixture).await;
+    let view = reader.view();
+    let (rejected, counts) = Counters::scope(search_http_response(
+        "idx",
+        view.searcher(),
+        view.timestamp(),
+        &request,
+    ))
+    .await;
+    let e = rejected.expect_err("10,001 candidate terms exceeds the cap");
+    assert_eq!(e.status, 400, "{e}");
+    assert_eq!(e.kind, "illegal_argument_exception", "{e}");
+    assert!(e.reason.contains("10001"), "{e}");
+    assert!(e.reason.contains(&MAX_CANDIDATE_TERMS.to_string()), "{e}");
+    assert!(
+        counts.rounds() <= 1,
+        "rejection must not warm the postings range or base query: {counts:?}"
+    );
+}
+
+/// The `aggregations` alias parses a terms aggregation like `aggs`, and existing
+/// date-histogram requests keep byte-identical serialization through both the public
+/// `Response` path and the additive response path used by HTTP.
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_aggregations_alias_and_date_histogram_wire_compatibility() {
+    let aliased = json!({
+        "aggregations": {"3": {"terms": {
+            "field": "container",
+            "size": 10,
+            "order": {"_key": "desc"},
+            "min_doc_count": 1,
+        }}},
+        "size": 0,
+    });
+    let parsed = HttpSearchRequest::parse(&aliased).unwrap();
+    assert_eq!(parsed.terms().unwrap().name, "3");
+    assert!(parsed.request().aggs.is_none());
+
+    let f = checkout_fixture().await;
+    let r = open_ts(&f).await;
+    let view = r.view();
+    let body = fixture_msearch_request("count-panel.json");
+    let request = HttpSearchRequest::parse(&body).unwrap();
+    let public_request = Request::parse(&body).unwrap();
+    assert_eq!(request.request(), &public_request);
+    let hist = request
+        .request()
+        .aggs
+        .as_ref()
+        .expect("count-panel date_histogram");
+    assert_eq!(hist.name, "2");
+    assert!(request.terms().is_none());
+
+    let public = view.search_dsl(&public_request).await.unwrap();
+    assert!(public.aggregations.is_some());
+    let additive = search_http_response("idx", view.searcher(), view.timestamp(), &request)
+        .await
+        .unwrap();
+    assert!(additive.terms_stats().is_none());
+    let mut public_json = serde_json::to_value(&public).unwrap();
+    public_json.as_object_mut().unwrap().remove("took");
+    let mut got = additive.to_json();
+    got.as_object_mut().unwrap().remove("took");
+    assert_eq!(got, public_json);
+
+    let expected = fixture_msearch_response("count-panel.json");
+    let mut want = expected;
+    want.as_object_mut().unwrap().remove("took");
+    want.as_object_mut().unwrap().remove("status");
+    assert_eq!(got, want);
 }
