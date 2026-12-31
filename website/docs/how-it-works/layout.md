@@ -23,13 +23,9 @@ Table properties are `spock.format=1`, `spock.analyzer=default-v1` and `spock.la
 
 I use a Puffin file because an Iceberg data file must be one object in an Iceberg file format, and Puffin is the only one that holds arbitrary blobs with a range-readable footer.
 
-```mermaid
-flowchart LR
-    subgraph seg["*.seg.puffin"]
-        direction LR
-        f1["Tantivy files:<br/>.term .idx .pos<br/>.store .fast .fieldnorm"] --> m["segment meta"] --> h["hotcache"] --> ft["Puffin footer"]
-    end
-```
+<figure>
+  <img src="../assets/diagrams/segment-file.png" width="720" height="264" alt="A segment Puffin file in byte order: the Tantivy files .term, .idx, .pos, .store, .fast, and .fieldnorm, then the segment meta, the hotcache, and the Puffin footer. One suffix GET at open reads the last three.">
+</figure>
 
 - Segment meta: enough to write Tantivy's `meta.json` in memory.
 - Hotcache: every byte range that opening the segment reads, plus the term-dictionary index of each field and all fieldnorms. One suffix GET of the file's tail gets the footer, the meta and the hotcache, so opening a segment costs one request.

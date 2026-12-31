@@ -18,6 +18,12 @@ Both run Zensical through `uv run --with zensical`; `mise install` provides Pyth
 
 The build must finish with no warnings. `site/` and `.cache/` are ignored by git.
 
+## Look and diagrams
+
+The site shares its look with the learning site. [UI-DESIGN.md](../howsearchengineswork/UI-DESIGN.md) is the spec. `docs/stylesheets/site.css` is a copy of the learning site's theme: edit the original, then run `make site-theme`. Styles used only here are in `docs/stylesheets/extra.css`.
+
+The diagrams are drawn by `scripts/diagrams.py`, one function per image. Run `make docs-diagrams` to redraw them into `docs/assets/diagrams/`.
+
 ## Numbers and charts
 
 The numbers on `docs/benchmarks.md` come from the `spock-bench` phase JSON files. Update the goal checklist and the "All numbers" table by hand, one row per goal.

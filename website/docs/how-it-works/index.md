@@ -2,13 +2,9 @@
 
 An index is an Iceberg v3 table whose data files are Tantivy segments. A batch is published by one conditional write of a small pointer file, `root.json`. Java Iceberg's file-based (Hadoop) tables cannot read this layout, and other engines cannot read the documents, because segments are Puffin files and not Parquet. I accepted that for the proof of concept.
 
-```mermaid
-flowchart LR
-    root["root.json<br/>names the current metadata.<br/>Winning its swap is the commit"] --> meta["table metadata<br/>one per commit attempt"]
-    meta --> snap["Snapshot<br/>one batch, merge or expire.<br/>Readers pin one"]
-    snap --> seg["Segment *.seg.puffin<br/>one Tantivy segment as one<br/>Iceberg data file"]
-    snap --> del["Delete file *.del.puffin<br/>complete native Tantivy .del<br/>payload per touched segment"]
-```
+<figure>
+  <img src="../assets/diagrams/table-files.png" width="720" height="528" alt="root.json names the current table metadata, and winning its swap is the commit. There is one table metadata file per commit attempt. It leads to a snapshot, which is one batch, merge, or expire, and which readers pin. The snapshot leads to segment files, each one Tantivy segment stored as one Iceberg data file, and delete files, each a complete native .del payload per touched segment.">
+</figure>
 
 The highlights:
 

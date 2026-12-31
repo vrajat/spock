@@ -1,6 +1,6 @@
-# Learning-site UI design
+# UI design
 
-This is the visual spec for the site under `howsearchengineswork/`. Read it before changing the theme, adding a figure, or editing a figure generator.
+This is the visual spec for the learning site under `howsearchengineswork/` and the project site under `website/`. Read it before changing either theme, adding a figure, or editing a figure generator.
 
 The look follows [OpenData's Log announcement](https://www.opendata.dev/blog/announcing-opendata-log): a white page, monospace headings, one blue accent, and black-and-white diagrams that look drawn in a terminal. Borrow the style. Do not copy OpenData's logo, images, or text.
 
@@ -39,7 +39,7 @@ Sizes are for viewports up to about 1600 px. Zensical scales everything up toget
 
 Use the accent for page structure only. Figures have no color.
 
-OpenData sets body text in Switzer. This site uses Inter because its Open Font License allows the font files to live in the repository.
+OpenData sets body text in Switzer. Both sites use Inter because its Open Font License allows the font files to live in the repository.
 
 ## Figures
 
@@ -96,6 +96,22 @@ grid.save("routing")
 - Describe the mechanism or result in the alt text. If it mentions appearance, use the terms in the state table.
 - For an animation, wrap the GIF in `<picture>` with `<source media="(prefers-reduced-motion: reduce)" srcset="assets/<name>.png">`.
 - Dark mode inverts figure images in CSS. Keep figures black on white, and do not make a second set.
+
+## Project site
+
+`website/` uses the same theme and grid, with these differences:
+
+| To change | Edit |
+| --- | --- |
+| Theme | [docs/stylesheets/site.css](docs/stylesheets/site.css), then run `make site-theme` to copy it to `website/` |
+| Cards, badges, charts, and the calculator | [website/docs/stylesheets/extra.css](../website/docs/stylesheets/extra.css) |
+| Diagrams | [website/scripts/diagrams.py](../website/scripts/diagrams.py), then run `make docs-diagrams` |
+| Benchmark charts | [website/scripts/charts.py](../website/scripts/charts.py) and [cache_charts.py](../website/scripts/cache_charts.py) |
+
+- Draw diagrams on the grid. Do not use Mermaid, whose text shrinks when a wide chart meets the 620 px column.
+- Benchmark charts are inline SVG, so they keep their hover values. They are 620 units wide, which makes a unit about a pixel on desktop. On a phone they scroll sideways inside their frame.
+- Series are told apart by fill and dash, in this order: solid, mid gray, hollow. For percentiles that is p50, p90, p99. Label the marks as well.
+- A `MET` badge is solid, `PENDING` is dashed, and `MEASURED` is plain.
 
 ## Render and check
 

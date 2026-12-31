@@ -6,7 +6,7 @@ docs_dir = "docs"
 site_dir = "site"
 repo_url = "https://github.com/vrajat/spock"
 repo_name = "vrajat/spock"
-extra_css = ["stylesheets/extra.css"]
+extra_css = ["stylesheets/site.css", "stylesheets/extra.css"]
 extra_javascript = ["javascripts/cost-calculator.js"]
 nav = [
   {"Home" = "index.md"},
@@ -32,6 +32,7 @@ nav = [
 ]
 
 [project.theme]
+font = false
 features = [
   "navigation.instant",
   "navigation.indexes",
@@ -75,9 +76,7 @@ pymdownx.keys = {}
 pymdownx.magiclink = {}
 pymdownx.mark = {}
 pymdownx.smartsymbols = {}
-pymdownx.superfences.custom_fences = [
-  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
-]
+pymdownx.superfences = {}
 pymdownx.tabbed.alternate_style = true
 pymdownx.tabbed.combine_header_slug = true
 pymdownx.tasklist.custom_checkbox = true

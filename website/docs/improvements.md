@@ -23,11 +23,9 @@ In the segments run (W1M split into 1, 2, 5 and 10 segments), a cold query on on
 
 Segments cost a warm reader too, in CPU rather than GETs. Its p50 went from 2.6 ms at 1 segment to 4.7 ms at 8, with no GETs at either, because Tantivy does every term lookup once per segment.
 
-```mermaid
-flowchart LR
-    B["One batch<br/>every 15 min"] --> S["+1 segment"] --> G["+6 GETs<br/>per cold query"]
-    S --> D["96 segments<br/>a day"] --> C["about 570 GETs per cold query<br/>about $0.23 per 1,000"]
-```
+<figure>
+  <img src="assets/diagrams/segment-growth.png" width="720" height="264" alt="One batch every 15 minutes adds one segment, which adds 6 GETs to a cold query. One day of 96 batches adds 96 segments, which takes a cold query to about 570 GETs, or about $0.23 per 1,000 queries.">
+</figure>
 
 Most of the changes below either keep the segment count small or let a query skip segments.
 
@@ -69,12 +67,9 @@ Most of the changes below either keep the segment count small or let a query ski
 
 **Expected effect.** A query filtered to one day or one tenant visits only that partition's segments. Free-text queries with no filter do not benefit, which is why merging is still needed.
 
-```mermaid
-flowchart LR
-    Q["Query<br/>day = 2026-12-18"] --> P["Planning reads<br/>manifests"]
-    P -->|"partition matches"| S1["Segments for<br/>2026-12-18"]
-    P -.->|"skipped, no GETs"| S2["Segments for<br/>other days"]
-```
+<figure>
+  <img src="assets/diagrams/partition-pruning.png" width="720" height="286" alt="A query for day 2026-12-18 goes to planning, which reads the manifests. The segments for 2026-12-18 match and are selected. The segments for other days are skipped with no GETs.">
+</figure>
 
 ## Compact manifests
 

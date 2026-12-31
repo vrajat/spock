@@ -26,16 +26,9 @@ What the calculator assumes:
 
 ## Where the cost comes from
 
-```mermaid
-flowchart LR
-    ST["Data at rest<br/>(segments, metadata)"] --> SC["Storage<br/>per GB-month"]
-    BA["A batch is written<br/>or merged"] --> PU["PUT requests"]
-    QU["A query misses<br/>the cache"] --> GE["GET requests"]
-    SC --> BILL(["S3 bill"])
-    PU --> BILL
-    GE --> BILL
-    ID["Idle time"] -.-> NO(["Nothing to pay:<br/>nothing runs between queries"])
-```
+<figure>
+  <img src="assets/diagrams/cost-sources.png" width="720" height="418" alt="Three things add to the S3 bill. Data at rest is charged as storage per GB-month, a batch written or merged as PUT requests, and a query that misses the cache as GET requests. Idle time costs nothing, because nothing runs between queries.">
+</figure>
 
 * Storage is the segments and metadata. They are the only durable state.
 * PUTs happen when a batch is written or merged.

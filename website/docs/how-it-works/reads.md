@@ -4,22 +4,9 @@
 
 A reader opens a snapshot (the head, or a given snapshot id) in five rounds, then answers a query in three.
 
-```mermaid
-sequenceDiagram
-    participant R as Fresh reader
-    participant S as Object storage
-    Note over R,S: Open: 5 rounds
-    R->>S: 1. root.json
-    R->>S: 2. metadata file it names
-    R->>S: 3. manifest list
-    R->>S: 4. manifests (parallel)
-    R->>S: 5. segment suffix (footer, meta, hotcache) and native .del blobs, one range GET each (parallel)
-    Note over R,S: Query: 3 rounds
-    R->>S: 1. term-dictionary blocks of each term, each segment
-    R->>S: 2. postings (with positions for phrases)
-    R->>S: 3. stored documents of the top k
-    Note over R: Search itself runs on cached blocks, no requests
-```
+<figure>
+  <img src="../assets/diagrams/reader-rounds.png" width="720" height="704" alt="Requests from a fresh reader to storage. Opening takes 5 rounds: root.json, the metadata file it names, the manifest list, the manifests in parallel, then each segment's suffix and .del blobs in parallel. A query takes 3 rounds: term-dictionary blocks for each term and segment, postings with positions for phrases, and the stored documents of the top k. The search itself makes no requests.">
+</figure>
 
 - After round 5 the search step runs on cached blocks and makes no request.
 - One Tantivy searcher spans all segments, so BM25 statistics cover the whole snapshot.

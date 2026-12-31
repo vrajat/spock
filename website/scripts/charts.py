@@ -7,7 +7,7 @@ pymdownx.snippets, for example:  --8<-- "snippets/charts/cold-query.html"
 
 One row per metric: a dot each for p50, p90 and p99 on a shared axis, joined by
 a faint thick line from p50 to p99. p50 is labelled below its dot, p90 above,
-p99 to the right. The axis is log when the values span more than 10x. Colours
+p99 to the right. The axis is log when the values span more than 10x. Fills
 and text come from CSS classes in docs/stylesheets/extra.css.
 """
 import json, math, pathlib
@@ -17,7 +17,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA = json.loads((ROOT / "data" / "w1m-s3.json").read_text())
 OUT = ROOT / "snippets" / "charts"
 
-W, LEFT, RIGHT, TOP, ROW, BOTTOM = 760, 170, 70, 36, 56, 34
+# The drawing is as wide as the reading column, so 1 unit is about 1 px there.
+W, RIGHT, TOP, ROW, BOTTOM = 620, 56, 36, 56, 34
+CHAR = 7.2  # advance of one 12 px JetBrains Mono character
 KEYS = ("p50", "p90", "p99")
 
 
@@ -54,41 +56,47 @@ def fmt(v, dec):
     return f"{v:.2f}"
 
 
+def svg_open(title, h, desc):
+    t = escape(title, {'"': "&quot;"})
+    return ['<div class="pct">', f'<div class="ctitle">{escape(title)}</div>',
+            f'<svg viewBox="0 0 {W} {h}" role="img" aria-label="{t}" xmlns="http://www.w3.org/2000/svg">',
+            f"<title>{escape(title)}</title><desc>{escape(desc)}</desc>"]
+
+
 def chart(name, title, rows, unit, dec="auto"):
     """rows: list of (label, {p50,p90,p99})."""
     vals = [r[1][k] for r in rows for k in KEYS]
     lo_v, hi_v = min(vals), max(vals)
     log = hi_v / lo_v > 10
-    plot_w = W - LEFT - RIGHT
+    left = 22 + CHAR * max(len(r[0]) for r in rows)
+    left = max(left, 22 + CHAR * len(f"{unit} (log scale)"))
+    plot_w = W - left - RIGHT
     if log:
         lo = 10 ** math.floor(math.log10(lo_v * 0.8))
         hi = 10 ** math.ceil(math.log10(hi_v * 1.15))
         ticks = log_ticks(lo, hi)
-        f = lambda v: LEFT + (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo)) * plot_w
+        if plot_w / len(ticks) < 34:  # keep powers of ten when labels would touch
+            ticks = [t for t in ticks if abs(math.log10(t) - round(math.log10(t))) < 1e-9]
+        f = lambda v: left + (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo)) * plot_w
     else:
         hi, ticks = nice_linear(hi_v * 1.05)
         lo = 0
-        f = lambda v: LEFT + (v - lo) / (hi - lo) * plot_w
+        f = lambda v: left + (v - lo) / (hi - lo) * plot_w
     H = TOP + ROW * len(rows) + BOTTOM
     desc = "; ".join(
         f"{lab}: p50 {fmt(v['p50'], dec)}, p90 {fmt(v['p90'], dec)}, p99 {fmt(v['p99'], dec)} {unit}" for lab, v in rows
     )
-    o = []
-    o.append('<div class="pct">')
-    o.append(
-        f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, {chr(34): "&quot;"})}" xmlns="http://www.w3.org/2000/svg">'
-    )
-    o.append(f"<title>{escape(title)}</title><desc>{escape(desc)}. Axis is {'logarithmic' if log else 'linear'}.</desc>")
+    o = svg_open(title, H, f"{desc}. Axis is {'logarithmic' if log else 'linear'}.")
     for t in ticks:
         x = f(t)
         o.append(f'<line class="grid" x1="{x:.1f}" x2="{x:.1f}" y1="{TOP - 8}" y2="{TOP + ROW * len(rows)}"/>')
         o.append(f'<text class="tick" x="{x:.1f}" y="{TOP - 14}" text-anchor="middle">{fmt(t, "int" if t >= 1 or dec == "int" else "auto") if t >= 1 else (f"{t:g}")}</text>')
-    o.append(f'<text class="tick unit" x="{LEFT - 14}" y="{TOP - 14}" text-anchor="end">{escape(unit)}{" (log scale)" if log else ""}</text>')
+    o.append(f'<text class="tick unit" x="{left - 14}" y="{TOP - 14}" text-anchor="end">{escape(unit)}{" (log scale)" if log else ""}</text>')
     for i, (lab, v) in enumerate(rows):
         cy = TOP + ROW * i + ROW / 2
         if i:
             o.append(f'<line class="sep" x1="8" x2="{W - 8}" y1="{TOP + ROW * i}" y2="{TOP + ROW * i}"/>')
-        o.append(f'<text class="rowlabel" x="{LEFT - 14}" y="{cy + 4:.1f}" text-anchor="end">{escape(lab)}</text>')
+        o.append(f'<text class="rowlabel" x="{left - 14}" y="{cy + 4:.1f}" text-anchor="end">{escape(lab)}</text>')
         x50, x90, x99 = f(v["p50"]), f(v["p90"]), f(v["p99"])
         o.append(f'<line class="span" x1="{x50:.1f}" x2="{x99:.1f}" y1="{cy:.1f}" y2="{cy:.1f}"/>')
         for k, x in (("p50", x50), ("p90", x90), ("p99", x99)):
@@ -99,7 +107,7 @@ def chart(name, title, rows, unit, dec="auto"):
         o.append(f'<text class="val" x="{x90:.1f}" y="{cy - 12:.1f}" text-anchor="middle">{val("p90")}</text>')
         o.append(f'<text class="val" x="{x99 + 11:.1f}" y="{cy + 4:.1f}" text-anchor="start">{val("p99")}</text>')
     ly = TOP + ROW * len(rows) + 20
-    lx = LEFT
+    lx = left
     for k in KEYS:
         o.append(f'<circle class="dot {k}" cx="{lx}" cy="{ly}" r="5"/><text class="legend" x="{lx + 11}" y="{ly + 4}">{k}</text>')
         lx += 62
@@ -133,9 +141,7 @@ def throughput(name, title, steps, xlog=False, xlabel="reader processes", what="
         y = lambda v: TOP + PH - v / hi * PH
     H = TOP + PH + 64
     desc = "; ".join(f"{st['readers']} readers: {st['qps']:,.1f} queries/s" for st in steps)
-    o = ['<div class="pct">',
-         f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(title, {chr(34): "&quot;"})}" xmlns="http://www.w3.org/2000/svg">',
-         f"<title>{escape(title)}</title><desc>{escape(desc)}. Dashed line: perfect scaling from one reader.</desc>"]
+    o = svg_open(title, H, f"{desc}. Dashed line: perfect scaling from one reader.")
     for t in ticks:
         o.append(f'<line class="grid" x1="{L}" x2="{W - RIGHT}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>')
         o.append(f'<text class="tick" x="{L - 10}" y="{y(t) + 4:.1f}" text-anchor="end">{t:,.0f}</text>')

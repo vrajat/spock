@@ -81,13 +81,9 @@ So one reader process can use the whole box. On this 4-vCPU box the limit is CPU
 
 ## The design argument
 
-```mermaid
-flowchart LR
-    r1["Reader 1<br/>own cache"] --> S3
-    r2["Reader 2<br/>own cache"] --> S3
-    r3["Reader N<br/>own cache"] --> S3
-    S3[("Object storage<br/>root.json: one small pointer<br/>metadata, segment and delete files:<br/>immutable, never rewritten")]
-```
+<figure>
+  <img src="assets/diagrams/reader-scaling.png" width="720" height="330" alt="Readers 1, 2, and N each have their own cache and read the same object storage. It holds root.json, one small pointer, and metadata, segment, and delete files that are immutable and never rewritten.">
+</figure>
 
 * There is nothing between the readers and storage. Readers do not talk to each other, to a cluster or to a catalog service.
 * A segment or native Tantivy delete file is never changed after it is written. A cache entry never goes stale, and any reader can cache any block.
@@ -111,11 +107,8 @@ What does grow is the request count. GETs per cold query go 16.9, 22.8, 40.1 and
 
 This is goal G17: readers running while 20 loads and 10 merges commit.
 
-```mermaid
-flowchart LR
-    W["Writer: 20 loads,<br/>10 merges"] --> S[("One index on S3")]
-    S --> R["4 reader tasks<br/>1,494 queries"]
-    R --> O(["0 errors<br/>0 mixed-version results"])
-```
+<figure>
+  <img src="assets/diagrams/readers-during-writes.png" width="720" height="198" alt="A writer runs 20 loads and 10 merges against one index on S3 while 4 reader tasks run 1,494 queries. The result is 0 errors and 0 mixed-version results.">
+</figure>
 
 Four reader tasks ran 1,494 queries while the writer committed, over 21 s. There were 0 search errors, 0 load or merge errors, 0 results that mixed two versions and 0 generation regressions, meaning no reader saw an older version after a newer one. The last generation was the expected one (20). This checks correctness with four readers on one machine. It does not measure throughput.

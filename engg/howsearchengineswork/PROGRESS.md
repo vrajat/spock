@@ -4,6 +4,15 @@ The learning site lives in [howsearchengineswork/](../../howsearchengineswork/).
 
 Entries are newest first, headed with the date, the kind of entry, and the `branch@sha` they describe.
 
+## 2026-12-31 Project site restyle, website-terminal-theme@c7757d0 + this commit
+
+`website/` now uses the learning site's theme and grid, following [UI-DESIGN.md](../../howsearchengineswork/UI-DESIGN.md).
+
+- [diagrams.py](../../website/scripts/diagrams.py) draws 19 diagrams that replace every Mermaid block. The benchmark charts, cache animation, and cost calculator stay live and are now black and white.
+- The chart data did not change. Before the restyle, both chart scripts reproduced the committed fragments exactly.
+- `make docs-build` and `make learn-build` reported no issues. Headless Chrome loaded all 16 project pages at 1440, 390, and 320 px to check page overflow and image size. Dark mode was spot-checked.
+- Next: the maintainer pushes main.
+
 ## 2026-12-31 Terminal-style restyle, squash-merged to main from worktree-learn-opendata-theme@79d3825
 
 The site and all 23 figures now follow the look of [OpenData's Log announcement](https://www.opendata.dev/blog/announcing-opendata-log). The rules are in [UI-DESIGN.md](../../howsearchengineswork/UI-DESIGN.md), and AGENTS.md points to it. This supersedes the research paper theme.

@@ -1,4 +1,4 @@
-"""Draw learning-site figures on a character grid.
+"""Draw figures for both sites on a character grid.
 
 Every figure is 60 columns wide, so text renders at the same size in each one.
 Coordinates are in cells: (0, 0) is the top-left cell, borders and arrows run

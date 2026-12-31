@@ -1,4 +1,6 @@
-/* Learning-site theme. ../../UI-DESIGN.md records the tokens and rules. */
+/* Theme shared by howsearchengineswork/ and website/. Keep both copies identical:
+   edit howsearchengineswork/docs/stylesheets/site.css, then run `make site-theme`.
+   howsearchengineswork/UI-DESIGN.md records the tokens and rules. */
 
 @font-face {
   font-family: "JetBrains Mono";

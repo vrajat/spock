@@ -4,20 +4,13 @@
 import json, pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from charts import OUT, ROOT, W, chart, nice_linear  # noqa: E402
+from charts import CHAR, OUT, ROOT, W, chart, nice_linear, svg_open  # noqa: E402
 from xml.sax.saxutils import escape  # noqa: E402
-
-
-def svg_open(title, h, desc):
-    t = escape(title, {'"': "&quot;"})
-    return ['<div class="pct">', f'<svg viewBox="0 0 {W} {h}" role="img" aria-label="{t}" xmlns="http://www.w3.org/2000/svg">',
-            f"<title>{escape(title)}</title><desc>{escape(desc)}</desc>",
-            f'<text class="ctitle" x="0" y="14">{escape(title)}</text>']
 
 
 def lines(name, title, series, xlabel, ylabel, unit):
     """series: list of (label, [y per x]); x is 1..n. Each line is labelled at its end."""
-    L, R, T, PH = 56, 130, 40, 220
+    L, R, T, PH = 56, 150, 36, 220
     n = len(series[0][1])
     hi, ticks = nice_linear(max(v for _, ys in series for v in ys) * 1.05)
     x = lambda i: L + (i - 1) / (n - 1) * (W - L - R)
@@ -28,7 +21,7 @@ def lines(name, title, series, xlabel, ylabel, unit):
     for t in ticks:
         o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{y(t):.1f}" y2="{y(t):.1f}"/>')
         o.append(f'<text class="tick" x="{L - 8}" y="{y(t) + 4:.1f}" text-anchor="end">{t:g}</text>')
-    o.append(f'<text class="tick unit" x="{L - 8}" y="{T - 10}" text-anchor="end">{escape(ylabel)}</text>')
+    o.append(f'<text class="tick unit" x="0" y="{T - 18}">{escape(ylabel)}</text>')
     for i in range(1, n + 1):
         o.append(f'<text class="tick" x="{x(i):.1f}" y="{T + PH + 18}" text-anchor="middle">{i}</text>')
     o.append(f'<text class="tick unit" x="{L + (W - L - R) / 2:.1f}" y="{T + PH + 38}" text-anchor="middle">{escape(xlabel)}</text>')
@@ -50,13 +43,15 @@ def lines(name, title, series, xlabel, ylabel, unit):
 
 def bars(name, title, rows, unit, parts):
     """rows: list of (label, [value per part], note). Horizontal stacked bars."""
-    L, R, T, RH = 190, 150, 40, 34
+    L, R, T, RH = 150, 130, 16, 34
     total = max(sum(v) for _, v, _ in rows)
     hi, ticks = nice_linear(total * 1.05)
     x = lambda v: L + v / hi * (W - L - R)
-    H = T + RH * len(rows) + 48
+    H = T + RH * len(rows) + 56
     desc = "; ".join(f"{lab}: " + ", ".join(f"{p} {v:.0f} {unit}" for p, v in zip(parts, vs)) for lab, vs, _ in rows)
     o = svg_open(title, H, desc)
+    o.append('<defs><pattern id="pct-dots" width="5" height="5" patternUnits="userSpaceOnUse">'
+             '<rect class="ground" width="5" height="5"/><rect class="speck" x="1" y="1" width="2" height="2"/></pattern></defs>')
     for t in ticks:
         o.append(f'<line class="grid" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{T - 6}" y2="{T + RH * len(rows)}"/>')
         o.append(f'<text class="tick" x="{x(t):.1f}" y="{T + RH * len(rows) + 16}" text-anchor="middle">{t:g}</text>')
@@ -74,7 +69,7 @@ def bars(name, title, rows, unit, parts):
     ly, lx = H - 8, L
     for k, part in enumerate(parts, 1):
         o.append(f'<rect class="bar s{k}" x="{lx}" y="{ly - 10}" width="12" height="12"/><text class="legend" x="{lx + 18}" y="{ly}">{escape(part)}</text>')
-        lx += 30 + 7 * len(part)
+        lx += 34 + CHAR * len(part)
     o.append("</svg></div>")
     (OUT / f"{name}.html").write_text("\n".join(o) + "\n")
 

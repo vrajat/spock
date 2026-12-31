@@ -34,19 +34,9 @@ spock makes the following assumptions:
 
 Each index is one Apache Iceberg table of Tantivy segments under one prefix on object storage. The writer and the readers share only immutable files and one small pointer file, `root.json`.
 
-```mermaid
-flowchart LR
-    W["Batch writer<br/>short-lived job"] -->|"PUT segment, delete and<br/>metadata files, then<br/>swap root.json"| S
-    subgraph S["Object storage: one Iceberg table per index"]
-        direction TB
-        R["root.json<br/>(pointer)"]
-        M["metadata and manifests"]
-        D["segment and delete files<br/>(immutable)"]
-    end
-    S -->|"range GETs"| R1["Reader: CLI"]
-    S -->|"range GETs"| R2["Reader: library"]
-    S -->|"range GETs"| R3["Reader: spock serve"]
-```
+<figure>
+  <img src="assets/diagrams/architecture.png" width="720" height="528" alt="A batch writer, a short-lived job, PUTs segment, delete, and metadata files and then swaps root.json. Object storage holds one Iceberg table per index: the root.json pointer, metadata and manifests, and immutable segment and delete files. Three kinds of reader, the CLI, the library, and spock serve, read it with GETs.">
+</figure>
 
 The design decisions:
 
@@ -61,10 +51,9 @@ More in [How it works](how-it-works/index.md).
 
 ## Ingestion
 
-```mermaid
-flowchart LR
-    A["Batch file ready"] --> B["Writer builds a segment<br/>seconds to minutes"] --> C["Commit: swap root.json"] --> D["Readers see the batch<br/>about 0.2 s later"]
-```
+<figure>
+  <img src="assets/diagrams/ingestion.png" width="720" height="198" alt="Four steps: the batch file is ready, the writer builds a segment in seconds to minutes, the commit swaps root.json, and readers see the batch about 0.2 seconds later.">
+</figure>
 
 * A 1% batch (10,001 ops) took 2.1 s on S3, a 10% batch took 19.0 s, and the initial load of 1M documents took 95 s.
 * After a commit, a fresh reader sees the batch's last operation about 0.2 s later (213 ms for the 1% batch, 224 ms for the 10% batch).

@@ -118,11 +118,12 @@ Use local MinIO for cache experiments unless the task calls for cloud measuremen
 
 The Spock public site is under `website/`. The separate learning site is under `howsearchengineswork/`. Use the site and preview port appropriate to the task. Keep benchmark pages focused on the result, with diagrams and compact tables where they help.
 
-## Learning site theme and figures
+## Site themes and figures
 
-Follow [howsearchengineswork/UI-DESIGN.md](howsearchengineswork/UI-DESIGN.md) for every change to the learning site's theme or figures. It defines the fonts, color tokens, the 60-column character grid, what each fill and line pattern means, and the figure markup.
+Follow [howsearchengineswork/UI-DESIGN.md](howsearchengineswork/UI-DESIGN.md) for every change to the theme or figures of the learning site or the project site under `website/`. It defines the fonts, color tokens, the 60-column character grid, what each fill and line pattern means, and the figure markup.
 
 - Edit the theme in [site.css](howsearchengineswork/docs/stylesheets/site.css). Preserve the lesson navigation, search, and heading anchors.
+- The project site copies that theme. Run `make site-theme` after editing it, and `make docs-diagrams` to redraw the project site's diagrams.
 - Draw figures with the primitives in [grid.py](howsearchengineswork/scripts/grid.py). Keep them black and white, and show state with fill, line pattern, and symbols.
 - Keep the editable generator with its PNG and GIF outputs, and register new generators in [render-figures.py](howsearchengineswork/scripts/render-figures.py). Run `make learn-figures` to redraw them.
 - Run `make learn-build` and verify the rendered lesson at desktop and mobile widths, in light and dark mode, including figure links, captions, and the reduced-motion stills. Start the learning-site preview with `make learn-serve LEARN_PORT=8005`. Set `LEARN_HOST=0.0.0.0` when a LAN preview is needed and use an open port if 8005 is occupied.

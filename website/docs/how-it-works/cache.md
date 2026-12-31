@@ -7,22 +7,9 @@ A reader caches what it fetches from object storage in two [Foyer](https://githu
 
 Each cache has its own budget, so a burst of metadata cannot evict a segment block. `root.json` changes on every commit and is never cached.
 
-```mermaid
-flowchart LR
-    R["Reader"] -->|"segment blocks<br/>and delete files"| SC
-    R -->|"metadata files,<br/>manifest lists, manifests"| MC
-    R -->|"root.json,<br/>every refresh"| S3[("S3")]
-    subgraph SC["segments cache"]
-        direction TB
-        sm["memory tier"] --> sd["disk tier<br/>(optional)"]
-    end
-    subgraph MC["metadata cache"]
-        direction TB
-        mm["memory tier"] --> md["disk tier<br/>(optional)"]
-    end
-    SC -->|"miss: range GET"| S3
-    MC -->|"miss: GET"| S3
-```
+<figure>
+  <img src="../assets/diagrams/cache-paths.png" width="720" height="462" alt="A reader has three paths to S3. Segment blocks and .del files go through the segments cache, and metadata and manifests go through the metadata cache. Each cache has a memory tier and an optional disk tier, and a miss goes to S3. root.json is read from S3 at every refresh and is not cached.">
+</figure>
 
 The animation follows one block through a cold read, a warm read, a restart and a commit.
 
@@ -32,25 +19,15 @@ The animation follows one block through a cold read, a warm read, a restart and 
 
 Every cached object is immutable and keyed by its path, so a cache entry never goes stale. When a commit moves the root, the reader fetches only the metadata it has not seen and the segments the new snapshot added. Everything else stays cached. Nothing is evicted because the snapshot changed. Old entries leave only when the budget needs the space.
 
-```mermaid
-flowchart TD
-    A["Open or refresh: GET root.json"] --> B{"Same snapshot<br/>as the open view?"}
-    B -->|"yes"| C["Keep the open view"]
-    B -->|"no"| D["Read the new metadata, manifest list<br/>and manifests: metadata cache first"]
-    D --> E["Reuse segments already open.<br/>Open only the new ones"]
-    E --> F["Swap in the new view.<br/>Queries in flight finish on their own view"]
-```
+<figure>
+  <img src="../assets/diagrams/cache-refresh.png" width="720" height="726" alt="On open or refresh the reader gets root.json. If the snapshot matches the open view, it keeps that view. If not, it reads the new metadata, manifest list, and manifests from the metadata cache first, reuses the segments already open, opens only the new ones, and swaps in the new view. Queries in flight finish on their own view.">
+</figure>
 
 ## Reading a block
 
-```mermaid
-flowchart LR
-    Q["Read of one<br/>16 KiB block"] --> M{"Memory tier"}
-    M -->|"hit"| Done(["Served"])
-    M -->|"miss"| Dk{"Disk tier<br/>(optional)"}
-    Dk -->|"hit"| Done
-    Dk -->|"miss"| C["Coalesce with the<br/>round's other reads"] --> G["Range GET on S3"] --> Done
-```
+<figure>
+  <img src="../assets/diagrams/block-read.png" width="720" height="616" alt="A read of one 16 KiB block tries the memory tier, then the optional disk tier. A hit in either is served at once. After two misses the read is coalesced with the round's other reads into a range GET on S3, and then served.">
+</figure>
 
 - Segment reads are cached in 16 KiB blocks of an object, under one byte budget.
 - Coalescing: reads of one round for one object are planned together. Adjacent blocks share one GET, and runs are joined across gaps, smallest gap first, while the wasted bytes stay within a per-round budget.

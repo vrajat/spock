@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check test clippy check docs-build docs-serve docs docs-charts learn-figures learn-build learn-serve
+.PHONY: fmt fmt-check test clippy check docs-build docs-serve docs docs-charts docs-diagrams site-theme learn-figures learn-build learn-serve
 
 UV ?= uv
 ZENSICAL ?= zensical
@@ -43,6 +43,14 @@ learn-build:
 learn-serve:
 	cd $(LEARN_SITE) && sed 's/^site_dir = .*/site_dir = ".preview-site-$(LEARN_PORT)"/' zensical.toml > .preview-$(LEARN_PORT).toml
 	cd $(LEARN_SITE) && $(UV) run --no-project --with zensical $(ZENSICAL) serve --config-file .preview-$(LEARN_PORT).toml --dev-addr $(LEARN_HOST):$(LEARN_PORT)
+
+# Redraw the site's diagrams on the learning site's character grid.
+docs-diagrams:
+	$(UV) run --no-project --with pillow==13.0.0 python $(SITE)/scripts/diagrams.py
+
+# Both sites share one theme. Edit the learning site's copy, then run this.
+site-theme:
+	cp $(LEARN_SITE)/docs/stylesheets/site.css $(SITE)/docs/stylesheets/site.css
 
 # Redraw the percentile charts from a bench run's phase files: make docs-charts OUT=<bench-out-dir>
 docs-charts:

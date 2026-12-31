@@ -4,18 +4,9 @@ A batch becomes one segment and one snapshot. Nothing is visible to readers unti
 
 ## Write path
 
-```mermaid
-flowchart LR
-    B[/"Batch file"/] --> P["Plan: validate,<br/>last line wins"]
-    P --> R["Resolve ids<br/>in current segments"]
-    R --> S["Build one segment<br/>(Puffin file)"]
-    R --> D["Write native .del files<br/>for replaced and deleted docs"]
-    S --> M["Write metadata:<br/>manifests, snapshot"]
-    D --> M
-    M --> C{"Swap root.json"}
-    C -->|"won"| OK(["Published"])
-    C -->|"lost"| R
-```
+<figure>
+  <img src="../assets/diagrams/write-path.png" width="720" height="550" alt="The writer validates the batch, keeps the last line per id, and resolves ids in the current segments. It then builds one Puffin segment and writes native .del files for replaced and deleted documents. Both feed the metadata write of manifests and a snapshot. The commit swaps root.json. If it wins, the batch is published. If it loses, the writer resolves ids again.">
+</figure>
 
 Nothing is visible until the swap of `root.json` wins. A writer that dies earlier leaves files nobody references, and `gc` removes them. Memory holds ids only while planning, and the segment build stays within a budget (`heap_mib`, default 256 MiB) that does not grow with document sizes or index size.
 
@@ -25,32 +16,13 @@ The write path in order: plan (stream the batch once, validate every line, keep 
 
 ## Commit protocol
 
-```mermaid
-sequenceDiagram
-    participant W as Writer
-    participant S as Storage
-    W->>S: GET root.json (version N, ETag)
-    W->>S: PUT segment and native delete files (unique names)
-    W->>S: PUT metadata/uuid.metadata.json (unique name)
-    W->>S: PUT root.json {N+1, new location} If-Match: ETag
-    alt condition holds
-        S-->>W: 200: committed
-    else another writer moved the root
-        S-->>W: 412: conflict, re-read and retry
-    end
-```
+<figure>
+  <img src="../assets/diagrams/commit-protocol.png" width="720" height="638" alt="Messages from writer to storage: GET root.json at version N with its ETag, PUT the segment and native .del files, PUT a uniquely named metadata file, then PUT root.json at version N+1 with If-Match set to the ETag. If the condition holds, storage answers 200 and the batch is committed. If another writer moved the root, it answers 412, and the writer re-reads and retries.">
+</figure>
 
-```mermaid
-flowchart TB
-    subgraph s3["S3"]
-        direction LR
-        a1["Create: PUT root.json<br/>If-None-Match: *"] ~~~ a2["Swap: PUT root.json<br/>If-Match: ETag<br/>412 or 409 means conflict"] ~~~ a3["Readers: GET root.json"]
-    end
-    subgraph loc["Local disk"]
-        direction LR
-        b1["Create: swap with no base,<br/>fails if the file exists"] ~~~ b2["Swap: lock root.json.lock,<br/>compare version, write temp,<br/>fsync, rename, fsync dir"] ~~~ b3["Readers: read root.json<br/>rename is atomic, no lock"]
-    end
-```
+<figure>
+  <img src="../assets/diagrams/root-swap.png" width="720" height="462" alt="How each store handles root.json. On S3, create is a PUT with If-None-Match: *, swap is a PUT with If-Match and the ETag where 412 or 409 is a conflict, and read is a GET. On local disk, create fails if the file exists, swap takes a lock, compares the version, writes and fsyncs a temporary file, renames it, and fsyncs the directory, and read needs no lock because rename is atomic.">
+</figure>
 
 All data and metadata files have unique names, so no write collides.
 
@@ -58,12 +30,9 @@ All data and metadata files have unique names, so no write collides.
 - If a commit fails with an unclear error, the writer reads the root again: if it names its snapshot, the commit won. If the root did not move, it waits one second and reads once more, because a timed-out conditional PUT can land late.
 - The local CAS is correct across processes on one host. It is not for network file systems.
 
-```mermaid
-flowchart LR
-    ww["Writer vs writer"] --> o1["Loser re-resolves ids and rewrites delete files,<br/>or exits lost race (code 3)<br/>if its batch id is no longer greater"]
-    wm["Writer vs merge"] --> o2["Loser of the swap rebases.<br/>A merge redoes its work if a<br/>merged segment got a new delete file"]
-    rd["Reader vs anyone"] --> o3["Readers never write.<br/>A view's files are immutable<br/>until expire and gc run"]
-```
+<figure>
+  <img src="../assets/diagrams/write-races.png" width="720" height="484" alt="Writer against writer: the loser re-resolves ids and rewrites delete files, or exits with lost race, code 3, if its batch id is no longer greater. Writer against merge: the loser of the swap rebases, and a merge redoes its work if a merged segment got a new delete file. Reader against anyone: readers never write, and a view's files are immutable until expire and gc run.">
+</figure>
 
 ## Batch format
 
