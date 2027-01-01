@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use super::ms;
 use super::report::{cache_delta, cache_json, io_json, peak_rss_bytes};
 use crate::Error;
+use crate::cache::CacheConfig;
 use crate::catalog::Root;
-use crate::index::CacheConfig;
 use crate::query::search::SearchRequest;
 use crate::reader::{Reader, ReaderConfig};
 

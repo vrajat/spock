@@ -24,7 +24,7 @@ use tantivy::directory::OwnedBytes;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::index::{ClassStats, SegmentCache};
+use crate::cache::{ClassStats, SegmentCache};
 use crate::storage::store::{capture_scope, in_scope};
 use crate::storage::{Counters, Store};
 use crate::{Error, Result};
@@ -608,7 +608,7 @@ fn assemble(blocks: &[Bytes], range: &Range<u64>) -> OwnedBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::CacheConfig;
+    use crate::cache::CacheConfig;
 
     /// A read inside one cached block is a slice of the cached `Bytes`, not a copy.
     #[tokio::test]

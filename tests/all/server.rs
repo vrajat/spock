@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use spock::cache::CacheConfig;
 use spock::catalog::{IndexRef, Namespace, Root};
-use spock::index::CacheConfig;
 use spock::server::{ServerConfig, serve};
 use spock::storage::Kind;
 use spock::writer::{Writer, WriterConfig};

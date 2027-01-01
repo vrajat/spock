@@ -39,4 +39,4 @@ Livebench compares two variants: `memory` (Foyer with `--memory-mib` of memory a
 | Refresh while serving | Partition changed and unchanged snapshots. Record latency and GETs per refresh, plus final segment count. |
 | Correctness | Compare full search results for both readers. Check updated and deleted documents in the new view and in a pinned older view. |
 
-Implementation entry points are the [Foyer cache](../../src/index/segment_cache.rs), [Iceberg FileIO](../../src/storage/iceberg_io.rs), [snapshot reader](../../src/reader.rs) and [paired benchmark](../../src/bench/live.rs).
+Implementation entry points are the [Foyer cache](../../src/cache/segment_cache.rs), [Iceberg FileIO](../../src/catalog/iceberg_io.rs), [snapshot reader](../../src/reader.rs) and [paired benchmark](../../src/bench/live.rs).

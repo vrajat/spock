@@ -16,6 +16,7 @@ use tantivy::{Index, ReloadPolicy};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
+use crate::cache::{BlockCache, CacheConfig, CacheStats, SegmentCache};
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes::{self, DeleteData};
@@ -25,9 +26,7 @@ use crate::format::schema::{
 };
 use crate::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
 use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
-use crate::index::cache::{BlockCache, CacheStats};
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
-use crate::index::{CacheConfig, SegmentCache};
 use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
 use crate::query::search::{Hit, SearchRequest, SearchResult, SearchTimings, SnapshotSearcher};

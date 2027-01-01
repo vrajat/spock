@@ -537,9 +537,9 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             config.reader.cache = match cache_dir {
                 Some(dir) => {
                     let disk = cache_disk_mib.checked_mul(1 << 20).ok_or_else(overflow)?;
-                    spock::index::CacheConfig::with_disk(memory, dir, disk)
+                    spock::cache::CacheConfig::with_disk(memory, dir, disk)
                 }
-                None => spock::index::CacheConfig::memory(memory),
+                None => spock::cache::CacheConfig::memory(memory),
             }
             .with_metadata(
                 cache_metadata_mib

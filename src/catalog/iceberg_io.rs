@@ -14,7 +14,7 @@ use iceberg::io::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::Error;
-use crate::index::SegmentCache;
+use crate::cache::SegmentCache;
 use crate::storage::store::{Store, StoreWriter};
 
 /// A `FileIO` whose every request goes through `store` and its counters.

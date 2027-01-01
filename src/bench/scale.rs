@@ -400,10 +400,10 @@ pub(crate) fn cache_config(
     memory_mib: usize,
     dir: Option<&Path>,
     disk_mib: usize,
-) -> crate::index::CacheConfig {
+) -> crate::cache::CacheConfig {
     match dir {
-        Some(dir) => crate::index::CacheConfig::with_disk(memory_mib << 20, dir, disk_mib << 20),
-        None => crate::index::CacheConfig::memory(memory_mib << 20),
+        Some(dir) => crate::cache::CacheConfig::with_disk(memory_mib << 20, dir, disk_mib << 20),
+        None => crate::cache::CacheConfig::memory(memory_mib << 20),
     }
 }
 

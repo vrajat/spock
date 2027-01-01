@@ -13,8 +13,8 @@
 use super::{data, report};
 use crate::{
     Error, Result,
+    cache::CacheConfig,
     catalog::{IndexRef, Root},
-    index::CacheConfig,
     query::search::{SearchRequest, SearchResult},
     reader::{Reader, ReaderConfig, View},
     storage::{Counters, Counts},
@@ -159,7 +159,7 @@ fn measured(start: Instant, io: &Counts) -> Value {
     v
 }
 
-type Mark = (Option<Counts>, crate::index::cache::CacheStats);
+type Mark = (Option<Counts>, crate::cache::CacheStats);
 
 /// GETs, bytes and segment-cache lookups between two marks of one phase.
 fn phase_io(from: &Mark, to: &Mark) -> Value {

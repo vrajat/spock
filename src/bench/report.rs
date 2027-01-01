@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::Result;
-use crate::index::cache::CacheStats;
+use crate::cache::CacheStats;
 use crate::storage::{Counts, Kind};
 
 /// The git commit this binary was built from, or "unknown".

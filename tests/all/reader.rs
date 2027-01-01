@@ -403,9 +403,9 @@ async fn missing_referenced_files_are_unexpected() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_directory_is_read_only() {
     use roaring::RoaringTreemap;
+    use spock::cache::BlockCache;
     use spock::format::deletes;
     use spock::format::segment::{DEFAULT_FIRST_READ, SegmentHead};
-    use spock::index::cache::BlockCache;
     use spock::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
     use std::path::Path;
     use tantivy::directory::Directory;
@@ -432,7 +432,7 @@ async fn the_directory_is_read_only() {
         delete: Some(Arc::new(delete)),
     };
     let cache = BlockCache::new(
-        spock::index::CacheConfig::memory(1 << 20)
+        spock::cache::CacheConfig::memory(1 << 20)
             .open()
             .await
             .unwrap(),

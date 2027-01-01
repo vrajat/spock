@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use common::{Fixture, TS_BASE_MS, TsFixture, batch, doc, scored, write_segment};
 use serde_json::json;
+use spock::cache::CacheConfig;
 use spock::format::schema::Doc;
-use spock::index::CacheConfig;
 use spock::query::opensearch::Request;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
@@ -755,7 +755,7 @@ async fn a_disk_hit_is_promoted_to_memory() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn suffix_read_time() {
-    use spock::index::cache::{BLOCK, BlockCache};
+    use spock::cache::{BLOCK, BlockCache};
     let size: u64 = 3 << 20;
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("obj"), vec![7u8; size as usize]).unwrap();

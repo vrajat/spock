@@ -1,7 +1,7 @@
 //! The cache: two Foyer hybrid caches with independent budgets. In each, the memory tier is
 //! the RAM cache and the optional disk tier is the SSD cache; without a directory they run
 //! memory-only through the same API. `segments` holds segment blocks (the unit of
-//! [`crate::index::cache::BlockCache`], which fetches the blocks it misses) and deletion
+//! [`crate::cache::BlockCache`], which fetches the blocks it misses) and deletion
 //! vectors; `metadata` holds Iceberg metadata files, manifest lists and manifests. Small
 //! objects are stored as 64 KiB chunks with a length record.
 //!

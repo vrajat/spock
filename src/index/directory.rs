@@ -18,9 +18,9 @@ use tantivy::directory::{
 };
 use tokio::runtime::Handle;
 
+use crate::cache::BlockCache;
 use crate::format::deletes::DeleteData;
 use crate::format::segment::{SegmentHead, SegmentMeta};
-use crate::index::cache::BlockCache;
 use crate::storage::Store;
 use crate::{Error, Result};
 

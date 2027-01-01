@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use spock::index::CacheConfig;
-use spock::index::cache::{BLOCK, BlockCache, COALESCE_EXTRA, plan_runs};
+use spock::cache::CacheConfig;
+use spock::cache::{BLOCK, BlockCache, COALESCE_EXTRA, plan_runs};
 use spock::storage::{Kind, Store};
 use tempfile::TempDir;
 

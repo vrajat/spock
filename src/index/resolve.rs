@@ -10,12 +10,11 @@ use tantivy::{DocSet, Index, ReloadPolicy, Searcher, TERMINATED};
 use tokio::runtime::Handle;
 
 use crate::Result;
+use crate::cache::{BlockCache, SegmentCache};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes;
 use crate::format::schema::{self, SpockSchema, TimestampConfig};
 use crate::format::segment::SegmentHead;
-use crate::index::SegmentCache;
-use crate::index::cache::BlockCache;
 use crate::index::directory::{OpenSegment, SegmentInput, SnapshotDirectory};
 use crate::storage::Store;
 use crate::table::snapshot::LiveSegment;

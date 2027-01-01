@@ -572,7 +572,7 @@ async fn resolve(
         }
         None => vec![],
     };
-    let cache = crate::index::CacheConfig::memory(cache_mib << 20)
+    let cache = crate::cache::CacheConfig::memory(cache_mib << 20)
         .open()
         .await?;
     crate::index::resolve::resolve_live_segments(

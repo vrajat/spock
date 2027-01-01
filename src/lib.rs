@@ -2,6 +2,7 @@
 
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod cache;
 pub mod catalog;
 pub mod failpoint;
 pub mod format;
