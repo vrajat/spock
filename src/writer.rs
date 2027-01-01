@@ -23,9 +23,8 @@ use crate::format::segment::{self, BuildConfig};
 use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
 use crate::ingest::batch::{BatchOptions, BatchReader, DEFAULT_MAX_LINE_BYTES, Entry, Op};
 use crate::ingest::plan::{OpKind, Plan};
-use crate::reader::{Reader, ReaderConfig, View};
 use crate::table::settle::settle;
-use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder};
+use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder, live_segments_at_counted};
 use crate::{Error, Result};
 
 /// Smallest `heap_mib` the segment build accepts.
@@ -324,7 +323,7 @@ impl Writer {
         let mut built = false;
         let mut analyzers: Option<AnalyzerConfig> = None;
         for attempt in 1..=self.config.max_attempts {
-            let (builder, view) = self.base(batch_id, attempt == 1).await?;
+            let builder = self.base(batch_id, attempt == 1).await?;
             if analyzers.is_none() {
                 analyzers = Some(AnalyzerConfig::from_property(
                     builder
@@ -338,7 +337,8 @@ impl Writer {
             if attempt == 1 {
                 self.hit(Step::Head).await?;
             }
-            let deletes = resolve(&view, &plan).await?;
+            let deletes =
+                resolve(&builder, &self.index, self.config.resolve_cache_mib, &plan).await?;
             if attempt == 1 {
                 self.hit(Step::Resolve).await?;
             }
@@ -434,21 +434,10 @@ impl Writer {
 
     /// Reads the head, checks the batch id, and opens a view of that same head: the ids are
     /// resolved against exactly the snapshot the commit is based on.
-    async fn base(&self, batch_id: u64, first: bool) -> Result<(SnapshotBuilder<'_>, Arc<View>)> {
-        let config = ReaderConfig {
-            cache: crate::index::CacheConfig::memory(self.config.resolve_cache_mib << 20),
-            ..ReaderConfig::default()
-        };
-        for _ in 0..self.config.max_attempts {
-            let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
-            self.check_batch_id(builder.table(), batch_id, first)?;
-            let reader = Reader::open(&self.index, config.clone()).await?;
-            let view = reader.view();
-            if Some(view.metadata_location()) == builder.table().metadata_location() {
-                return Ok((builder, view));
-            }
-        }
-        Err(Error::Conflict)
+    async fn base(&self, batch_id: u64, first: bool) -> Result<SnapshotBuilder<'_>> {
+        let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+        self.check_batch_id(builder.table(), batch_id, first)?;
+        Ok(builder)
     }
 
     /// Refuses a batch id that is not greater than the head's, unless forced: `Invalid` the
@@ -531,14 +520,70 @@ impl Writer {
     }
 }
 
-/// The live docs of `view` that the plan replaces or deletes: segment URL → doc ids.
-async fn resolve(view: &View, plan: &Plan) -> Result<BTreeMap<String, RoaringTreemap>> {
+/// The live docs in the builder's base snapshot that the plan replaces or deletes.
+async fn resolve(
+    builder: &SnapshotBuilder<'_>,
+    index: &IndexRef,
+    cache_mib: usize,
+    plan: &Plan,
+) -> Result<BTreeMap<String, RoaringTreemap>> {
     let mut ids: Vec<&str> = plan
         .ids(OpKind::Upsert)
         .chain(plan.ids(OpKind::Delete))
         .collect();
     ids.sort_unstable();
-    view.resolve(&ids).await
+    let properties = builder.table().metadata().properties();
+    match properties.get(FORMAT_PROPERTY) {
+        None => {}
+        Some(v) if v == FORMAT_VERSION => {}
+        Some(v) => {
+            return Err(Error::Unsupported(format!(
+                "{}: {FORMAT_PROPERTY} is {v:?}, this reader supports {FORMAT_VERSION:?}",
+                index.url()
+            )));
+        }
+    }
+    let analyzers =
+        AnalyzerConfig::from_property(properties.get(ANALYZER_PROPERTY).map(String::as_str))
+            .map_err(|e| match e {
+                Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
+                other => other,
+            })?;
+    let timestamp =
+        TimestampConfig::from_property(properties.get(TIMESTAMP_PROPERTY).map(String::as_str))
+            .map_err(|e| match e {
+                Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
+                other => other,
+            })?;
+    let _synonyms =
+        SynonymConfig::from_property(properties.get(SYNONYMS_PROPERTY).map(String::as_str))
+            .and_then(|synonyms| {
+                synonyms.validate_against(&analyzers)?;
+                Ok(synonyms)
+            })
+            .map_err(|e| match e {
+                Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
+                other => other,
+            })?;
+    let live = match builder.table().metadata().current_snapshot() {
+        Some(snapshot) => {
+            let counters = index.store().counters();
+            live_segments_at_counted(builder.table(), snapshot, Some(counters)).await?
+        }
+        None => vec![],
+    };
+    let cache = crate::index::CacheConfig::memory(cache_mib << 20)
+        .open()
+        .await?;
+    crate::index::resolve::resolve_live_segments(
+        index.store(),
+        &live,
+        &cache,
+        &analyzers,
+        &timestamp,
+        &ids,
+    )
+    .await
 }
 
 /// Copies `input` to a temp file named `.jsonl`, or `.jsonl.gz` if it starts with the gzip magic.

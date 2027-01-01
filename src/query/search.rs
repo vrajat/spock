@@ -23,8 +23,7 @@ use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputBound, User
 use tantivy::schema::{Field, FieldType, Schema};
 use tantivy::schema::{IndexRecordOption, Term, Value as _};
 use tantivy::{
-    DateTime, DocAddress, DocSet, Index, InvertedIndexReader, Order, Score, Searcher, TERMINATED,
-    TantivyDocument,
+    DateTime, DocAddress, Index, InvertedIndexReader, Order, Score, Searcher, TantivyDocument,
 };
 
 use crate::format::schema::{Attr, SpockSchema};
@@ -1644,51 +1643,7 @@ impl SnapshotSearcher {
     /// The live docs with each of `ids`: Tantivy segment id → doc ids. It looks the `_id`
     /// terms up in every segment (round 1), loads their postings (round 2), then reads them.
     pub async fn resolve(&self, ids: &[&str]) -> Result<BTreeMap<String, RoaringTreemap>> {
-        const CHUNK: usize = 4_096;
-        let counters = self.store.counters();
-        let mut found: BTreeMap<String, RoaringTreemap> = BTreeMap::new();
-        let segments = self.searcher.segment_readers().len();
-        let wanted: Vec<_> = (0..segments).map(|n| (n, self.fields.id)).collect();
-        let opened = self.open_inverted(wanted).await?;
-        for (n, seg) in self.searcher.segment_readers().iter().enumerate() {
-            let inverted = opened[&(n, self.fields.id)].clone();
-            for chunk in ids.chunks(CHUNK) {
-                let terms: Vec<Term> = chunk
-                    .iter()
-                    .map(|id| Term::from_field_text(self.fields.id, id))
-                    .collect();
-                let lookups = terms.iter().map(|term| {
-                    let inverted = inverted.clone();
-                    async move {
-                        let hit = inverted
-                            .terms()
-                            .get_async(term.serialized_value_bytes())
-                            .await?
-                            .is_some();
-                        Ok::<_, Error>(hit.then_some(term))
-                    }
-                });
-                let hits: Vec<&Term> = counters
-                    .count_rounds(1, try_join_all(lookups))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                if hits.is_empty() {
-                    continue;
-                }
-                let postings = hits.iter().map(|t| inverted.warm_postings(t, false));
-                counters.count_rounds(1, try_join_all(postings)).await?;
-                let docs = self
-                    .read_docs(n, hits.iter().map(|t| (*t).clone()).collect())
-                    .await?;
-                found
-                    .entry(seg.segment_id().uuid_string())
-                    .or_default()
-                    .extend(docs);
-            }
-        }
-        Ok(found)
+        crate::index::resolve::resolve_ids(&self.searcher, self.fields.id, &self.store, ids).await
     }
 
     /// The inverted index of each (segment, field), opened on a blocking thread: opening reads
@@ -1703,32 +1658,6 @@ impl SnapshotSearcher {
                 .into_iter()
                 .map(|(n, f)| Ok(((n, f), searcher.segment_readers()[n].inverted_index(f)?)))
                 .collect::<Result<HashMap<_, _>>>()
-        })
-        .await
-        .map_err(|e| Error::Io(std::io::Error::other(e)))?
-    }
-
-    /// Doc ids of the live docs of segment `n` that have one of `terms` (postings are warm).
-    /// Runs on a blocking thread: reading postings may touch the disk tier.
-    async fn read_docs(&self, n: usize, terms: Vec<Term>) -> Result<Vec<u64>> {
-        let (searcher, id) = (self.searcher.clone(), self.fields.id);
-        crate::storage::spawn_blocking(move || -> Result<Vec<u64>> {
-            let seg = &searcher.segment_readers()[n];
-            let inverted = seg.inverted_index(id)?;
-            let mut docs = vec![];
-            for term in &terms {
-                let Some(mut postings) = inverted.read_postings(term, IndexRecordOption::Basic)?
-                else {
-                    continue;
-                };
-                while postings.doc() != TERMINATED {
-                    if !seg.is_deleted(postings.doc()) {
-                        docs.push(u64::from(postings.doc()));
-                    }
-                    postings.advance();
-                }
-            }
-            Ok(docs)
         })
         .await
         .map_err(|e| Error::Io(std::io::Error::other(e)))?
