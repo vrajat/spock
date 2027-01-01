@@ -10,9 +10,9 @@
 //! `SPOCK_TERMS_BENCH_WARM` (default 5).
 //!
 //! Run with a release build:
-//! `cargo test --release --test terms_bench -- --nocapture`.
+//! `cargo test --release --test all -- --nocapture`.
 
-mod common;
+use super::common;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

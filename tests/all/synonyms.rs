@@ -1,6 +1,6 @@
 //! #11: query-time synonym expansion with phrase support, native and DSL, cold storage.
 
-mod common;
+use super::common;
 
 use std::collections::{BTreeMap, HashMap};
 

@@ -131,7 +131,12 @@ async fn processes_race_without_lost_commits() {
     let children: Vec<_> = (0..WORKERS)
         .map(|w| {
             Command::new(&exe)
-                .args(["race_worker", "--exact", "--nocapture", "--test-threads=1"])
+                .args([
+                    "catalog::race_worker",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
                 .env(RACE_ROOT, url(&dir))
                 .env(RACE_WORKER, w.to_string())
                 .stdout(Stdio::null())
@@ -199,7 +204,7 @@ async fn processes_cas_from_one_base_one_wins() {
     let children: Vec<_> = (0..WORKERS)
         .map(|w| {
             Command::new(&exe)
-                .args(["cas_worker", "--exact", "--test-threads=1"])
+                .args(["catalog::cas_worker", "--exact", "--test-threads=1"])
                 .env(RACE_ROOT, url(&dir))
                 .env(RACE_WORKER, w.to_string())
                 .env(CAS_GO, &go)

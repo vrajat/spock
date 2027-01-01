@@ -1,6 +1,5 @@
 //! Read retry: a local HTTP server answers throttling errors for its first requests, then
 //! serves the object. Needs the `server` feature (axum is the test server).
-#![cfg(feature = "server")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

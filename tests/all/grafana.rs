@@ -8,9 +8,7 @@
 //! root version block, namespace index refusal, and request-size/item-count bounds are
 //! pinned here as well.
 
-#![cfg(feature = "server")]
-
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

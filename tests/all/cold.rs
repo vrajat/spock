@@ -1,6 +1,6 @@
 //! P1.7: cold-read rounds, the block cache and following the root.
 
-mod common;
+use super::common;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -751,7 +751,7 @@ async fn a_disk_hit_is_promoted_to_memory() {
 /// Micro-measurement: a ~2.4 MB segment suffix read through the block cache, from an empty and
 /// from a populated Foyer, as one read (blocks looked up together) and as one block at a time
 /// (what a sequential loop would cost). Run with
-/// `cargo test --release --test cold suffix_read_time -- --ignored --nocapture`.
+/// `cargo test --release --test all suffix_read_time -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn suffix_read_time() {

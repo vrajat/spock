@@ -3,7 +3,7 @@
 //! `SPOCK_S3_ENDPOINT` come from the environment. Each test works under its own uuid prefix
 //! and removes it at the end.
 
-mod common;
+use super::common;
 
 use bytes::Bytes;
 use common::cli::{Cli, run_flow};

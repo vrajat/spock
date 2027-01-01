@@ -1,6 +1,6 @@
 //! Analysis inspection (#14): field-resolved and override pipelines, token metadata, and errors.
 
-mod common;
+use super::common;
 
 use common::{new_index, new_index_analyzers};
 use spock::Error;

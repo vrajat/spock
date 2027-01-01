@@ -1,7 +1,7 @@
 //! P2.2: the OpenSearch query DSL: every clause, bool combinations, filter scoring, paging,
 //! exact totals, the `_source` round trip, the error shape and `query --dsl`.
 
-mod common;
+use super::common;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -2266,7 +2266,7 @@ fn pinned_buckets_211(id: &str) -> Value {
 async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     let f = grafana_fixture().await;
     let reader = open_ts(&f).await;
-    let explore = include_str!("../fixtures/grafana/explore-logs.json");
+    let explore = include_str!("../../fixtures/grafana/explore-logs.json");
     let full = grafana_body(explore);
     let request = Request::parse(&full).unwrap();
     let (resp, cold) = reader.search_dsl_with_counts(&request).await.unwrap();
@@ -2341,7 +2341,7 @@ async fn grafana_explore_logs_request_matches_the_fixture_cold_and_warm() {
     assert_eq!(count_only.hits.max_score, None);
 
     // The count-panel fixture returns no hits and the pinned buckets.
-    let count_panel = include_str!("../fixtures/grafana/count-panel.json");
+    let count_panel = include_str!("../../fixtures/grafana/count-panel.json");
     let cp = run(&reader, grafana_body(count_panel)).await;
     assert_eq!(cp.hits.total.value, 3);
     assert_eq!(cp.hits.max_score, None);

@@ -1,7 +1,7 @@
 //! P1.8: merge: G16 merged-case parity, no lost writes against a racing writer, deleted docs gone,
 //! and a writer whose resolved segment is merged away.
 
-mod common;
+use super::common;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};

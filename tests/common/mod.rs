@@ -2,6 +2,8 @@
 //! built with `SnapshotBuilder`, and a one-index in-memory Tantivy reference.
 #![allow(dead_code)]
 
+pub mod alloc;
+
 pub mod cli;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

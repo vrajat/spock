@@ -1,6 +1,5 @@
 //! P2.4: `spock-bench --phases all` on a 2,000-doc dataset in the real `--data` layout, then a
 //! rerun with the same run id that skips every phase.
-#![cfg(feature = "bench")]
 
 use std::path::Path;
 use std::process::{Command, Output};

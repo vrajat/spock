@@ -1,6 +1,6 @@
 //! P1.10: the CLI end to end, through the built binary on a real `file://` root.
 
-mod common;
+use super::common;
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

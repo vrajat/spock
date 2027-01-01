@@ -1,38 +1,15 @@
 //! P1.8: memory bound of a merge. A counting global allocator tracks live heap bytes and their
 //! peak. Segment files are memory-mapped by Tantivy and are not heap.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use super::common::alloc::{LIVE, PEAK, run_isolated};
+
 use std::io::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use spock::catalog::Root;
 use spock::maintainer::{MergeConfig, Merger};
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
-
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(live, Ordering::Relaxed);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
 
 const MIB: usize = 1 << 20;
 
@@ -42,6 +19,9 @@ const MIB: usize = 1 << 20;
 #[test]
 #[ignore]
 fn merge_heap_stays_near_heap_mib_for_long_docs() {
+    if !run_isolated("merge_memory::merge_heap_stays_near_heap_mib_for_long_docs") {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = TempDir::new().unwrap();
     let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();

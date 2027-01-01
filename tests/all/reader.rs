@@ -1,6 +1,6 @@
 //! P1.5: the snapshot directory, search with filters, get by id, pinned views.
 
-mod common;
+use super::common;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;

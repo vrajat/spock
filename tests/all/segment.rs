@@ -4,11 +4,12 @@
 //! and their peak for every allocation in the process. A mutex runs the tests one at a time so
 //! the peak belongs to one build.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use super::common::alloc::{LIVE, PEAK, run_isolated};
+
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -30,30 +31,6 @@ use tantivy::schema::{DateTimePrecision, FieldType, Value as _};
 use tantivy::{HasLen, Index, ReloadPolicy};
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
-
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(live, Ordering::Relaxed);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -340,6 +317,9 @@ fn reopen_from_the_hotcache_makes_no_other_reads() {
 /// Done when: peak heap stays near `heap_mib` for a 50k-doc build.
 #[test]
 fn build_heap_stays_near_heap_mib() {
+    if !run_isolated("segment::build_heap_stays_near_heap_mib") {
+        return;
+    }
     let _g = serial();
     let rt = Runtime::new().unwrap();
     let dir = TempDir::new().unwrap();
@@ -378,6 +358,9 @@ fn build_heap_stays_near_heap_mib() {
 #[test]
 #[ignore]
 fn build_heap_bounded_for_long_docs() {
+    if !run_isolated("segment::build_heap_bounded_for_long_docs") {
+        return;
+    }
     let _g = serial();
     let heap_mib = 48;
     let base = LIVE.load(Ordering::Relaxed);

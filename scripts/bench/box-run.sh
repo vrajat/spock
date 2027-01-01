@@ -420,7 +420,7 @@ s3_tests() {
     cd "$SPOCK_SRC"
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$SPOCK_WORK/target}"
     export SPOCK_S3_TEST_URL="$SPOCK_S3_BASE/p2-1-test/$SPOCK_RUN"
-    cargo test --release --test s3 2>&1 | tee "$SPOCK_WORK/s3-tests.log"
+    cargo test --release --test all s3:: 2>&1 | tee "$SPOCK_WORK/s3-tests.log"
   )
   fsync_file "$SPOCK_WORK/s3-tests.log"
   sync_put "$SPOCK_WORK/s3-tests.log" "results/$SPOCK_RUN/s3-tests.log"

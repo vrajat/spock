@@ -1,9 +1,10 @@
 //! P1.6: memory bounds of a load (FR10). A counting global allocator tracks live heap bytes and
 //! their peak; a mutex runs the tests one at a time so the peak belongs to one test.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use super::common::alloc::{LIVE, PEAK, run_isolated};
+
 use std::io::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
 use spock::catalog::Root;
@@ -11,30 +12,6 @@ use spock::ingest::batch::{BatchOptions, BatchReader};
 use spock::ingest::plan::Plan;
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
-
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-            PEAK.fetch_max(live, Ordering::Relaxed);
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-    }
-}
-
-#[global_allocator]
-static ALLOC: Counting = Counting;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -55,6 +32,9 @@ fn start() -> usize {
 /// per line, and a line over the limit is refused without being buffered.
 #[test]
 fn plan_memory_does_not_grow_with_document_size() {
+    if !run_isolated("writer_memory::plan_memory_does_not_grow_with_document_size") {
+        return;
+    }
     let _g = serial();
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("big.jsonl");
@@ -101,6 +81,9 @@ use std::io::Read as _;
 #[test]
 #[ignore]
 fn load_heap_stays_near_heap_mib_for_long_docs() {
+    if !run_isolated("writer_memory::load_heap_stays_near_heap_mib_for_long_docs") {
+        return;
+    }
     let _g = serial();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = TempDir::new().unwrap();

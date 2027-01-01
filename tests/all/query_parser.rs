@@ -6,7 +6,7 @@
 //! exercised independently in each segment. Unsupported families fail with a clear
 //! `Error::Unsupported` naming the syntax.
 
-mod common;
+use super::common;
 
 use std::collections::{BTreeMap, HashSet};
 
