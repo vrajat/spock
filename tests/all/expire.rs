@@ -7,7 +7,12 @@ use std::time::Duration;
 use serde_json::json;
 use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
+use spock::format::analysis::AnalyzerConfig;
+use spock::format::schema::{PartitionGranularity, TimestampConfig};
+use spock::maintainer::MergePolicyConfig;
+use spock::maintainer::merge::{MergeFailpoint, MergeStep};
 use spock::maintainer::{ExpireConfig, GcConfig, MergeConfig, Merger, expire, gc, reach};
+use spock::query::opensearch::Request;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::writer::{Failpoint, Pause, Step, Writer, WriterConfig};
@@ -342,4 +347,210 @@ async fn expire_with_nothing_to_expire_commits_nothing() {
     let (after, _) = catalog.head(&index).await.unwrap();
     assert_eq!(after.pointer, head.pointer);
     assert_eq!(files(dir.path()), before);
+}
+
+/// Partitioned lifecycle: a policy Replace races an append, and expired segment and delete
+/// objects remain reachable until the pre-Replace snapshot leaves retention.
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_replace_expiry_gc_and_timestamp_pruning() {
+    let dir = TempDir::new().unwrap();
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    Writer::create_index_with_partitioning(
+        &index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::new("@timestamp"),
+        PartitionGranularity::Day,
+    )
+    .await
+    .unwrap();
+    let day = 1_797_768_600_000i64;
+    let cold_day = day + 86_400_000;
+    let timed = |id: &str, ts| {
+        json!({"op":"upsert", "id":id, "title":id, "body":id, "@timestamp":ts}).to_string()
+    };
+    let append_batch = |name: &str, id: u64, lines: Vec<String>| {
+        let path = batch_file(dir.path(), name, &lines);
+        let writer = Writer::new(
+            &index,
+            WriterConfig {
+                append_only: true,
+                ..writer_config()
+            },
+        );
+        async move { writer.load(&path, id).await.unwrap() }
+    };
+    let a = append_batch("a", 1, vec![timed("a-0", day), timed("a-1", day + 1_000)]).await;
+    let b = append_batch("b", 2, vec![timed("b-0", day + 2_000)]).await;
+    let tier = append_batch(
+        "tier",
+        3,
+        (0..4)
+            .map(|i| timed(&format!("tier-{i}"), day + 10_000 + i))
+            .collect(),
+    )
+    .await;
+    let cold = append_batch("cold", 4, vec![timed("cold-0", cold_day)]).await;
+    let key = |url: &str| index.store().key_of(url).unwrap().to_string();
+    let a_keys: BTreeSet<_> = a.segments.iter().map(|url| key(url)).collect();
+    let b_keys: BTreeSet<_> = b.segments.iter().map(|url| key(url)).collect();
+    let tier_key = key(tier.segments.first().unwrap());
+    let cold_key = key(cold.segments.first().unwrap());
+
+    let before_delete = files(dir.path());
+    let del_a = batch_file(dir.path(), "delete-a", &[delete("a-0")]);
+    Writer::new(&index, writer_config())
+        .load(&del_a, 5)
+        .await
+        .unwrap();
+    let delete_files: BTreeSet<_> = files(dir.path())
+        .difference(&before_delete)
+        .filter(|path| path.ends_with(".del.puffin"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        delete_files.len(),
+        1,
+        "one delete-only batch emits one Puffin"
+    );
+    let delete_key = delete_files.iter().next().unwrap().clone();
+
+    let pause = Pause::new();
+    let merger = Merger::new(
+        &index,
+        MergeConfig {
+            heap_mib: 46,
+            policy: MergePolicyConfig {
+                min_num_segments: 2,
+                min_layer_size: 1,
+                ..Default::default()
+            },
+            failpoint: Some(MergeFailpoint::pause(
+                MergeStep::MergeBeforeCommit,
+                pause.clone(),
+            )),
+            ..MergeConfig::default()
+        },
+    );
+    let handle = tokio::spawn(async move { merger.merge().await });
+    tokio::time::timeout(Duration::from_secs(10), pause.reached())
+        .await
+        .expect("merge pause");
+    let append = batch_file(dir.path(), "append", &[timed("late-0", day + 3_000)]);
+    let appended = Writer::new(
+        &index,
+        WriterConfig {
+            append_only: true,
+            ..writer_config()
+        },
+    )
+    .load(&append, 6)
+    .await
+    .unwrap();
+    pause.resume();
+    let merged = handle.await.unwrap().unwrap();
+    let expected_merged: BTreeSet<_> = a_keys.union(&b_keys).cloned().collect();
+    let merged_keys: BTreeSet<_> = merged.merged.iter().map(|url| key(url)).collect();
+    assert_eq!(
+        merged_keys, expected_merged,
+        "only A and B are eligible in the warm day"
+    );
+    assert_eq!(merged.attempts, 1);
+    let appended_keys: BTreeSet<_> = appended.segments.iter().map(|url| key(url)).collect();
+    assert_eq!(appended_keys.len(), 1);
+
+    let retained = expire(
+        &index,
+        &ExpireConfig {
+            older_than: Duration::ZERO,
+            retain_last: 2,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!retained.expired.is_empty());
+    for object_key in a_keys
+        .iter()
+        .chain(b_keys.iter())
+        .chain(std::iter::once(&delete_key))
+    {
+        assert!(
+            dir.path().join(object_key).exists(),
+            "retained pre-Replace object missing: {object_key}"
+        );
+    }
+
+    let request = Request::parse(&json!({
+        "query":{"range":{"@timestamp":{"gte":day,"lte":day+3_000}}},
+        "sort":[{"@timestamp":{"order":"asc"}}], "size":10
+    }))
+    .unwrap();
+    let final_expire = expire(
+        &index,
+        &ExpireConfig {
+            older_than: Duration::ZERO,
+            retain_last: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let removed: BTreeSet<_> = final_expire.deleted.iter().cloned().collect();
+    assert!(
+        removed.contains(&delete_key),
+        "retired delete file removed: {removed:?}"
+    );
+    assert!(
+        expected_merged.is_subset(&removed),
+        "retired A/B removed: {removed:?}"
+    );
+    for object_key in &expected_merged {
+        assert!(
+            !dir.path().join(object_key).exists(),
+            "retired segment remains: {object_key}"
+        );
+    }
+    assert!(
+        !dir.path().join(&delete_key).exists(),
+        "retired delete Puffin remains"
+    );
+    let live = head_reach(&index).await;
+    for key in &live {
+        assert!(dir.path().join(key).exists(), "head reach missing {key}");
+    }
+    assert!(live.contains(&tier_key), "larger warm segment remains live");
+    assert!(
+        appended_keys.is_subset(&live),
+        "concurrent append remains live"
+    );
+
+    let orphan = dir.path().join("ns/idx/data/orphan.segment");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(1);
+    std::fs::File::open(&orphan)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let swept = gc(&index, &zero_grace()).await.unwrap();
+    assert!(
+        swept
+            .deleted
+            .contains(&"ns/idx/data/orphan.segment".to_string())
+    );
+    for key in &live {
+        assert!(
+            dir.path().join(key).exists(),
+            "gc removed live object {key}"
+        );
+    }
+
+    assert!(live.contains(&cold_key), "cold segment remains live");
+    let cold_path = dir.path().join(&cold_key);
+    let hidden = cold_path.with_extension("segment.hidden");
+    std::fs::rename(&cold_path, &hidden).unwrap();
+    let result = Reader::search_dsl_at(&index, ReaderConfig::default(), None, &request).await;
+    std::fs::rename(&hidden, &cold_path).unwrap();
+    let result = result.unwrap();
+    let ids: BTreeSet<_> = result.hits.hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, BTreeSet::from(["a-1", "b-0", "late-0"]));
 }

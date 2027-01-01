@@ -29,3 +29,9 @@ The default on unpartitioned tables retains full compaction. The CLI can select 
 [#71](https://git.alum.rkvv.in/RKVV/spock/issues/71) adds `spock load --append-only` for immutable streams. A repeated ID inside one batch keeps its last upsert. Across batches the caller supplies unique IDs, since the writer skips existing segment lookups. A delete operation or empty append-only batch fails validation before the writer uploads anything.
 
 The writer still groups documents by timestamp partition and checks batch IDs and the root compare-and-swap. If a concurrent append wins the first commit attempt, a newer batch can rebase and retry with its already-uploaded segments. It publishes an Iceberg Append without adding position deletes.
+
+## Expiry and garbage collection
+
+[#72](https://git.alum.rkvv.in/RKVV/spock/issues/72) verifies the partitioned lifecycle. After a hot partition compacts, a retained pre-merge snapshot can still reference the original segments and native delete Puffin. Expiry removes those files only after the last snapshot referencing them expires. GC walks retained manifests and applies the grace period to unreachable objects. Partition metadata affects merge selection and query pruning, while the reachability check follows file paths from retained snapshots.
+
+The lifecycle fixture keeps a cold segment and an unrelated append across Replace, expires the retired files in two steps, collects a deliberately aged orphan, and queries the hot timestamp window with the cold Puffin temporarily unavailable.

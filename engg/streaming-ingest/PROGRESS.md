@@ -1,10 +1,23 @@
 # Streaming ingest progress
 
+## 2027-01-01 — #72 lifecycle fixture — streaming-ingest/maintenance-verification@b84112f + uncommitted
+
+- Added one fixture in `tests/all/expire.rs`. It covers warm/cold append-only writes, a native delete, partial-level Replace over a concurrent append, two-stage expiry, aged orphan GC, and exact timestamp pruning with the cold segment temporarily unavailable.
+- `CARGO_TARGET_DIR=/home/rajat/code/spock/target cargo test --test all expire::` passed all 7 tests. `CARGO_TARGET_DIR=/home/rajat/code/spock/target cargo clippy --test all -- -D warnings` passed. The audit and fixture found no production change necessary.
+- Lead review and Buildkite are pending.
+
+## 2027-01-01 — #72 kickoff — streaming-ingest/maintenance-verification@b84112f + uncommitted
+
+- [PR #76](https://git.alum.rkvv.in/RKVV/spock/pulls/76) passed [Buildkite #43](https://buildkite.com/vrajat/spock-forgejo/builds/43) on `071a435`. The architect squash-merged it as `b84112f` and requested the final issue in the [parent thread](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1494).
+- Created `.worktree-72` from merged Forgejo main. The read-only audit found no concrete defect in expiry or GC. Reachability follows retained manifest entries, including each native delete reference, and does not depend on partition values.
+
+1. Own `tests/all/expire.rs`. Add one partitioned lifecycle fixture covering append-only loads, one policy Replace concurrent with an append, retention and eventual removal of retired data/delete Puffins, orphan GC, and exact timestamp pruning with a cold file unavailable. Verify with `cargo test --test all expire::` and scoped lint. Reopen implementation scope only if the audit or test reproduces a defect.
+
 ## 2027-01-01 — #71 implementation — streaming-ingest/append-only@c795d03 + uncommitted
 
 - Implemented opt-in append-only loads with partition routing and existing batch ID/CAS behavior. The writer plans every operation before uploading and rejects deletes, including a delete superseded later in a batch.
 - With `CARGO_TARGET_DIR=/home/rajat/code/spock/target`, `cargo test --test all writer::` passed 28 tests, `cargo test --test all cli::` passed 7, and `cargo test --test all append_only` passed 2. The focused fixture measured zero range GETs on an existing partitioned index and verified CAS rebase, reader results, and compaction.
-- `cargo clippy --lib --bin spock --test all -- -D warnings`, `cargo fmt --all -- --check`, and `cargo run --quiet --bin spock -- load --help` passed. The lead found no critical or major defects. The focused tests were strengthened with exact delete-line errors, zero PUTs on rejection, and zero range GETs across the retry. Both append-only cases passed again. Buildkite is pending.
+- `cargo clippy --lib --bin spock --test all -- -D warnings`, `cargo fmt --all -- --check`, and `cargo run --quiet --bin spock -- load --help` passed. The lead found no critical or major defects. The focused tests were strengthened with exact delete-line errors, zero PUTs on rejection, and zero range GETs across the retry. Both append-only cases passed again. See the #72 kickoff entry for the passing Buildkite run and merge.
 
 ## 2027-01-01 — #71 kickoff — streaming-ingest/append-only@c795d03 + uncommitted
 
