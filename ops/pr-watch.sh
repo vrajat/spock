@@ -8,6 +8,7 @@
 #   ops/pr-watch.sh --repo RKVV/spock --issue 31 --session <id> [options]
 #
 # Options:
+#   --agy                wake Antigravity CLI (`agy --conversation <id> -p`)
 #   --codex-remote ADDR  wake Codex via the app server that owns the thread
 #   --state-dir DIR      state directory (default /tmp/<repo>-<kind><number>-<session>)
 #   --host HOST          Forgejo host (default git.alum.rkvv.in)
@@ -63,6 +64,7 @@ PR=
 ISSUE=
 SESSION=
 CODEX_REMOTE=
+AGY=0
 STATE=
 INTERVAL=90
 WAKE_TIMEOUT=600
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
     --pr) PR=$2; shift 2 ;;
     --issue) ISSUE=$2; shift 2 ;;
     --session) SESSION=$2; shift 2 ;;
+    --agy) AGY=1; shift ;;
     --codex-remote) CODEX_REMOTE=${2:?--codex-remote requires an app-server address}; shift 2 ;;
     --state-dir) STATE=$2; shift 2 ;;
     --host) HOST=$2; shift 2 ;;
@@ -106,6 +109,8 @@ else
 fi
 if [ -n "$CODEX_REMOTE" ]; then
   WAKE_COMMAND=(codex exec resume --remote "$CODEX_REMOTE" "$SESSION")
+elif [ "$AGY" -eq 1 ]; then
+  WAKE_COMMAND=(agy --conversation "$SESSION" --dangerously-skip-permissions -p)
 else
   WAKE_COMMAND=(opencode run --session "$SESSION")
 fi
