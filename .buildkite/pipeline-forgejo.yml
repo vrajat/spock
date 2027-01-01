@@ -1,0 +1,32 @@
+agents:
+  queue: "getafix"
+
+env:
+  CARGO_TARGET_DIR: "/var/lib/buildkite-agent/cargo-target/spock"
+
+steps:
+  - label: ":rust: lint"
+    key: "lint"
+    command: |
+      .buildkite/scripts/bootstrap.sh
+      mise exec -- make fmt-check clippy
+
+  - label: ":rust: test"
+    key: "test"
+    depends_on: "lint"
+    allow_dependency_failure: true
+    agents:
+      queue: "getafix"
+    env:
+      BUILDKITE_PLUGIN_FS_CACHE_FOLDER: "/var/lib/buildkite-agent/.local/buildkite-agent/cache"
+    plugins:
+      - cache#v1.8.1:
+          manifest: "Cargo.lock"
+          path: "/var/lib/buildkite-agent/.cargo/registry"
+          restore: file
+          save: file
+          key-extra: "cargo-registry"
+          soft-fail: true
+    command: ".buildkite/forgejo-ci.sh"
+    secrets:
+      FORGEJO_STATUS_TOKEN: spock_forgejo_webhook_secret

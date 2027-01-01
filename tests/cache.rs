@@ -299,10 +299,10 @@ async fn a_round_with_a_disk_tier_is_one_get_on_a_current_thread_runtime() {
     round_of_distinct_blocks().await;
 }
 
-/// A cache dropped without `close` (a crash) leaves a directory that reopens: every block
+/// A cache dropped without `close` leaves a directory that reopens: every block
 /// read returns the right bytes, from disk if it was written and from the store if not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_directory_reopens_after_a_cache_is_dropped_without_close() {
+#[test]
+fn a_directory_reopens_after_a_cache_is_dropped_without_close() {
     let dir = TempDir::new().unwrap();
     let disk = TempDir::new().unwrap();
     let size = 40 * BLOCK + 77;
@@ -310,24 +310,32 @@ async fn a_directory_reopens_after_a_cache_is_dropped_without_close() {
     let url: Arc<str> = Arc::from(store.url_of(KEY));
     let block = |i: u64| i * BLOCK..((i + 1) * BLOCK).min(size);
 
-    {
-        let (config, cache) = cache_with(256 << 10, Some(disk.path())).await;
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+
+    // Dropping the writer runtime stops fetch tasks that can still hold the directory lock.
+    runtime().block_on(async {
+        let (_config, cache) = cache_with(256 << 10, Some(disk.path())).await;
         for i in 0..=40 {
             cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
         }
-        // No close: the caches and the config go away with writes possibly still queued.
-        drop(cache);
-        drop(config);
-    }
+    });
 
-    let (config, cache) = cache_with(256 << 10, Some(disk.path())).await;
-    for i in 0..=40 {
-        let got = cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
-        assert_eq!(got.as_slice(), expected(block(i)), "block {i}");
-    }
-    let stats = cache.stats().segments;
-    assert_eq!(stats.memory_hits + stats.disk_hits + stats.misses, 41);
-    config.close().await.unwrap();
+    runtime().block_on(async {
+        let (config, cache) = cache_with(256 << 10, Some(disk.path())).await;
+        for i in 0..=40 {
+            let got = cache.read(&store, &url, KEY, size, block(i)).await.unwrap();
+            assert_eq!(got.as_slice(), expected(block(i)), "block {i}");
+        }
+        let stats = cache.stats().segments;
+        assert_eq!(stats.memory_hits + stats.disk_hits + stats.misses, 41);
+        config.close().await.unwrap();
+    });
 }
 
 /// Each block of a read is counted once: hits where they hit, misses for the blocks the read

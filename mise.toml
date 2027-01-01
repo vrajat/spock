@@ -2,3 +2,4 @@
 rust = { version = "stable", profile = "default" }
 python = "3.11"
 uv = "latest"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.155"

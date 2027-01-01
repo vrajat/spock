@@ -1,4 +1,4 @@
-.PHONY: fmt fmt-check test clippy check docs-build docs-serve docs docs-charts docs-diagrams site-theme learn-figures learn-build learn-serve
+.PHONY: fmt fmt-check test ci-test clippy check docs-build docs-serve docs docs-charts docs-diagrams site-theme learn-figures learn-build learn-serve
 
 UV ?= uv
 ZENSICAL ?= zensical
@@ -16,6 +16,12 @@ fmt-check:
 test:
 	cargo test
 	cargo test --features server
+
+ci-test:
+	cargo nextest run
+	cargo test --doc
+	cargo nextest run --features server
+	cargo test --doc --features server
 
 clippy:
 	cargo clippy --all-targets -- -D warnings

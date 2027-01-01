@@ -70,7 +70,11 @@ Build a feature in this order:
 7. Send defects back to the owning engineer as a narrow follow-up. Allow two rounds per task; after round one, the manager may escalate a single stuck complex task to `glm-5.3`. If a task still fails, report it instead of launching it again.
 8. Update `PROGRESS.md` with the engineer's verification commands, results, and evidence, and hand off with what was built, the verification result, what is still unverified, and any open decision.
 
-Only the `engineer` role runs tests. The manager and `lead` do not run `cargo test`, `clippy`, or `fmt`; they review the diff and the engineer's recorded results. The engineer runs a task's verification command once and records the exact commands and results. A test may be rerun only by the engineer to verify a specific gap or reproduction, never as a routine duplicate pass.
+### Verification and merge responsibilities
+
+- The `engineer` runs only focused tests locally. Select the specific test or test target needed to verify the change and record the exact command and result. Run each verification command once and rerun a test only to verify a specific gap or reproduction.
+- CI runs the full test suite. The manager and `lead` review the diff and recorded results without running `cargo test`, `clippy`, or `fmt`.
+- Before merging a PR, the manager verifies that the required CI run passed for its current head commit. If the head changes, wait for CI to pass on the new commit before merging.
 
 ## Models
 
@@ -78,9 +82,9 @@ The agents in `.opencode/agents/` and `.opencode/opencode.jsonc` fix a model for
 
 | Role | Model | Responsibilities |
 | --- | --- | --- |
-| Primary agent / manager | `glm-5.3` | Owns scope, task breakdown, shared files such as the project's `PROGRESS.md`, integration, and recording the engineer's verification results. Asks before starting if the plan needs more than five tasks or changes anything outside the requested feature. Does not run tests. |
+| Primary agent / manager | `glm-5.3` | Owns scope, task breakdown, shared files such as the project's `PROGRESS.md`, integration, and recording the engineer's verification results. Verifies the PR's CI result before merge. Asks before starting if the plan needs more than five tasks or changes anything outside the requested feature. Does not run tests. |
 | `explore` | `deepseek-v4.1-flash` | Finds relevant code and documentation before planning. Runs read-only and does not run tests. |
-| `engineer` | `deepseek-v4.1-flash` | Owns one bounded task with exclusive files, explicit acceptance criteria, and a verification command. Independent tasks with disjoint file ownership may run in parallel. The only role allowed to run tests; runs verification once and reruns only to verify a specific gap or reproduction. After round one, the manager may escalate a single stuck complex task to `glm-5.3`. |
+| `engineer` | `deepseek-v4.1-flash` | Owns one bounded task with exclusive files, explicit acceptance criteria, and a verification command. Independent tasks with disjoint file ownership may run in parallel. The only role allowed to run focused local tests. After round one, the manager may escalate a single stuck complex task to `glm-5.3`. |
 | `lead` | `glm-5.3` | Reviews the integrated diff in a fresh context, including the manager's shared-file edits, against the acceptance criteria and the engineer's recorded verification results. Reports Critical, Major, and Nit findings with file and line references. Does not run tests. |
 
 Model rules:
