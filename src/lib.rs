@@ -44,6 +44,12 @@ pub enum Error {
     /// A feature that is not built yet.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// The streaming ingest buffer failed.
+    #[error("buffer: {0}")]
+    Buffer(String),
+    /// Another buffer consumer took over this source.
+    #[error("fenced: another buffer consumer took over")]
+    Fenced,
     #[error("storage: {0}")]
     Storage(#[from] opendal::Error),
     #[error("iceberg: {0}")]
@@ -70,6 +76,7 @@ impl Error {
             Error::Invalid(_) | Error::Batch { .. } | Error::LostRace { .. } => K::DataInvalid,
             Error::Unsupported(_) => K::FeatureUnsupported,
             Error::Iceberg(e) => e.kind(),
+            Error::Buffer(_) | Error::Fenced => K::Unexpected,
             Error::Storage(_) | Error::Io(_) | Error::Json(_) | Error::Tantivy(_) => K::Unexpected,
         }
     }

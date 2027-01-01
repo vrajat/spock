@@ -22,11 +22,14 @@ ci-test:
 	cargo test --doc
 	cargo nextest run --features server
 	cargo test --doc --features server
+	cargo nextest run --features server,ingest
+	cargo test --doc --features server,ingest
 
 clippy:
 	cargo clippy --all-targets -- -D warnings
 	cargo clippy --all-targets --features server -- -D warnings
 	cargo clippy --all-targets --features bench -- -D warnings
+	cargo clippy --all-targets --features server,ingest -- -D warnings
 
 check: fmt-check test clippy
 

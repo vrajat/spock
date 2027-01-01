@@ -21,6 +21,7 @@ required-features = ["bench"]
 [features]
 server = ["dep:axum", "tokio/net", "tokio/signal"]
 bench = ["dep:libc"]
+ingest = ["dep:opendata-buffer", "dep:opendata-common"]
 
 [dependencies]
 arc-swap = "1"
@@ -37,6 +38,9 @@ libc = { version = "0.2", optional = true }
 mixtrics = "0.2"
 opendal = { version = "0.58", default-features = false, features = ["services-fs", "services-s3", "http-transport-reqwest"] }
 opendal-http-transport-reqwest = "0.58"
+opendata-buffer = { version = "=0.3.0", default-features = false, optional = true }
+# Exact pin: ^0.1.16 would resolve 0.1.18, which pulls SlateDB 0.14.
+opendata-common = { version = "=0.1.16", optional = true }
 reqwest = { version = "0.13", default-features = false }
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }

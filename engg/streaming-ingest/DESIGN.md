@@ -2,6 +2,8 @@
 
 A log writer can commit every few minutes, leaving many small segments across the hours or days retained by the index. Partitioning each segment by its event timestamp gives the reader a time range it can prune and gives the maintainer a boundary it can compact within.
 
+[#78](https://git.alum.rkvv.in/RKVV/spock/issues/78) adds the optional streaming ingest path. Its [#79](https://git.alum.rkvv.in/RKVV/spock/issues/79) phase keeps `opendata-buffer` behind the `ingest` Cargo feature and pins `opendata-common` to `0.1.16` so it matches SlateDB 0.13; default and `server` builds do not include either crate. `src/ingest/` defines feature-independent `BufferedBatch { seq, payload }`, `BatchSource` (`next_batch`, `ack`) and `BatchSink` (`put`) traits. The adapter maps each `put` to one durably flushed buffer batch and resumes a source from the next sequence after the last committed batch, so a consumer's sequence can map directly to Spock's batch id. Opening a source fences any earlier consumer through `opendata-buffer`'s manifest epoch; `next_batch` and `ack` surface that as `Error::Fenced`, and the adapter flushes after an ack so fencing is detected rather than deferred. Buffer-side failures map to `Error::Buffer` or `Error::Invalid`, and no `opendata-buffer` type leaves the gated module. The focused in-memory test covers the two-batch roundtrip, resume, and fencing on read and ack.
+
 [Parent issue #48](https://git.alum.rkvv.in/RKVV/spock/issues/48) defines the scope and acceptance criteria. The earlier tiered-merge investigation is preserved at `tiered-merge-design@8615bc7`.
 
 ## Timestamp partitioning

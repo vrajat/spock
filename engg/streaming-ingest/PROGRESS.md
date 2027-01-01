@@ -1,5 +1,19 @@
 # Streaming ingest progress
 
+## 2027-01-01 — #79 implementation — streaming-ingest/buffer@a98b8a1 + uncommitted
+
+- Added optional `ingest` feature with pinned `opendata-buffer =0.3.0` and `opendata-common =0.1.16`, feature-independent `BufferedBatch`/`BatchSource`/`BatchSink` in `src/ingest/mod.rs`, `Error::Buffer`/`Error::Fenced` in `src/lib.rs`, and the gated `src/ingest/buffer.rs` adapter with one in-memory roundtrip, resume, and fencing test. Mapped multi-entry/serialization buffer corruption to `Error::Buffer` and kept `BufferStore::Memory` test-only after lead review. Added `server,ingest` coverage to Makefile `ci-test`/`clippy` so Buildkite builds and tests the feature; documented the boundary in `DESIGN.md`.
+- Engineer verification with `CARGO_TARGET_DIR=/home/rajat/code/spock/target`: `cargo check`, `cargo check --features server`, `cargo check --features ingest`, `cargo check --all-features`, `cargo check --features server,ingest`, and `cargo test --features ingest --lib ingest::buffer` (1 test) passed. `cargo clippy --all-targets --features ingest -- -D warnings` and `cargo fmt --all -- --check` passed. `cargo tree --features server -i opendata-buffer` and `-i opendata-common` found no such package; `cargo tree --features server,ingest` shows `opendata-buffer 0.3.0`, `opendata-common 0.1.16` once, and `slatedb 0.13.1`.
+- Lead review found no critical or major defects; its four nits (test-only `Memory`, integrity error mapping, redundant `await_durable`, fencing doc) are fixed and re-verified. Buildkite/PR pending.
+
+## 2027-01-01 — #79 kickoff — streaming-ingest/buffer@a98b8a1 + uncommitted
+
+- Architect requested Phase 1 in [#78 comment 1519](https://git.alum.rkvv.in/RKVV/spock/issues/78#issuecomment-1519); child issue [#79](https://git.alum.rkvv.in/RKVV/spock/issues/79) defines the scope.
+- Dependency check in a clean `.worktree-79`: `opendata-buffer =0.3.0` needs `opendata-common =0.1.16` pinned because its `^0.1.16` range otherwise selects `0.1.18` (SlateDB 0.14). With the exact pin, Cargo resolves SlateDB 0.13.1 and `cargo check --features opendata-buffer` succeeded. `opendata-buffer` and `opendata-common` have crate names `buffer` and `common`.
+- Worktree `.worktree-79` is ready; dependency experiment was reset so implementation starts from merged main.
+
+1. Own `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/ingest/mod.rs`, and `src/ingest/buffer.rs`. Add optional `ingest = ["dep:opendata-buffer", "dep:opendata-common"]` with exact `opendata-buffer = "=0.3.0"` and `opendata-common = "=0.1.16"`. Define `BufferedBatch { seq, payload }`, `BatchSource` (`next_batch`, `ack`), and a minimal `BatchSink` (`put`) in `src/ingest/mod.rs`; keep `src/ingest/` free of upward imports. Implement the `opendata-buffer` adapter behind `#[cfg(feature = "ingest")]` in `src/ingest/buffer.rs`, mapping fencing and other errors to `Error` without exposing `opendata-buffer` types. Add one focused unit test inside the gated module using a shared in-memory object store: producer writes two batches (seq 0, 1); consumer reads 0, acks 0, restarts with `resume_from(1)` and reads 1; opening a second consumer fences the first on both read and ack. Verify `cargo check`, `cargo check --features server`, `cargo check --features ingest`, `cargo check --all-features`, `cargo test --features ingest ingest::buffer`, `cargo clippy --lib --bin spock --features ingest -- -D warnings`, and `cargo fmt --all -- --check`. Confirm default and `server` builds do not pull `opendata-buffer`.
+
 ## 2027-01-01 — #72 lifecycle fixture — streaming-ingest/maintenance-verification@b84112f + uncommitted
 
 - Added one fixture in `tests/all/expire.rs`. It covers warm/cold append-only writes, a native delete, partial-level Replace over a concurrent append, two-stage expiry, aged orphan GC, and exact timestamp pruning with the cold segment temporarily unavailable.
