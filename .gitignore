@@ -6,6 +6,7 @@ howsearchengineswork/.cache/
 howsearchengineswork/.preview-*.toml
 howsearchengineswork/.preview-site-*/
 __pycache__/
+.worktree*/
 
 # Grafana capture rig scratch (engg/grafana/stack/README.md)
 engg/grafana/stack/.state/
