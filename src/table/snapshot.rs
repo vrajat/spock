@@ -37,6 +37,7 @@ pub struct DeleteRef {
     pub path: String,
     pub offset: i64,
     pub len: i64,
+    pub records: u64,
 }
 
 /// A live segment of a snapshot: its file, where the suffix starts, and its current delete.
@@ -46,6 +47,10 @@ pub struct LiveSegment {
     pub size: u64,
     /// Docs in the segment, deleted ones included.
     pub records: u64,
+    /// Iceberg partition value for the data file.
+    pub partition: iceberg::spec::Struct,
+    /// Spec used by the manifest carrying the data file.
+    pub partition_spec_id: i32,
     /// `split_offsets[0]` of the data file: where the segment's suffix starts.
     pub suffix_start: Option<u64>,
     pub delete: Option<DeleteRef>,
@@ -544,9 +549,9 @@ pub(crate) async fn live_segments_at_counted(
     let base = load_manifests(table, snapshot, counters).await?;
     let deletes = deletes_by_segment(&base);
     base.iter()
-        .flat_map(|m| &m.entries)
-        .filter(|e| e.data_file().content_type() == DataContentType::Data)
-        .map(|e| {
+        .flat_map(|m| m.entries.iter().map(move |e| (m.file.partition_spec_id, e)))
+        .filter(|(_, e)| e.data_file().content_type() == DataContentType::Data)
+        .map(|(partition_spec_id, e)| {
             let f = e.data_file();
             let path = f.file_path().to_string();
             let delete = match deletes.get(&path) {
@@ -564,6 +569,7 @@ pub(crate) async fn live_segments_at_counted(
                         path: d.file_path().to_string(),
                         offset,
                         len,
+                        records: d.record_count(),
                     })
                 }
             };
@@ -575,6 +581,8 @@ pub(crate) async fn live_segments_at_counted(
                 path,
                 size: f.file_size_in_bytes(),
                 records: f.record_count(),
+                partition: f.partition().clone(),
+                partition_spec_id,
                 suffix_start,
                 delete,
             })
@@ -599,6 +607,7 @@ fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DeleteRef>> {
                     path: d.file_path().to_string(),
                     offset: d.content_offset().unwrap_or(-1),
                     len: d.content_size_in_bytes().unwrap_or(-1),
+                    records: d.record_count(),
                 }
             });
             (s, delete)

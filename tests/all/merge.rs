@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::AnalyzerConfig;
-use spock::format::schema::{TIMESTAMP_PROPERTY, TimestampConfig};
+use spock::format::schema::{PartitionGranularity, TIMESTAMP_PROPERTY, TimestampConfig};
 use spock::maintainer::merge::{MergeFailpoint, MergeStep};
-use spock::maintainer::{MergeConfig, Merger};
+use spock::maintainer::{MergeConfig, MergePolicyConfig, Merger};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::table::snapshot::SnapshotBuilder;
@@ -103,6 +103,58 @@ async fn live(index: &IndexRef) -> BTreeMap<String, Option<spock::table::snapsho
         .live()
         .await
         .unwrap()
+}
+
+async fn partitioned_data_files(index: &IndexRef) -> Vec<iceberg::spec::DataFile> {
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(index).await.unwrap();
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let mut files = vec![];
+    for manifest in list.entries() {
+        if manifest.content != iceberg::spec::ManifestContentType::Data {
+            continue;
+        }
+        let loaded = table.manifest_reader().read(manifest).await.unwrap();
+        files.extend(
+            loaded
+                .entries()
+                .iter()
+                .filter(|entry| entry.is_alive())
+                .map(|entry| entry.data_file().clone()),
+        );
+    }
+    files
+}
+
+async fn load_partitioned(
+    index: &IndexRef,
+    dir: &Path,
+    name: &str,
+    batch_id: u64,
+    lines: &[String],
+) {
+    let file = batch_file(dir, name, lines);
+    Writer::new(index, writer_config())
+        .load(&file, batch_id)
+        .await
+        .unwrap();
+}
+
+async fn create_partitioned_day_index(index: &IndexRef) {
+    Writer::create_index_with_partitioning(
+        index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::new(TS_FIELD),
+        PartitionGranularity::Day,
+    )
+    .await
+    .unwrap();
+}
+
+fn timed_upsert(id: &str, timestamp: i64) -> String {
+    json!({"op":"upsert", "id":id, "title":id, "body":id, TS_FIELD:timestamp}).to_string()
 }
 
 /// Done when (G16 merged case): after a merge that leaves no delete file, top 10 and scores equal
@@ -319,6 +371,139 @@ async fn a_writer_appending_during_a_merge_loses_nothing() {
         assert!((0..30).all(|i| docs.contains_key(&format!("{prefix}-{i}"))));
     }
     assert!((0..25).all(|i| docs.contains_key(&format!("late-{i}"))));
+}
+
+/// Auto policy merges small files within a day partition and preserves unrelated files while a
+/// writer appends during the merge. The merged DataFile retains its partition and timestamp bounds.
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_log_merge_keeps_partition_and_bounds_across_append() {
+    use iceberg::spec::{Datum, Literal, PrimitiveLiteral};
+
+    let dir = TempDir::new().unwrap();
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    create_partitioned_day_index(&index).await;
+    let day = 1_797_768_600_000i64;
+    let cold_day = day + 86_400_000;
+    let one = |id: &str, ts| timed_upsert(id, ts);
+    load_partitioned(&index, dir.path(), "small-a", 1, &[one("s-a", day)]).await;
+    load_partitioned(
+        &index,
+        dir.path(),
+        "small-b",
+        2,
+        &[one("s-b0", day), one("s-b1", day + 1_000)],
+    )
+    .await;
+    let big: Vec<_> = (0..8)
+        .map(|i| one(&format!("big-{i}"), day + 2_000 + i))
+        .collect();
+    load_partitioned(&index, dir.path(), "big", 3, &big).await;
+    load_partitioned(&index, dir.path(), "cold", 4, &[one("cold", cold_day)]).await;
+
+    let before = partitioned_data_files(&index).await;
+    let path = |file: &iceberg::spec::DataFile| file.file_path().to_string();
+    let small_paths: BTreeSet<_> = before
+        .iter()
+        .filter(|f| {
+            f.record_count() <= 2
+                && f.partition().fields()[0]
+                    == Some(Literal::Primitive(PrimitiveLiteral::Int(20_807)))
+        })
+        .map(path)
+        .collect();
+    assert_eq!(small_paths.len(), 2, "two small files in the warm day");
+    let big_path = before
+        .iter()
+        .find(|f| f.record_count() == 8)
+        .map(path)
+        .unwrap();
+    let cold_path = before
+        .iter()
+        .find(|f| {
+            f.partition().fields()[0] == Some(Literal::Primitive(PrimitiveLiteral::Int(20_808)))
+        })
+        .map(path)
+        .unwrap();
+
+    let pause = Pause::new();
+    let merger = Merger::new(
+        &index,
+        MergeConfig {
+            policy: MergePolicyConfig {
+                min_num_segments: 2,
+                min_layer_size: 2,
+                ..Default::default()
+            },
+            failpoint: Some(MergeFailpoint::pause(
+                MergeStep::MergeBeforeCommit,
+                pause.clone(),
+            )),
+            ..merge_config()
+        },
+    );
+    let handle = tokio::spawn(async move { merger.merge().await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached())
+        .await
+        .expect("partitioned merge did not reach its pre-commit pause");
+    load_partitioned(
+        &index,
+        dir.path(),
+        "appended",
+        5,
+        &[one("late", day + 4_000)],
+    )
+    .await;
+    let appended = partitioned_data_files(&index)
+        .await
+        .into_iter()
+        .find(|f| {
+            f.record_count() == 1
+                && f.lower_bounds().get(&5)
+                    == Some(&Datum::timestamptz_micros((day + 4_000) * 1_000))
+        })
+        .unwrap();
+    pause.resume();
+    let report = handle.await.unwrap().unwrap();
+
+    assert_eq!(report.merged.len(), 2);
+    assert_eq!(report.attempts, 1);
+    assert_eq!(
+        report.merged.iter().cloned().collect::<BTreeSet<_>>(),
+        small_paths
+    );
+    assert_eq!(report.live_docs, 3);
+    let after = partitioned_data_files(&index).await;
+    let after_paths: BTreeSet<_> = after.iter().map(path).collect();
+    assert!(
+        small_paths.is_disjoint(&after_paths),
+        "small same-day files were replaced"
+    );
+    assert!(
+        after_paths.contains(&big_path),
+        "larger same-day file remains"
+    );
+    assert!(after_paths.contains(&cold_path), "other-day file remains");
+    assert!(
+        after_paths.contains(&path(&appended)),
+        "concurrent append remains"
+    );
+    let merged_path = report.segment.as_deref().expect("merge output segment");
+    let merged = after.iter().find(|f| f.file_path() == merged_path).unwrap();
+    assert_eq!(merged.record_count(), 3);
+    assert_eq!(
+        merged.partition().fields()[0],
+        Some(Literal::Primitive(PrimitiveLiteral::Int(20_807)))
+    );
+    assert_eq!(
+        merged.lower_bounds().get(&5),
+        Some(&Datum::timestamptz_micros(day * 1_000))
+    );
+    assert_eq!(
+        merged.upper_bounds().get(&5),
+        Some(&Datum::timestamptz_micros((day + 1_000) * 1_000))
+    );
+    assert_eq!(state(&index).await.len(), 13);
 }
 
 /// A writer that updates and deletes docs of a merged segment while the merge runs makes the

@@ -17,8 +17,8 @@ use spock::format::schema::Attr;
 use spock::format::schema::PartitionGranularity;
 use spock::format::synonyms::SynonymConfig;
 use spock::maintainer::{
-    ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
-    inspect_index,
+    ExpireConfig, GcConfig, IndexInfo, MergeConfig, MergeMode, Merger, expire, gc,
+    info as index_info, inspect_index,
 };
 use spock::query::opensearch::{OsError, Request as DslRequest};
 use spock::query::search::{Filter, Hit, SearchRequest};
@@ -143,6 +143,12 @@ enum Command {
         /// Tantivy heap of the merge in MiB.
         #[arg(long)]
         heap_mib: Option<usize>,
+        /// Merge all segments in one partition (all segments on unpartitioned tables).
+        #[arg(long, conflicts_with = "log_policy")]
+        all: bool,
+        /// Select one batch using the logarithmic merge policy.
+        #[arg(long, conflicts_with = "all")]
+        log_policy: bool,
     },
     /// Expire old snapshots and delete the files only they reached.
     Expire {
@@ -454,8 +460,19 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
         Command::Merge {
             deleted_ratio,
             heap_mib,
+            all,
+            log_policy,
         } => {
-            let mut config = MergeConfig::default();
+            let mut config = MergeConfig {
+                mode: if all {
+                    MergeMode::Full
+                } else if log_policy {
+                    MergeMode::Log
+                } else {
+                    MergeMode::Auto
+                },
+                ..MergeConfig::default()
+            };
             if let Some(r) = deleted_ratio {
                 config.deleted_ratio = r;
             }

@@ -1,5 +1,25 @@
 # Streaming ingest progress
 
+## 2027-01-01 — #70 PR opened — streaming-ingest/compaction@01557ea + uncommitted
+
+- Opened [Forgejo PR #75](https://git.alum.rkvv.in/RKVV/spock/pulls/75) and verified the head is `01557ea`. [Buildkite run #40](https://buildkite.com/vrajat/spock-forgejo/builds/40) passed lint and started the full test step. The [architect's clarification](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1439) requires the smallest segments in an oversized level. The policy now uses delete ratio for eligibility and always takes the smallest capped set. All 5 policy tests and focused Clippy passed after this adjustment.
+
+## 2027-01-01 — #70 implementation — streaming-ingest/compaction@9310607 + uncommitted
+
+- Automatic partitioned compaction selects one log-policy batch from Iceberg data and delete counts. Full mode retains the legacy unpartitioned behavior or selects one capped batch within a partition. Output carries the selected partition and recomputed timestamp bounds.
+- With `CARGO_TARGET_DIR=/home/rajat/code/spock/target`, `cargo test --lib maintainer::merge_policy` passed 5 tests. `cargo test --test all` with filters `merge::`, `cli::`, `snapshot::`, and `partitioned_log_merge` passed 14, 7, 10, and 1 tests respectively. The partitioned integration fixture verifies the selected files, exact output bounds, and a concurrent append preserved by CAS rebase.
+- `cargo clippy --lib --bin spock --test all -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` passed before the lead review. The lead flagged reclaim trusting only manifest counts. Reclaim now verifies selected headers and native delete bitmaps before dropping data. `cargo test --test all fully_deleted_segments_are_reclaimed_without_a_new_segment` and `cargo test --test all partitioned_log_merge` each passed after the change. The lead confirmed the finding is resolved.
+
+## 2027-01-01 — #70 kickoff — streaming-ingest/compaction@9310607 + uncommitted
+
+- [PR #74](https://git.alum.rkvv.in/RKVV/spock/pulls/74) passed [Buildkite #38](https://buildkite.com/vrajat/spock-forgejo/builds/38) on `b041013`. The architect squash-merged it as `9310607` and requested #70 in the [parent thread](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1411).
+- Created `.worktree-70` from merged Forgejo main. The [architect approved](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1435) retaining existing unpartitioned defaults and selecting one bounded batch per policy invocation.
+
+1. Extend live manifest metadata in `src/table/snapshot.rs` with partition value, manifest spec ID, and position-delete count. Preserve stale comparison and live path semantics. Verify with `cargo test --test all snapshot::`.
+2. Implement metadata-only partition and level selection and pure unit tests in `src/maintainer/merge_policy.rs`. Match Tantivy level eligibility and cap policy candidates within one partition. Verify with `cargo test --lib maintainer::merge_policy`.
+3. Wire selection, partition output and bounds through `src/maintainer/{mod,merge}.rs`, `src/format/segment.rs`, and `src/bin/spock.rs`. Preserve Replace retries and legacy full merge. Verify with `cargo test --test all merge::` and `cargo test --test all cli::`.
+4. Add one compact integration fixture in `tests/all/merge.rs` for levels, partition isolation, merged bounds, and append/Replace rebase. Verify with `cargo test --test all partitioned_log_merge`.
+
 ## 2027-01-01 — #69 implementation — streaming-ingest/pruning@1630418 + uncommitted
 
 - Added timestamp metrics in `src/format/segment.rs` with writer and merge integration. Added pinned Iceberg planning in `src/table/snapshot.rs`, a selective DSL open in `src/reader.rs`, and CLI routing through it. The full reader path remains the fallback.

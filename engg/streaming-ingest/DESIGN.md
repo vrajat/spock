@@ -10,10 +10,16 @@ A log writer can commit every few minutes, leaving many small segments across th
 
 One batch can contain documents from several partitions. The writer builds a segment for each represented partition and publishes all of them in one snapshot. If an upsert moves a document to a new partition, the replacement segment uses the new partition and the position delete uses the old segment's partition. The focused integration cases inspect the manifests and reopen the snapshot through the reader.
 
-The existing merge command rejects partitioned indexes until [#70](https://git.alum.rkvv.in/RKVV/spock/issues/70) can pick and rewrite one partition at a time. [#69](https://git.alum.rkvv.in/RKVV/spock/issues/69) adds bounds and pruning, [#71](https://git.alum.rkvv.in/RKVV/spock/issues/71) adds append-only writes, and [#72](https://git.alum.rkvv.in/RKVV/spock/issues/72) verifies expiry and garbage collection across those paths.
+The initial partitioned writer shipped before [#70](https://git.alum.rkvv.in/RKVV/spock/issues/70) added partition-aware compaction. [#69](https://git.alum.rkvv.in/RKVV/spock/issues/69) adds bounds and pruning, [#71](https://git.alum.rkvv.in/RKVV/spock/issues/71) adds append-only writes, and [#72](https://git.alum.rkvv.in/RKVV/spock/issues/72) verifies expiry and garbage collection across those paths.
 
 ## Timestamp pruning
 
 [#69](https://git.alum.rkvv.in/RKVV/spock/issues/69) uses the Iceberg timestamp column to plan a cold DSL query. An hour or day can contain several segments. Their inclusive minimum and maximum timestamps let Iceberg skip a segment within the requested partition if none of its documents can match. The planner retains files whose bounds are unknown. The reader uses the selected paths with Spock's manifest entries to preserve suffix offsets and native deletes, and applies the original query inside each selected segment.
 
 The cold reader entry point and CLI enable pruning for a single timestamp sort with a bounded timestamp range under mandatory clauses. Requests with a secondary `_doc` sort use the full snapshot to preserve the original document ordinals. A segment can contribute to global BM25 even when every document in it falls outside the time window, so scored searches still use the full snapshot. Existing reader views and the server retain their eager lifecycle. The [approved scope](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1380) leaves stats-preserving scored pruning for separate work.
+
+## Per-partition compaction
+
+[#70](https://git.alum.rkvv.in/RKVV/spock/issues/70) makes the default merge on a partitioned table choose one partition and one eligible logarithmic level. Eight small hourly segments can be candidates while a larger segment in the same partition and a small segment from another hour stay live. Iceberg's data and delete counts provide `max_doc` and the live-doc estimate used for level selection. The maintainer opens only the selected segments and caps a policy batch at `MERGE_FANIN`.
+
+The default on unpartitioned tables retains full compaction. The CLI can select log policy explicitly or force compaction within a partition. Each policy call publishes one Replace snapshot, retains the selected partition value and spec, and recomputes timestamp bounds from the resulting live docs. A concurrent append can rebase that Replace onto a newer head. A change to a selected segment's deletes triggers a fresh pick.

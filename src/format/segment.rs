@@ -571,6 +571,27 @@ impl SegmentFile {
         partition: Option<i32>,
         timestamp_bounds: Option<(i64, i64)>,
     ) -> Result<DataFile> {
+        let partition = if partitioned {
+            std::iter::once(partition.map(Literal::int)).collect()
+        } else {
+            Struct::empty()
+        };
+        self.data_file_with_partition_struct_and_bounds(
+            url,
+            partition_spec_id,
+            partition,
+            timestamp_bounds,
+        )
+    }
+
+    /// Data file entry preserving an existing Iceberg partition struct and spec id.
+    pub(crate) fn data_file_with_partition_struct_and_bounds(
+        &self,
+        url: &str,
+        partition_spec_id: i32,
+        partition: Struct,
+        timestamp_bounds: Option<(i64, i64)>,
+    ) -> Result<DataFile> {
         let meta = self
             .blobs
             .iter()
@@ -584,11 +605,7 @@ impl SegmentFile {
             .record_count(self.max_doc as u64)
             .file_size_in_bytes(self.size)
             .partition_spec_id(partition_spec_id)
-            .partition(if partitioned {
-                std::iter::once(partition.map(Literal::int)).collect()
-            } else {
-                Struct::empty()
-            })
+            .partition(partition)
             .split_offsets(Some(vec![meta.offset as i64]));
         if let Some((min, max)) = timestamp_bounds {
             builder

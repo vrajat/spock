@@ -22,6 +22,7 @@ use crate::format::segment::{
     self, DEFAULT_FIRST_READ, MERGE_FANIN, SegmentHead, SegmentMeta, arena_bytes,
 };
 use crate::index::directory::DELETE_OPSTAMP;
+use crate::maintainer::merge_policy::{self, MergePolicyConfig};
 use crate::maintainer::tokens;
 use crate::table::settle::settle;
 use crate::table::snapshot::{DeleteRef, LiveSegment, SnapshotBuilder};
@@ -40,8 +41,23 @@ pub enum MergeStep {
 pub type MergeFailpoint = Failpoint<MergeStep>;
 
 /// Merge settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Merge policy on partitioned tables; preserve full compaction on unpartitioned tables.
+    #[default]
+    Auto,
+    /// Select one policy batch.
+    Log,
+    /// Merge all live segments (one partition at a time for partitioned tables).
+    Full,
+}
+
 #[derive(Clone, Debug)]
 pub struct MergeConfig {
+    /// How live segments are selected.
+    pub mode: MergeMode,
+    /// Policy settings used by `Log` and partitioned `Auto` mode.
+    pub policy: MergePolicyConfig,
     /// Tantivy heap of the merge; at least 46, like the writer's.
     pub heap_mib: usize,
     /// A single segment is merged only when more than this share of its docs is deleted.
@@ -60,6 +76,8 @@ pub struct MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         MergeConfig {
+            mode: MergeMode::Auto,
+            policy: MergePolicyConfig::default(),
             heap_mib: 256,
             deleted_ratio: 0.10,
             max_attempts: 5,
@@ -124,18 +142,6 @@ impl Merger {
         arena_bytes(self.config.heap_mib)?;
         for attempt in 1..=self.config.max_attempts {
             let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
-            if !builder
-                .table()
-                .metadata()
-                .default_partition_spec()
-                .fields()
-                .is_empty()
-            {
-                return Err(Error::Invalid(
-                    "merge does not support partitioned tables yet; partition-aware merge is pending"
-                        .into(),
-                ));
-            }
             let properties = builder.table().metadata().properties();
             let analyzers = AnalyzerConfig::from_property(
                 properties.get(ANALYZER_PROPERTY).map(String::as_str),
@@ -184,11 +190,14 @@ impl Merger {
                 .await
                 .map_err(join_error)?;
             let url = store.url_of(&key);
-            let data_file = file.data_file_with_partition_value_and_bounds(
+            let source = picked
+                .segments
+                .first()
+                .ok_or_else(|| Error::Invalid("empty merge pick".into()))?;
+            let data_file = file.data_file_with_partition_struct_and_bounds(
                 &url,
-                0,
-                false,
-                None,
+                source.partition_spec_id,
+                source.partition.clone(),
                 timestamp_bounds.filter(|_| timestamp_metrics),
             )?;
             self.hit(MergeStep::MergeBeforeCommit).await?;
@@ -264,7 +273,70 @@ impl Merger {
     /// reclaim: the segments go and no segment is added.
     async fn pick(&self, builder: &SnapshotBuilder<'_>) -> Result<Option<Picked>> {
         let segments = builder.live_segments().await?;
-        let map = builder.live().await?;
+        let default_spec_id = builder
+            .table()
+            .metadata()
+            .default_partition_spec()
+            .spec_id();
+        if segments
+            .iter()
+            .any(|segment| segment.partition_spec_id != default_spec_id)
+        {
+            return Err(Error::Unsupported(format!(
+                "merge does not support partition spec evolution (default spec {default_spec_id})"
+            )));
+        }
+        let partitioned = segments.iter().any(|s| !s.partition.fields().is_empty());
+        let candidates = match (self.config.mode, partitioned) {
+            (MergeMode::Full, false) | (MergeMode::Auto, false) => segments.clone(),
+            (MergeMode::Full, true) => full_partition_batch(&segments),
+            (MergeMode::Auto, true) | (MergeMode::Log, _) => {
+                merge_policy::select_merge_candidates(&segments, &self.config.policy)
+            }
+        };
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let first = &candidates[0];
+        if candidates.iter().any(|s| {
+            s.partition_spec_id != first.partition_spec_id || s.partition != first.partition
+        }) {
+            return Err(Error::Invalid(
+                "merge selection contains more than one Iceberg partition".into(),
+            ));
+        }
+        let map: BTreeMap<_, _> = candidates
+            .iter()
+            .map(|s| (s.path.clone(), s.delete.clone()))
+            .collect();
+        let segments = candidates;
+        let metadata_total = segments.iter().map(|s| s.records).sum::<u64>();
+        let metadata_deleted = segments
+            .iter()
+            .filter_map(|s| s.delete.as_ref())
+            .map(|d| d.records)
+            .sum::<u64>();
+        let wanted = match (self.config.mode, partitioned, segments.len()) {
+            (MergeMode::Full | MergeMode::Log, _, n) => n > 1 || metadata_deleted > 0,
+            (_, true, _) => segments.len() > 1 || metadata_deleted > 0,
+            (_, false, 0) => false,
+            (_, false, 1) => {
+                metadata_deleted as f64 > self.config.deleted_ratio * metadata_total as f64
+                    && metadata_deleted > 0
+            }
+            (_, false, _) => true,
+        };
+        if !wanted {
+            return Ok(None);
+        }
+        if segments
+            .iter()
+            .any(|s| s.delete.as_ref().is_some_and(|d| d.records > s.records))
+        {
+            return Err(Error::Invalid(
+                "delete count exceeds segment record count".into(),
+            ));
+        }
         let store = self.index.store();
         let mut total = 0u64;
         let mut deleted = 0u64;
@@ -272,23 +344,24 @@ impl Merger {
         for s in &segments {
             let head = open_head(&self.index, s).await?;
             let max_doc = head.meta.max_doc;
+            if u64::from(max_doc) != s.records {
+                return Err(Error::Invalid(format!(
+                    "{}: segment header has {max_doc} docs, manifest has {}",
+                    s.path, s.records
+                )));
+            }
             total += u64::from(max_doc);
             heads.push(head);
             if let Some(d) = &s.delete {
-                deleted += u64::from(
-                    deletes::read(store, &d.path, d.offset, d.len, Some(max_doc))
-                        .await?
-                        .deleted,
-                );
+                let actual = deletes::read(store, &d.path, d.offset, d.len, Some(max_doc)).await?;
+                if u64::from(actual.deleted) != d.records {
+                    return Err(Error::Invalid(format!(
+                        "{}: delete file has {} deleted docs, manifest has {}",
+                        d.path, actual.deleted, d.records
+                    )));
+                }
+                deleted += u64::from(actual.deleted);
             }
-        }
-        let wanted = match segments.len() {
-            0 => false,
-            1 => deleted as f64 > self.config.deleted_ratio * total as f64 && deleted > 0,
-            _ => true,
-        };
-        if !wanted {
-            return Ok(None);
         }
         Ok(Some(Picked {
             segments,
@@ -396,6 +469,32 @@ async fn open_head(index: &IndexRef, s: &LiveSegment) -> Result<SegmentHead> {
         .map_or(DEFAULT_FIRST_READ, |at| s.size.saturating_sub(at))
         .min(s.size);
     SegmentHead::read(store, store.key_of(&s.path)?, s.size, first).await
+}
+
+/// Full mode still merges one partition at a time and obeys the memory-bounded fan-in.
+/// Skip clean singleton partitions so they cannot starve a later partition that can merge.
+fn full_partition_batch(segments: &[LiveSegment]) -> Vec<LiveSegment> {
+    let mut partitions: Vec<Vec<&LiveSegment>> = Vec::new();
+    for segment in segments {
+        if let Some(partition) = partitions.iter_mut().find(|partition| {
+            partition.first().is_some_and(|first| {
+                first.partition_spec_id == segment.partition_spec_id
+                    && first.partition == segment.partition
+            })
+        }) {
+            partition.push(segment);
+        } else {
+            partitions.push(vec![segment]);
+        }
+    }
+    for mut partition in partitions {
+        if partition.len() < 2 && partition[0].delete.is_none() {
+            continue;
+        }
+        partition.truncate(MERGE_FANIN);
+        return partition.into_iter().cloned().collect();
+    }
+    Vec::new()
 }
 
 /// Merges every segment of the Tantivy index in `dir` into one, in rounds of `MERGE_FANIN`.

@@ -6,6 +6,7 @@ pub mod expire;
 pub mod gc;
 pub mod info;
 pub mod merge;
+pub mod merge_policy;
 pub mod tokens;
 
 use std::collections::BTreeSet;
@@ -21,7 +22,8 @@ pub use gc::{GcConfig, GcReport, gc};
 pub use info::{
     BytesByKind, IndexInfo, SegmentInfo, SnapshotInfo, index_config, info, inspect_index,
 };
-pub use merge::{MergeConfig, MergeReport, Merger};
+pub use merge::{MergeConfig, MergeMode, MergeReport, Merger};
+pub use merge_policy::MergePolicyConfig;
 
 /// The keys of every file that `table` keeps: its metadata file and the log of earlier ones,
 /// and for each snapshot its manifest list, manifests, and the segments and delete files that
