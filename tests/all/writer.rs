@@ -16,9 +16,11 @@ use spock::format::schema::{
 };
 use spock::format::segment::{self, BuildConfig};
 use spock::ingest::batch::{BatchOptions, BatchReader};
+use spock::maintainer::{MergeConfig, MergePolicyConfig, Merger};
 use spock::query::opensearch::Request;
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
+use spock::storage::Kind;
 use spock::table::snapshot::LAST_BATCH_ID;
 use spock::writer::{Failpoint, LoadReport, Pause, Step, Writer, WriterConfig};
 use tantivy::schema::Value as _;
@@ -96,6 +98,160 @@ async fn metadata_location(index: &IndexRef) -> String {
 
 fn version_of(doc: &Value) -> &str {
     doc["fields"]["version"].as_str().unwrap()
+}
+
+fn append_only_config() -> WriterConfig {
+    WriterConfig {
+        append_only: true,
+        ..config()
+    }
+}
+
+fn append_only_upsert(id: &str, version: &str, timestamp: i64) -> String {
+    let mut value = json!({
+        "op": "upsert", "id": id,
+        "title": format!("title {id} {version}"),
+        "body": format!("body {version}marker of {id}"),
+        "fields": {"version": version},
+    });
+    value["@timestamp"] = json!(timestamp);
+    value.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_only_appends_without_range_reads_and_auto_compacts() {
+    let (dir, index) = fresh();
+    create_partitioned_index(&index, "@timestamp", PartitionGranularity::Day)
+        .await
+        .unwrap();
+    let writer = Writer::new(&index, append_only_config());
+    let day_a = 1_797_768_600_000i64;
+    let first = [
+        append_only_upsert("first-a", "v1", day_a),
+        append_only_upsert("first-only", "v1", day_a),
+    ];
+    writer
+        .load(&batch_file(dir.path(), "append-1", &first), 1)
+        .await
+        .unwrap();
+
+    let before = index.store().counters().snapshot();
+    let second = [
+        append_only_upsert("shared", "v2-old", day_a),
+        append_only_upsert("shared", "v2", day_a),
+        append_only_upsert("second-only", "v2", day_a + 86_400_000),
+    ];
+    let report = writer
+        .load(&batch_file(dir.path(), "append-2", &second), 2)
+        .await
+        .unwrap();
+    let delta = index.store().counters().snapshot().since(&before);
+    assert_eq!(delta.requests(Kind::RangeGet), 0, "{delta:?}");
+    assert_eq!(report.attempts, 1);
+    assert_eq!(current_delete_files(&index).await.len(), 0);
+
+    let docs = state(&index).await;
+    assert_eq!(
+        docs.keys().cloned().collect::<BTreeSet<_>>(),
+        [
+            "first-only".to_string(),
+            "first-a".to_string(),
+            "second-only".to_string(),
+            "shared".to_string()
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(version_of(&docs["shared"]), "v2");
+
+    let pause = Pause::new();
+    let before_race = index.store().counters().snapshot();
+    let paused_config = WriterConfig {
+        failpoint: Some(Failpoint::pause(Step::BeforeCommit, pause.clone())),
+        ..append_only_config()
+    };
+    let newer = batch_file(
+        dir.path(),
+        "append-newer",
+        &[append_only_upsert(
+            "race-newer",
+            "v4",
+            day_a + 2 * 86_400_000,
+        )],
+    );
+    let slow = Writer::new(&index, paused_config);
+    let handle = tokio::spawn(async move { slow.load(&newer, 4).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached())
+        .await
+        .expect("append writer should reach the pre-commit pause");
+    let lower = batch_file(
+        dir.path(),
+        "append-lower",
+        &[append_only_upsert(
+            "race-lower",
+            "v3",
+            day_a + 3 * 86_400_000,
+        )],
+    );
+    Writer::new(&index, append_only_config())
+        .load(&lower, 3)
+        .await
+        .unwrap();
+    pause.resume();
+    let rebased = handle.await.unwrap().unwrap();
+    assert_eq!(rebased.attempts, 2);
+    let race_delta = index.store().counters().snapshot().since(&before_race);
+    assert_eq!(race_delta.requests(Kind::RangeGet), 0, "{race_delta:?}");
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 6);
+    assert!(docs.contains_key("race-newer"));
+    assert!(docs.contains_key("race-lower"));
+
+    let merge = MergeConfig {
+        policy: MergePolicyConfig {
+            min_num_segments: 2,
+            ..MergePolicyConfig::default()
+        },
+        ..MergeConfig::default()
+    };
+    let merged = Merger::new(&index, merge).merge().await.unwrap();
+    assert_eq!(merged.merged.len(), 2);
+    assert_eq!(current_data_files(&index).await.len(), 4);
+    assert_eq!(state(&index).await, docs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn append_only_rejects_any_delete_before_commit() {
+    let (dir, index) = new_index().await;
+    let writer = Writer::new(&index, append_only_config());
+    let base = batch_file(dir.path(), "append-base", &upserts("a", 2, "v1"));
+    writer.load(&base, 1).await.unwrap();
+    let before = metadata_location(&index).await;
+    for (name, lines) in [
+        (
+            "delete-then-upsert",
+            vec![delete("a-0"), upsert("a-0", "v2")],
+        ),
+        (
+            "upsert-then-delete",
+            vec![upsert("a-0", "v2"), delete("a-0")],
+        ),
+        ("delete-only", vec![delete("missing")]),
+        ("empty", vec![]),
+    ] {
+        let before_case = index.store().counters().snapshot();
+        let result = writer.load(&batch_file(dir.path(), name, &lines), 2).await;
+        let err = result.unwrap_err();
+        let expected_line = if name == "upsert-then-delete" { 2 } else { 1 };
+        assert!(
+            matches!(&err, Error::Batch { line, .. } if *line == expected_line),
+            "{name}: {err}"
+        );
+        let delta = index.store().counters().snapshot().since(&before_case);
+        assert_eq!(delta.requests(Kind::Put), 0, "{name}: {delta:?}");
+        assert_eq!(metadata_location(&index).await, before, "{name} moved root");
+    }
+    assert_eq!(state(&index).await.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

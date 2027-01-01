@@ -1,5 +1,20 @@
 # Streaming ingest progress
 
+## 2027-01-01 — #71 implementation — streaming-ingest/append-only@c795d03 + uncommitted
+
+- Implemented opt-in append-only loads with partition routing and existing batch ID/CAS behavior. The writer plans every operation before uploading and rejects deletes, including a delete superseded later in a batch.
+- With `CARGO_TARGET_DIR=/home/rajat/code/spock/target`, `cargo test --test all writer::` passed 28 tests, `cargo test --test all cli::` passed 7, and `cargo test --test all append_only` passed 2. The focused fixture measured zero range GETs on an existing partitioned index and verified CAS rebase, reader results, and compaction.
+- `cargo clippy --lib --bin spock --test all -- -D warnings`, `cargo fmt --all -- --check`, and `cargo run --quiet --bin spock -- load --help` passed. The lead found no critical or major defects. The focused tests were strengthened with exact delete-line errors, zero PUTs on rejection, and zero range GETs across the retry. Both append-only cases passed again. Buildkite is pending.
+
+## 2027-01-01 — #71 kickoff — streaming-ingest/append-only@c795d03 + uncommitted
+
+- [PR #75](https://git.alum.rkvv.in/RKVV/spock/pulls/75) passed [Buildkite #41](https://buildkite.com/vrajat/spock-forgejo/builds/41) on `0f87138`. The architect squash-merged it as `c795d03` and requested #71 in the [parent thread](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1467).
+- Created `.worktree-71` from merged Forgejo main and explored writer planning, lookup, and retries.
+
+1. Own `src/writer.rs` and `src/ingest/plan.rs`. Add opt-in append-only writes, reject delete operations and empty append batches before uploading, preserve within-batch last-wins and batch ordering, and bypass ID resolution on every attempt. Verify with `cargo test --test all writer::`.
+2. Own `src/bin/spock.rs`. Add `load --append-only` and help explaining the across-batch immutable ID contract. Verify with `cargo test --test all cli::`.
+3. Own `tests/all/writer.rs`. Exercise append-only range reads, partition routing, CAS rebase and compaction with a small fixture. Cover input rejection and verify with `cargo test --test all append_only`.
+
 ## 2027-01-01 — #70 PR opened — streaming-ingest/compaction@01557ea + uncommitted
 
 - Opened [Forgejo PR #75](https://git.alum.rkvv.in/RKVV/spock/pulls/75) and verified the head is `01557ea`. [Buildkite run #40](https://buildkite.com/vrajat/spock-forgejo/builds/40) passed lint and started the full test step. The [architect's clarification](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1439) requires the smallest segments in an oversized level. The policy now uses delete ratio for eligibility and always takes the smallest capped set. All 5 policy tests and focused Clippy passed after this adjustment.

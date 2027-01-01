@@ -23,3 +23,9 @@ The cold reader entry point and CLI enable pruning for a single timestamp sort w
 [#70](https://git.alum.rkvv.in/RKVV/spock/issues/70) makes the default merge on a partitioned table choose one partition and one eligible logarithmic level. Eight small hourly segments can be candidates while a larger segment in the same partition and a small segment from another hour stay live. Iceberg's data and delete counts provide `max_doc` and the live-doc estimate used for level selection. The maintainer opens only the selected segments and caps a policy batch at `MERGE_FANIN`.
 
 The default on unpartitioned tables retains full compaction. The CLI can select log policy explicitly or force compaction within a partition. Each policy call publishes one Replace snapshot, retains the selected partition value and spec, and recomputes timestamp bounds from the resulting live docs. A concurrent append can rebase that Replace onto a newer head. A change to a selected segment's deletes triggers a fresh pick.
+
+## Append-only writes
+
+[#71](https://git.alum.rkvv.in/RKVV/spock/issues/71) adds `spock load --append-only` for immutable streams. A repeated ID inside one batch keeps its last upsert. Across batches the caller supplies unique IDs, since the writer skips existing segment lookups. A delete operation or empty append-only batch fails validation before the writer uploads anything.
+
+The writer still groups documents by timestamp partition and checks batch IDs and the root compare-and-swap. If a concurrent append wins the first commit attempt, a newer batch can rebase and retry with its already-uploaded segments. It publishes an Iceberg Append without adding position deletes.

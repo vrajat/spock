@@ -94,6 +94,9 @@ enum Command {
         /// Accept a batch id that is not greater than the last one.
         #[arg(long)]
         force: bool,
+        /// Append immutable documents; IDs must be unique across batches and deletes are rejected.
+        #[arg(long)]
+        append_only: bool,
         /// Tantivy heap of the segment build in MiB.
         #[arg(long)]
         heap_mib: Option<usize>,
@@ -313,10 +316,12 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             batch,
             batch_id,
             force,
+            append_only,
             heap_mib,
         } => {
             let mut config = WriterConfig {
                 force,
+                append_only,
                 ..WriterConfig::default()
             };
             if let Some(h) = heap_mib {

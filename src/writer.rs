@@ -63,6 +63,9 @@ pub struct WriterConfig {
     pub max_line_bytes: usize,
     /// Accept a batch id that is not greater than the index's last one (FR8).
     pub force: bool,
+    /// Append without resolving ids against existing segments. Ids must be unique across
+    /// batches; append-only mode does not detect duplicates from earlier batches.
+    pub append_only: bool,
     /// Most commit attempts (the first and the rebases) before giving up with `Conflict`.
     pub max_attempts: u32,
     /// Block cache of the view that resolves ids, in MiB.
@@ -79,6 +82,7 @@ impl Default for WriterConfig {
             heap_mib: 256,
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             force: false,
+            append_only: false,
             max_attempts: 32,
             resolve_cache_mib: 32,
             temp_dir: None,
@@ -398,6 +402,9 @@ impl Writer {
         let (timestamp, granularity, partition_spec_id, timestamp_metrics) =
             self.index_contracts().await?;
         let plan = Arc::new(self.plan(path, &timestamp).await?);
+        if self.config.append_only && plan.is_empty() {
+            return Err(Error::Invalid("batch is empty".into()));
+        }
         self.hit(Step::Plan).await?;
 
         let mut uploaded: Vec<Uploaded> = vec![];
@@ -418,8 +425,11 @@ impl Writer {
             if attempt == 1 {
                 self.hit(Step::Head).await?;
             }
-            let deletes =
-                resolve(&builder, &self.index, self.config.resolve_cache_mib, &plan).await?;
+            let deletes = if self.config.append_only {
+                BTreeMap::new()
+            } else {
+                resolve(&builder, &self.index, self.config.resolve_cache_mib, &plan).await?
+            };
             if attempt == 1 {
                 self.hit(Step::Resolve).await?;
             }
@@ -489,7 +499,7 @@ impl Writer {
             let snapshot_id = builder.snapshot_id();
             let files: Vec<_> = uploaded.iter().map(|u| u.file.clone()).collect();
             self.hit(Step::BeforeCommit).await?;
-            let result = if deletes.is_empty() && !files.is_empty() {
+            let result = if self.config.append_only || (deletes.is_empty() && !files.is_empty()) {
                 builder.append(files, &batch).await
             } else {
                 builder.overwrite(files, deletes, &batch).await
@@ -555,15 +565,16 @@ impl Writer {
 
     /// Pass 1: validates the whole batch and keeps each id's last op.
     async fn plan(&self, path: &Path, timestamp: &TimestampConfig) -> Result<Plan> {
-        let (path, options, timestamp) = (
+        let (path, options, timestamp, append_only) = (
             path.to_path_buf(),
             self.options(),
             timestamp.field().map(str::to_string),
+            self.config.append_only,
         );
         tokio::task::spawn_blocking(move || {
             let reader =
                 BatchReader::open_with(&path, options)?.with_timestamp_field(timestamp.as_deref());
-            Plan::build(reader)
+            Plan::build_with_append_only(reader, append_only)
         })
         .await
         .map_err(join_error)?
