@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat};
+use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Struct};
 use roaring::RoaringTreemap;
 use tantivy::directory::footer::Footer;
 use tantivy::directory::{
@@ -25,6 +25,16 @@ use crate::{Error, Result};
 pub const DELETE_BLOB: &str = "spock-tantivy-delete-v1";
 /// Object-name suffix of a Puffin file containing native Tantivy delete blobs.
 pub const DELETE_FILE_SUFFIX: &str = ".del.puffin";
+
+/// One data file whose position deletes are being written.
+#[derive(Clone, Debug)]
+pub struct DeleteTarget {
+    pub segment: String,
+    pub max_doc: u32,
+    pub deleted: RoaringTreemap,
+    pub partition: Struct,
+    pub partition_spec_id: i32,
+}
 
 /// A validated native Tantivy delete file.
 ///
@@ -199,14 +209,33 @@ pub async fn write_delete_file(
     key: &str,
     deletes: &[(String, u32, RoaringTreemap)],
 ) -> Result<Vec<DataFile>> {
+    let targets: Vec<_> = deletes
+        .iter()
+        .map(|(segment, max_doc, deleted)| DeleteTarget {
+            segment: segment.clone(),
+            max_doc: *max_doc,
+            deleted: deleted.clone(),
+            partition: Struct::empty(),
+            partition_spec_id: 0,
+        })
+        .collect();
+    write_delete_file_for_targets(store, key, &targets).await
+}
+
+/// Writes position-delete entries with the partition metadata of each referenced data file.
+pub async fn write_delete_file_for_targets(
+    store: &Store,
+    key: &str,
+    deletes: &[DeleteTarget],
+) -> Result<Vec<DataFile>> {
     let mut writer = PuffinWriter::new(store, key).await?;
     let mut blobs = vec![];
-    for (segment, max_doc, deleted) in deletes {
+    for target in deletes {
         let props = BTreeMap::from([
-            ("referenced-data-file".to_string(), segment.clone()),
-            ("cardinality".to_string(), deleted.len().to_string()),
+            ("referenced-data-file".to_string(), target.segment.clone()),
+            ("cardinality".to_string(), target.deleted.len().to_string()),
         ]);
-        let bytes = Bytes::from(encode(*max_doc, deleted)?);
+        let bytes = Bytes::from(encode(target.max_doc, &target.deleted)?);
         blobs.push(writer.add(DELETE_BLOB, vec![], props, bytes).await?);
     }
     let (size, _) = writer.finish().await?;
@@ -214,15 +243,16 @@ pub async fn write_delete_file(
     deletes
         .iter()
         .zip(blobs)
-        .map(|((segment, _, deleted), blob)| {
+        .map(|(target, blob)| {
             DataFileBuilder::default()
                 .content(DataContentType::PositionDeletes)
                 .file_path(url.clone())
                 .file_format(DataFileFormat::Puffin)
-                .record_count(deleted.len())
+                .partition(target.partition.clone())
+                .record_count(target.deleted.len())
                 .file_size_in_bytes(size)
-                .partition_spec_id(0)
-                .referenced_data_file(Some(segment.clone()))
+                .partition_spec_id(target.partition_spec_id)
+                .referenced_data_file(Some(target.segment.clone()))
                 .content_offset(Some(blob.offset as i64))
                 .content_size_in_bytes(Some(blob.length as i64))
                 .build()

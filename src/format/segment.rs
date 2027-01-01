@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat};
+use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -505,6 +505,22 @@ impl SegmentFile {
     /// The iceberg data file entry for this segment at `url`. `split_offsets` holds the
     /// suffix start (the meta blob offset), so a reader can ask for exactly the suffix.
     pub fn data_file(&self, url: &str) -> Result<DataFile> {
+        self.data_file_with_partition_value(url, 0, false, None)
+    }
+
+    /// Data file with the transformed timestamp partition value, when partitioned.
+    pub fn data_file_with_partition(&self, url: &str, partition: Option<i32>) -> Result<DataFile> {
+        self.data_file_with_partition_value(url, 0, true, partition)
+    }
+
+    /// Data file with an explicit partitioned flag so a null timestamp differs from no spec.
+    pub fn data_file_with_partition_value(
+        &self,
+        url: &str,
+        partition_spec_id: i32,
+        partitioned: bool,
+        partition: Option<i32>,
+    ) -> Result<DataFile> {
         let meta = self
             .blobs
             .iter()
@@ -516,7 +532,12 @@ impl SegmentFile {
             .file_format(DataFileFormat::Puffin)
             .record_count(self.max_doc as u64)
             .file_size_in_bytes(self.size)
-            .partition_spec_id(0)
+            .partition_spec_id(partition_spec_id)
+            .partition(if partitioned {
+                std::iter::once(partition.map(Literal::int)).collect()
+            } else {
+                Struct::empty()
+            })
             .split_offsets(Some(vec![meta.offset as i64]))
             .build()
             .map_err(|e| Error::Invalid(format!("segment entry: {e}")))

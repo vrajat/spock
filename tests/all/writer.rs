@@ -11,8 +11,8 @@ use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::{
-    ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, FORMAT_PROPERTY, SpockSchema,
-    TIMESTAMP_PROPERTY, TimestampConfig,
+    ANALYZER_PROPERTY, ANALYZER_VERSION, Attr, Doc, FORMAT_PROPERTY, PartitionGranularity,
+    SpockSchema, TIMESTAMP_PROPERTY, TimestampConfig,
 };
 use spock::format::segment::{self, BuildConfig};
 use spock::ingest::batch::{BatchOptions, BatchReader};
@@ -727,6 +727,211 @@ async fn create_ts_index(index: &IndexRef, field: &str) -> Result<(), Error> {
         &TimestampConfig::new(field),
     )
     .await
+}
+
+async fn create_partitioned_index(
+    index: &IndexRef,
+    field: &str,
+    granularity: PartitionGranularity,
+) -> Result<(), Error> {
+    Writer::create_index_with_partitioning(
+        index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::new(field),
+        granularity,
+    )
+    .await
+}
+
+fn timestamped_upsert(id: &str, timestamp: Option<i64>) -> String {
+    let mut value = json!({"op": "upsert", "id": id, "title": id, "body": id});
+    if let Some(timestamp) = timestamp {
+        value["@timestamp"] = json!(timestamp);
+    }
+    value.to_string()
+}
+
+async fn current_data_files(index: &IndexRef) -> Vec<iceberg::spec::DataFile> {
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(index).await.unwrap();
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let mut files = vec![];
+    for manifest in list.entries() {
+        if manifest.content != iceberg::spec::ManifestContentType::Data {
+            continue;
+        }
+        let loaded = table.manifest_reader().read(manifest).await.unwrap();
+        files.extend(
+            loaded
+                .entries()
+                .iter()
+                .filter(|entry| entry.is_alive())
+                .map(|entry| entry.data_file().clone()),
+        );
+    }
+    files
+}
+
+async fn current_delete_files(index: &IndexRef) -> Vec<iceberg::spec::DataFile> {
+    let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+    let (_, table) = catalog.head(index).await.unwrap();
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let mut files = vec![];
+    for manifest in list.entries() {
+        if manifest.content != iceberg::spec::ManifestContentType::Deletes {
+            continue;
+        }
+        let loaded = table.manifest_reader().read(manifest).await.unwrap();
+        files.extend(
+            loaded
+                .entries()
+                .iter()
+                .filter(|entry| entry.is_alive())
+                .map(|entry| entry.data_file().clone()),
+        );
+    }
+    files
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_day_and_hour_metadata_route_null_and_timed_documents() {
+    use iceberg::spec::Transform;
+
+    // Two timestamps an hour apart share a day, but not an hour partition.
+    let cases = [
+        (PartitionGranularity::Day, Transform::Day, 2usize),
+        (PartitionGranularity::Hour, Transform::Hour, 3usize),
+    ];
+    for (granularity, expected_transform, expected_files) in cases {
+        let (dir, index) = fresh();
+        create_partitioned_index(&index, "@timestamp", granularity)
+            .await
+            .unwrap();
+        let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
+        let (_, table) = catalog.head(&index).await.unwrap();
+        let spec = table.metadata().default_partition_spec();
+        assert_eq!(spec.fields().len(), 1);
+        assert_eq!(spec.fields()[0].source_id, 5);
+        assert_eq!(spec.fields()[0].transform, expected_transform);
+
+        let file = batch_file(
+            dir.path(),
+            "partitioned.jsonl",
+            &[
+                timestamped_upsert("late", Some(1_797_768_600_000)),
+                timestamped_upsert("early", Some(1_797_772_200_000)),
+                timestamped_upsert("untimed", None),
+            ],
+        );
+        let report = Writer::new(&index, config()).load(&file, 1).await.unwrap();
+        assert_eq!(report.upserts, 3);
+        let files = current_data_files(&index).await;
+        assert_eq!(files.len(), expected_files, "{granularity:?}");
+        assert!(files.iter().any(|f| f.partition().fields()[0].is_none()));
+        let values: std::collections::BTreeSet<_> = files
+            .iter()
+            .filter_map(|f| f.partition().fields()[0].as_ref())
+            .map(|literal| match literal {
+                iceberg::spec::Literal::Primitive(iceberg::spec::PrimitiveLiteral::Int(value)) => {
+                    *value
+                }
+                other => panic!("unexpected partition literal: {other:?}"),
+            })
+            .collect();
+        let expected_values = match granularity {
+            PartitionGranularity::Day => [20_807].into_iter().collect(),
+            PartitionGranularity::Hour => [499_380, 499_381].into_iter().collect(),
+            PartitionGranularity::None => unreachable!(),
+        };
+        assert_eq!(values, expected_values, "{granularity:?} partition values");
+        assert_eq!(state(&index).await.len(), 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_create_requires_timestamp_and_rejects_changed_configuration() {
+    let (dir, index) = fresh();
+    let err = Writer::create_index_with_partitioning(
+        &index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::none(),
+        PartitionGranularity::Day,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    assert!(index.root_file().read().await.unwrap().is_none());
+
+    create_partitioned_index(&index, "@timestamp", PartitionGranularity::Day)
+        .await
+        .unwrap();
+    let changed = create_partitioned_index(&index, "@timestamp", PartitionGranularity::Hour)
+        .await
+        .unwrap_err();
+    assert!(matches!(changed, Error::Invalid(_)), "{changed}");
+    drop(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_overwrite_and_delete_keep_cross_partition_manifests_readable() {
+    let (dir, index) = fresh();
+    create_partitioned_index(&index, "@timestamp", PartitionGranularity::Day)
+        .await
+        .unwrap();
+    let first = batch_file(
+        dir.path(),
+        "first.jsonl",
+        &[
+            timestamped_upsert("a", Some(1_797_768_600_000)),
+            timestamped_upsert("b", Some(1_797_867_700_000)),
+            timestamped_upsert("c", Some(1_797_768_600_000)),
+        ],
+    );
+    Writer::new(&index, config()).load(&first, 1).await.unwrap();
+    let second = batch_file(
+        dir.path(),
+        "second.jsonl",
+        &[
+            timestamped_upsert("a", Some(1_797_867_700_000)),
+            delete("b"),
+        ],
+    );
+    let report = Writer::new(&index, config())
+        .load(&second, 2)
+        .await
+        .unwrap();
+    assert_eq!(report.replaced, 2);
+    assert_eq!(report.deletes, 1);
+
+    let reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let docs = state(&index).await;
+    assert_eq!(
+        docs.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+    assert_eq!(docs["a"]["@timestamp"], 1_797_867_700_000i64);
+    assert_eq!(reader.view().num_docs(), 2);
+    let files = current_data_files(&index).await;
+    assert_eq!(files.len(), 3, "the surviving data files span both days");
+    assert!(files.iter().all(|f| f.record_count() > 0));
+    let delete_files = current_delete_files(&index).await;
+    assert_eq!(
+        delete_files.len(),
+        2,
+        "both affected partitions retain position deletes"
+    );
+    for delete_file in delete_files {
+        let referenced = delete_file.referenced_data_file().unwrap();
+        let data_file = files
+            .iter()
+            .find(|data_file| data_file.file_path() == referenced.as_str())
+            .expect("position delete references a live data file");
+        assert_eq!(delete_file.partition(), data_file.partition());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

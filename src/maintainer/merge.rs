@@ -124,6 +124,18 @@ impl Merger {
         arena_bytes(self.config.heap_mib)?;
         for attempt in 1..=self.config.max_attempts {
             let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
+            if !builder
+                .table()
+                .metadata()
+                .default_partition_spec()
+                .fields()
+                .is_empty()
+            {
+                return Err(Error::Invalid(
+                    "merge does not support partitioned tables yet; partition-aware merge is pending"
+                        .into(),
+                ));
+            }
             let properties = builder.table().metadata().properties();
             let analyzers = AnalyzerConfig::from_property(
                 properties.get(ANALYZER_PROPERTY).map(String::as_str),

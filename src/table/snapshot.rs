@@ -139,32 +139,42 @@ impl<'a> SnapshotBuilder<'a> {
         batch: &Batch,
     ) -> Result<Table> {
         let base = self.base().await?;
-        let live = record_counts(&base);
+        let live = live_data_metadata(&base);
         let (data, old_deletes) = split(base);
         let old = deletes_by_segment(&old_deletes);
         let store = self.index.store();
-        let mut unions = vec![];
+        let mut delete_targets = vec![];
         for (segment, mut ids) in deletes {
-            let Some(records) = live.get(&segment) else {
+            let Some(metadata) = live.get(&segment) else {
                 return Err(Error::Stale(format!("{segment} is not a live segment")));
             };
-            if let Some(max) = ids.max().filter(|m| m >= records) {
+            if let Some(max) = ids.max().filter(|m| m >= &metadata.records) {
                 return Err(Error::Invalid(format!(
-                    "{segment}: delete position {max} is not below its {records} docs"
+                    "{segment}: delete position {max} is not below its {} docs",
+                    metadata.records
                 )));
             }
-            let max_doc = u32::try_from(*records).map_err(|_| {
+            let max_doc = u32::try_from(metadata.records).map_err(|_| {
                 Error::Invalid(format!(
-                    "{segment}: {records} docs exceed Tantivy's doc id range"
+                    "{segment}: {} docs exceed Tantivy's doc id range",
+                    metadata.records
                 ))
             })?;
             if let Some(entry) = old.get(&segment) {
                 let old = deletes::read_entry(store, entry.data_file(), Some(max_doc)).await?;
                 ids |= old.to_roaring()?;
             }
-            unions.push((segment, max_doc, ids));
+            delete_targets.push(deletes::DeleteTarget {
+                segment,
+                max_doc,
+                deleted: ids,
+                partition: metadata.partition.clone(),
+                // The spec id belongs to the manifest carrying this data file; Iceberg
+                // exposes it on the manifest file but not on DataFile itself.
+                partition_spec_id: metadata.partition_spec_id,
+            });
         }
-        let new_deletes = if unions.is_empty() {
+        let new_deletes = if delete_targets.is_empty() {
             vec![]
         } else {
             let key = format!(
@@ -173,9 +183,9 @@ impl<'a> SnapshotBuilder<'a> {
                 uuid::Uuid::new_v4(),
                 deletes::DELETE_FILE_SUFFIX
             );
-            deletes::write_delete_file(store, &key, &unions).await?
+            deletes::write_delete_file_for_targets(store, &key, &delete_targets).await?
         };
-        let touched = unions.into_iter().map(|(s, _, _)| s).collect();
+        let touched = delete_targets.iter().map(|d| d.segment.clone()).collect();
         let data = data.into_iter().map(|m| m.file).collect();
         let mut this = self;
         let deletes = this
@@ -530,15 +540,30 @@ fn live_map(base: &[BaseManifest]) -> BTreeMap<String, Option<DeleteRef>> {
         .collect()
 }
 
-/// Live segment path → its `record_count`.
-fn record_counts(base: &[BaseManifest]) -> BTreeMap<String, u64> {
+struct LiveDataMetadata {
+    records: u64,
+    partition: iceberg::spec::Struct,
+    partition_spec_id: i32,
+}
+
+/// Live data-file metadata needed to validate and write matching position deletes.
+fn live_data_metadata(base: &[BaseManifest]) -> BTreeMap<String, LiveDataMetadata> {
     base.iter()
-        .flat_map(|m| &m.entries)
-        .filter(|e| e.data_file().content_type() == DataContentType::Data)
-        .map(|e| {
+        .flat_map(|m| {
+            m.entries
+                .iter()
+                .filter(|e| e.data_file().content_type() == DataContentType::Data)
+                .map(move |e| (e, m.file.partition_spec_id))
+        })
+        .map(|(e, partition_spec_id)| {
+            let data_file = e.data_file();
             (
-                e.data_file().file_path().to_string(),
-                e.data_file().record_count(),
+                data_file.file_path().to_string(),
+                LiveDataMetadata {
+                    records: data_file.record_count(),
+                    partition: data_file.partition().clone(),
+                    partition_spec_id,
+                },
             )
         })
         .collect()

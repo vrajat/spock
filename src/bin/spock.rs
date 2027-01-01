@@ -14,6 +14,7 @@ use spock::catalog::{IndexRef, Root};
 use spock::format::TimestampConfig;
 use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig};
 use spock::format::schema::Attr;
+use spock::format::schema::PartitionGranularity;
 use spock::format::synonyms::SynonymConfig;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
@@ -79,6 +80,9 @@ enum Command {
         /// Document timestamp field name (epoch-millisecond integer), e.g. @timestamp.
         #[arg(long)]
         timestamp_field: Option<String>,
+        /// Partition by the UTC timestamp hour or day.
+        #[arg(long, value_parser = ["hour", "day"])]
+        partition: Option<String>,
     },
     /// Load a batch file (`.jsonl`, `_bulk` NDJSON, `.gz`, or `-` for stdin).
     Load {
@@ -259,6 +263,7 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             analyzer_config,
             synonyms,
             timestamp_field,
+            partition,
         } => {
             let index = a.index()?;
             let mut analyzers = match analyzer_config {
@@ -285,7 +290,15 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 Some(field) => TimestampConfig::new(field),
                 None => TimestampConfig::none(),
             };
-            Writer::create_index_with_timestamp(&index, &analyzers, &synonyms, &timestamp).await?;
+            let partition = match partition.as_deref() {
+                Some("hour") => PartitionGranularity::Hour,
+                Some("day") => PartitionGranularity::Day,
+                _ => PartitionGranularity::None,
+            };
+            Writer::create_index_with_partitioning(
+                &index, &analyzers, &synonyms, &timestamp, partition,
+            )
+            .await?;
             print_value(json, &json!({"created": index.url()}), |_| {
                 format!("created {}", index.url())
             });
@@ -312,7 +325,7 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let value = json!({
                 "batch_id": report.batch_id, "snapshot_id": report.snapshot_id,
                 "ops": report.ops, "upserts": report.upserts, "deletes": report.deletes,
-                "replaced": report.replaced, "segment": report.segment,
+                "replaced": report.replaced, "segment": report.segment, "segments": report.segments,
                 "attempts": report.attempts, "analyzer": report.analyzer,
             });
             print_value(json, &value, |_| {

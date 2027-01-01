@@ -4,20 +4,22 @@
 //! Readers see the batch only when the root CAS succeeds; files of a failed run are orphans.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use iceberg::spec::{NestedField, PartitionSpec, PrimitiveType, Schema, Transform, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use roaring::RoaringTreemap;
+use serde::Deserialize;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
 pub use crate::failpoint::{Action, Pause};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::schema::{
-    ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION, TIMESTAMP_PROPERTY, TimestampConfig,
+    ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION, PartitionGranularity,
+    TIMESTAMP_PROPERTY, TimestampConfig,
 };
 use crate::format::segment::{self, BuildConfig};
 use crate::format::synonyms::{SYNONYMS_PROPERTY, SynonymConfig};
@@ -100,6 +102,8 @@ pub struct LoadReport {
     pub replaced: u64,
     /// URL of the new segment, if the batch upserts anything.
     pub segment: Option<String>,
+    /// URLs of all newly written segment files.
+    pub segments: Vec<String>,
     /// Commit attempts: 1 plus the rebases.
     pub attempts: u32,
     /// The index's persisted analyzer configuration.
@@ -110,6 +114,17 @@ pub struct LoadReport {
 struct Uploaded {
     file: iceberg::spec::DataFile,
     url: String,
+}
+
+#[derive(Deserialize)]
+struct SpoolRecord {
+    doc: Doc,
+    timestamp: Option<i64>,
+}
+
+struct PartitionSpools {
+    _dir: tempfile::TempDir,
+    paths: Vec<(Option<i32>, PathBuf)>,
 }
 
 /// Loads batches into one index.
@@ -167,9 +182,31 @@ impl Writer {
         synonyms: &SynonymConfig,
         timestamp: &TimestampConfig,
     ) -> Result<()> {
+        Self::create_index_with_partitioning(
+            index,
+            analyzers,
+            synonyms,
+            timestamp,
+            PartitionGranularity::None,
+        )
+        .await
+    }
+
+    pub async fn create_index_with_partitioning(
+        index: &IndexRef,
+        analyzers: &AnalyzerConfig,
+        synonyms: &SynonymConfig,
+        timestamp: &TimestampConfig,
+        granularity: PartitionGranularity,
+    ) -> Result<()> {
         analyzers.validate()?;
         synonyms.validate_against(analyzers)?;
         timestamp.validate()?;
+        if granularity != PartitionGranularity::None && !timestamp.is_set() {
+            return Err(Error::Invalid(
+                "timestamp partitioning requires a timestamp field".into(),
+            ));
+        }
         let property = analyzers.property_value()?;
         let synonyms_property = synonyms.property_value()?;
         let timestamp_property = timestamp.property_value()?;
@@ -206,6 +243,15 @@ impl Writer {
                 Ok(_) => {}
                 Err(e) => return Err(e),
             }
+            let existing_partition =
+                granularity_from_spec(table.metadata().default_partition_spec())?;
+            if existing_partition != granularity {
+                return Err(Error::Invalid(format!(
+                    "{}: Iceberg partition spec is already {:?}; partitioning is immutable",
+                    index.url(),
+                    existing_partition
+                )));
+            }
             let existing_synonyms =
                 SynonymConfig::from_property(properties.get(SYNONYMS_PROPERTY).map(String::as_str))
                     .and_then(|s| {
@@ -224,14 +270,23 @@ impl Writer {
         }
         let field =
             |id, name| NestedField::optional(id, name, Type::Primitive(PrimitiveType::String));
-        let schema = Schema::builder()
-            .with_fields(vec![
-                field(1, "id").into(),
-                field(2, "title").into(),
-                field(3, "body").into(),
-                field(4, "url").into(),
-            ])
-            .build()?;
+        let mut fields = vec![
+            field(1, "id").into(),
+            field(2, "title").into(),
+            field(3, "body").into(),
+            field(4, "url").into(),
+        ];
+        if timestamp.is_set() && granularity != PartitionGranularity::None {
+            fields.push(
+                NestedField::optional(
+                    5,
+                    timestamp.field().unwrap(),
+                    Type::Primitive(PrimitiveType::Timestamptz),
+                )
+                .into(),
+            );
+        }
+        let schema = Schema::builder().with_fields(fields).build()?;
         let mut properties = HashMap::from([
             (FORMAT_PROPERTY.to_string(), FORMAT_VERSION.to_string()),
             (ANALYZER_PROPERTY.to_string(), property),
@@ -242,10 +297,35 @@ impl Writer {
         if let Some(value) = timestamp_property {
             properties.insert(TIMESTAMP_PROPERTY.to_string(), value);
         }
+        let partition_spec = match granularity {
+            PartitionGranularity::Hour | PartitionGranularity::Day => {
+                let transform = if granularity == PartitionGranularity::Hour {
+                    Transform::Hour
+                } else {
+                    Transform::Day
+                };
+                Some(
+                    PartitionSpec::builder(schema.clone())
+                        .add_partition_field(
+                            timestamp.field().unwrap(),
+                            if timestamp.field() == Some("spock_partition") {
+                                "spock_partition_value"
+                            } else {
+                                "spock_partition"
+                            },
+                            transform,
+                        )?
+                        .build()?
+                        .into_unbound(),
+                )
+            }
+            PartitionGranularity::None => None,
+        };
         let creation = TableCreation::builder()
             .name(index.name().to_string())
             .schema(schema)
             .properties(properties)
+            .partition_spec_opt(partition_spec)
             .build();
         catalog
             .create_table(
@@ -315,11 +395,11 @@ impl Writer {
                 "heap_mib must be at least {MIN_HEAP_MIB}"
             )));
         }
-        let timestamp = self.timestamp_config().await?;
+        let (timestamp, granularity, partition_spec_id) = self.index_contracts().await?;
         let plan = Arc::new(self.plan(path, &timestamp).await?);
         self.hit(Step::Plan).await?;
 
-        let mut uploaded: Option<Uploaded> = None;
+        let mut uploaded: Vec<Uploaded> = vec![];
         let mut built = false;
         let mut analyzers: Option<AnalyzerConfig> = None;
         for attempt in 1..=self.config.max_attempts {
@@ -345,11 +425,43 @@ impl Writer {
             if !built {
                 if plan.ids(OpKind::Upsert).next().is_some() {
                     let analyzer_config = analyzers.as_ref().expect("set above").clone();
-                    let seg = self
-                        .build(path, &plan, &analyzer_config, &timestamp)
-                        .await?;
-                    self.hit(Step::Build).await?;
-                    uploaded = Some(self.upload(seg).await?);
+                    if granularity == PartitionGranularity::None {
+                        let seg = self
+                            .build_unpartitioned(path, &plan, &analyzer_config, &timestamp)
+                            .await?;
+                        self.hit(Step::Build).await?;
+                        uploaded.push(self.upload(seg, partition_spec_id, false, None).await?);
+                    } else {
+                        let spools = self
+                            .spool_partitions(path, &plan, &timestamp, granularity)
+                            .await?;
+                        let mut first_segment = true;
+                        for (partition, spool_path) in spools.paths {
+                            let config = BuildConfig {
+                                heap_mib: self.config.heap_mib,
+                                analyzers: analyzer_config.clone(),
+                                timestamp: timestamp.clone(),
+                            };
+                            let seg = tokio::task::spawn_blocking(move || {
+                                let file = std::fs::File::open(spool_path)?;
+                                let docs = BufReader::new(file).lines().map(|line| {
+                                    let line = line?;
+                                    let mut record: SpoolRecord = serde_json::from_str(&line)?;
+                                    record.doc.timestamp = record.timestamp;
+                                    Ok(record.doc)
+                                });
+                                segment::build_segment(docs, &config)
+                            })
+                            .await
+                            .map_err(join_error)??;
+                            if first_segment {
+                                self.hit(Step::Build).await?;
+                                first_segment = false;
+                            }
+                            uploaded
+                                .push(self.upload(seg, partition_spec_id, true, partition).await?);
+                        }
+                    }
                     self.hit(Step::Upload).await?;
                 }
                 built = true;
@@ -394,7 +506,8 @@ impl Writer {
                 upserts: batch.upserts,
                 deletes: batch.deletes,
                 replaced,
-                segment: uploaded.as_ref().map(|u| u.url.clone()),
+                segment: uploaded.first().map(|u| u.url.clone()),
+                segments: uploaded.iter().map(|u| u.url.clone()).collect(),
                 attempts: attempt,
                 analyzer: analyzers.clone().expect("set above"),
             });
@@ -410,10 +523,20 @@ impl Writer {
     }
 
     /// Reads and validates the index's timestamp-field contract from its metadata.
-    async fn timestamp_config(&self) -> Result<TimestampConfig> {
+    async fn index_contracts(&self) -> Result<(TimestampConfig, PartitionGranularity, i32)> {
         let (_, table) = self.catalog.head(&self.index).await?;
         let properties = table.metadata().properties();
-        TimestampConfig::from_property(properties.get(TIMESTAMP_PROPERTY).map(String::as_str))
+        let timestamp =
+            TimestampConfig::from_property(properties.get(TIMESTAMP_PROPERTY).map(String::as_str))?;
+        let spec = table.metadata().default_partition_spec();
+        let granularity = granularity_from_spec(spec)?;
+        if granularity != PartitionGranularity::None && timestamp.field().is_none() {
+            return Err(Error::Invalid(format!(
+                "{}: partitioned index has no timestamp-field contract",
+                self.index.url()
+            )));
+        }
+        Ok((timestamp, granularity, spec.spec_id()))
     }
 
     /// Pass 1: validates the whole batch and keeps each id's last op.
@@ -461,8 +584,8 @@ impl Writer {
         }
     }
 
-    /// Pass 2: the last upsert of each id, built into one segment on a blocking thread.
-    async fn build(
+    /// Legacy pass 2: build one segment directly from the batch.
+    async fn build_unpartitioned(
         &self,
         path: &Path,
         plan: &Arc<Plan>,
@@ -493,7 +616,70 @@ impl Writer {
         .map_err(join_error)?
     }
 
-    async fn upload(&self, built: segment::BuiltSegment) -> Result<Uploaded> {
+    /// Partition pass writes bounded temporary spools; caller builds each spool sequentially.
+    async fn spool_partitions(
+        &self,
+        path: &Path,
+        plan: &Arc<Plan>,
+        timestamp: &TimestampConfig,
+        granularity: PartitionGranularity,
+    ) -> Result<PartitionSpools> {
+        let (path, options, plan) = (path.to_path_buf(), self.options(), plan.clone());
+        let timestamp = timestamp.field().map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let reader =
+                BatchReader::open_with(&path, options)?.with_timestamp_field(timestamp.as_deref());
+            let spool = tempfile::TempDir::new()?;
+            let mut paths: BTreeMap<Option<i32>, PathBuf> = BTreeMap::new();
+            for entry in reader {
+                let Entry { line, op } = entry?;
+                let Op::Upsert(doc) = op else { continue };
+                if !plan.is_last(&doc.id, line) {
+                    continue;
+                }
+                let partition = if let Some(ms) = doc.timestamp {
+                    let value = match granularity {
+                        PartitionGranularity::Hour => ms.div_euclid(3_600_000),
+                        PartitionGranularity::Day => ms.div_euclid(86_400_000),
+                        PartitionGranularity::None => unreachable!(),
+                    };
+                    Some(i32::try_from(value).map_err(|_| {
+                        Error::Invalid(format!(
+                            "timestamp {ms} is outside the Iceberg partition range"
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                if !paths.contains_key(&partition) {
+                    let path = spool.path().join(format!("{}.jsonl", paths.len()));
+                    paths.insert(partition, path);
+                }
+                let path = paths.get(&partition).expect("inserted above");
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                let value = serde_json::json!({"doc":&doc, "timestamp":doc.timestamp});
+                serde_json::to_writer(&mut file, &value)?;
+                file.write_all(b"\n")?;
+            }
+            Ok(PartitionSpools {
+                _dir: spool,
+                paths: paths.into_iter().collect(),
+            })
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    async fn upload(
+        &self,
+        built: segment::BuiltSegment,
+        partition_spec_id: i32,
+        partitioned: bool,
+        partition: Option<i32>,
+    ) -> Result<Uploaded> {
         let store = self.index.store();
         let key = format!(
             "{}data/{}.seg.puffin",
@@ -506,7 +692,12 @@ impl Writer {
             .map_err(join_error)?;
         let url = store.url_of(&key);
         Ok(Uploaded {
-            file: file.data_file(&url)?,
+            file: file.data_file_with_partition_value(
+                &url,
+                partition_spec_id,
+                partitioned,
+                partition,
+            )?,
             url,
         })
     }
@@ -517,6 +708,20 @@ impl Writer {
             Some(fp) => fp.hit(step).await,
             None => Ok(()),
         }
+    }
+}
+
+fn granularity_from_spec(spec: &iceberg::spec::PartitionSpec) -> Result<PartitionGranularity> {
+    match spec.fields() {
+        [] => Ok(PartitionGranularity::None),
+        [field] if field.source_id == 5 => match field.transform {
+            Transform::Hour => Ok(PartitionGranularity::Hour),
+            Transform::Day => Ok(PartitionGranularity::Day),
+            _ => Err(Error::Invalid(
+                "unsupported Iceberg partition transform".into(),
+            )),
+        },
+        _ => Err(Error::Invalid("unsupported Iceberg partition spec".into())),
     }
 }
 

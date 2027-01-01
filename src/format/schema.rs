@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use tantivy::schema::{
     DateOptions, DateTimePrecision, Field, FieldType, IndexRecordOption, JsonObjectOptions,
     OwnedValue, STORED, Schema, TextFieldIndexing, TextOptions,
@@ -20,6 +20,15 @@ pub const ANALYZER: &str = "spock_default";
 pub const ANALYZER_PROPERTY: &str = "spock.analyzer";
 /// Table property that names the optional document timestamp field.
 pub const TIMESTAMP_PROPERTY: &str = "spock.timestamp-field";
+/// Optional timestamp partition transform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartitionGranularity {
+    #[default]
+    None,
+    Hour,
+    Day,
+}
+
 /// Longest timestamp field name, in bytes.
 pub const MAX_TIMESTAMP_FIELD_BYTES: usize = 64;
 /// Greatest epoch-millisecond value whose nanosecond product fits in `i64` and therefore in a
@@ -130,7 +139,7 @@ impl TimestampConfig {
 }
 
 /// A flat attribute value: string, number or bool (FR2).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Attr {
     Str(String),
@@ -139,14 +148,14 @@ pub enum Attr {
 }
 
 /// A document (FR2). `_source` stores it as JSON.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Doc {
     pub id: String,
     pub title: String,
     pub body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, Attr>,
     /// Epoch milliseconds for the index's configured timestamp field, if present.
     #[serde(skip)]
