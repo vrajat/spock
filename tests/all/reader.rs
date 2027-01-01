@@ -484,31 +484,95 @@ async fn the_directory_is_read_only() {
     assert!(matches!(err, Err(Error::Invalid(_))));
 }
 
-/// A `view_at` that opens segments no view holds yet must not panic when `refresh` prunes
-/// the shared maps at the same time.
+/// A historical open pins cached objects while refresh replaces the current view and prunes.
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn view_at_survives_concurrent_refresh() {
-    let f = Fixture::build(&[50, 40], None).await;
-    let reader = Arc::new(open(&f).await);
-    let mut snapshots = f.snapshots.clone();
-    for i in 0..50usize {
-        let extra = write_segment(&f.index, (0..5).map(|j| doc("race", i * 5 + j)).collect()).await;
-        let b = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
-        let table = b
-            .append(vec![extra.file.clone()], &batch(100 + i as u64))
-            .await
-            .unwrap();
-        let id = table.metadata().current_snapshot().unwrap().snapshot_id();
-        let (viewed, refreshed) = tokio::join!(reader.view_at(id), reader.refresh(),);
-        viewed.unwrap();
-        refreshed.unwrap();
-        // An older snapshot, whose segments the refresh may just have dropped.
-        let old = snapshots[i % snapshots.len()];
-        let (viewed, refreshed) = tokio::join!(reader.view_at(old), reader.refresh());
-        viewed.unwrap();
-        refreshed.unwrap();
-        snapshots.push(id);
+    use std::time::Duration;
+
+    use spock::failpoint::{Failpoint, Pause};
+    use spock::reader::ViewOpenStep;
+
+    let f = Fixture::build(&[4], Some(2)).await;
+    let pause = Pause::new();
+    let reader = Reader::open(
+        &f.index,
+        ReaderConfig {
+            view_open_failpoint: Some(Failpoint::pause(ViewOpenStep::AfterPinning, pause.clone())),
+            ..ReaderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // The historical view must reuse the cached segment and delete, and fetch the new segment.
+    let extra = write_segment(&f.index, vec![doc("extra", 0)]).await;
+    let builder = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
+    let old = builder
+        .append(vec![extra.file], &batch(3))
+        .await
+        .unwrap()
+        .metadata()
+        .current_snapshot()
+        .unwrap()
+        .snapshot_id();
+    let expected: HashSet<_> = f
+        .live_docs()
+        .into_iter()
+        .chain(&extra.docs)
+        .map(|doc| doc.id.clone())
+        .collect();
+    let merged = write_segment(
+        &f.index,
+        f.live_docs()
+            .into_iter()
+            .chain(&extra.docs)
+            .cloned()
+            .collect(),
+    )
+    .await;
+    let builder = SnapshotBuilder::new(&f.catalog, &f.index).await.unwrap();
+    let live = builder.live().await.unwrap();
+    let new = builder
+        .replace(&live, merged.file)
+        .await
+        .unwrap()
+        .metadata()
+        .current_snapshot()
+        .unwrap()
+        .snapshot_id();
+
+    let historical = reader.view_at(old);
+    tokio::pin!(historical);
+    let timeout = Duration::from_secs(30);
+    tokio::select! {
+        reached = tokio::time::timeout(timeout, pause.reached()) => {
+            reached.expect("historical open did not reach the pause");
+        }
+        _ = &mut historical => panic!("historical open finished before the pause"),
     }
+
+    // The new head references neither historical segment nor the old delete file.
+    assert!(
+        tokio::time::timeout(timeout, reader.refresh())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(reader.view().snapshot_id(), Some(new));
+    assert_eq!(reader.view().segment_count(), 1);
+    pause.resume();
+
+    let historical = tokio::time::timeout(timeout, historical)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(historical.snapshot_id(), Some(old));
+    assert_eq!(historical.segment_count(), 2);
+    assert_eq!(historical.num_docs() as usize, expected.len());
+    let result = historical.search(&SearchRequest::default()).await.unwrap();
+    let ids: HashSet<_> = result.hits.into_iter().map(|hit| hit.id).collect();
+    assert_eq!(ids, expected);
 }
 
 /// A correctness smoke on a small fixture, not a check that block-max WAND prunes.

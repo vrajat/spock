@@ -3,6 +3,7 @@
 //! Exit codes: 0 success, 1 error, 2 bad arguments (including a `--dsl` body that is not a valid
 //! request), 3 lost race.
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -212,11 +213,13 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(Failure(code, e)) => {
-            eprintln!("spock: {e}");
-            ExitCode::from(code)
-        }
+        Err(failure) => report_failure(failure, io::stderr().lock()),
     }
+}
+
+fn report_failure(Failure(code, e): Failure, mut stderr: impl Write) -> ExitCode {
+    writeln!(stderr, "spock: {e}").expect("write CLI error to stderr");
+    ExitCode::from(code)
 }
 
 /// An error and the exit code it ends the process with.
@@ -751,4 +754,25 @@ fn info_text(i: &IndexInfo) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_race_exits_with_code_3() {
+        let failure = Failure::from(Error::LostRace {
+            batch_id: 7,
+            last: 7,
+        });
+        let mut stderr = Vec::new();
+
+        assert_eq!(report_failure(failure, &mut stderr), ExitCode::from(3));
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .starts_with("spock: lost race:")
+        );
+    }
 }

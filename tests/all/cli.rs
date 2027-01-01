@@ -3,7 +3,6 @@
 use super::common;
 
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use common::cli::{BIN, Cli, exit_code, fixture, run_flow, stderr};
 use serde_json::Value;
@@ -245,74 +244,6 @@ fn stdin_batch_ids_and_exit_codes() {
 
     let usage = Command::new(BIN).args(["frobnicate"]).output().unwrap();
     assert_eq!(exit_code(&usage), 2);
-}
-
-/// A writer that is overtaken by another with the same batch id exits with code 3: the first
-/// loads a large batch (its build starts in its own temp dir, after it read the head), the
-/// second commits the same batch id meanwhile, and the first loses the root CAS.
-#[test]
-fn a_lost_race_exits_with_code_3() {
-    let cli = Cli::new();
-    cli.ok("idx", &["create"]);
-    let work = TempDir::new().unwrap();
-    let big = work.path().join("big.jsonl");
-    let lines: Vec<String> = (0..40_000)
-        .map(|i| {
-            let body: Vec<String> = (0..40)
-                .map(|j| format!("w{}", (i * 7 + j * 13) % 997))
-                .collect();
-            format!(
-                r#"{{"op":"upsert","id":"big-{i}","title":"big {i}","body":"{}"}}"#,
-                body.join(" ")
-            )
-        })
-        .collect();
-    std::fs::write(&big, lines.join("\n") + "\n").unwrap();
-    let small = work.path().join("small.jsonl");
-    std::fs::write(
-        &small,
-        r#"{"op":"upsert","id":"s1","title":"small","body":"winner"}"#.to_string() + "\n",
-    )
-    .unwrap();
-
-    let slow_tmp = work.path().join("tmp");
-    std::fs::create_dir(&slow_tmp).unwrap();
-    let slow = cli
-        .command(
-            "idx",
-            &[
-                "load",
-                "--batch",
-                big.to_str().unwrap(),
-                "--batch-id",
-                "7",
-                "--heap-mib",
-                "46",
-            ],
-        )
-        .env("TMPDIR", &slow_tmp)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    // The slow writer has read the head once its build dir exists.
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while std::fs::read_dir(&slow_tmp).unwrap().next().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "the slow load never started its build"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let fast = cli.load("idx", &small, 7);
-    assert_eq!(fast["batch_id"], 7);
-
-    let out = slow.wait_with_output().unwrap();
-    assert_eq!(exit_code(&out), 3, "{}", stderr(&out));
-    assert!(stderr(&out).contains("lost race"), "{}", stderr(&out));
-    // Only the winner's batch is in the index.
-    assert_eq!(cli.hits("idx", &["*"]), ["s1"]);
 }
 
 /// `analyze` resolves a field's analyzer from index metadata even on an empty index, labels

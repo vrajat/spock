@@ -35,6 +35,14 @@ use crate::storage::{Counters, Counts};
 use crate::table::snapshot::{LiveSegment, live_segments_at_counted};
 use crate::{Error, Result};
 
+/// A step of a historical view open where a failpoint can act.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOpenStep {
+    /// Cached segments and deletes are pinned. Missing objects have yet to be fetched.
+    AfterPinning,
+}
+
 /// Reader settings.
 #[derive(Clone, Debug)]
 pub struct ReaderConfig {
@@ -47,6 +55,9 @@ pub struct ReaderConfig {
     pub cache: CacheConfig,
     /// Seconds between root checks when following.
     pub reload_secs: u64,
+    /// One-shot test hook for an explicit historical snapshot open.
+    #[cfg(debug_assertions)]
+    pub view_open_failpoint: Option<crate::failpoint::Failpoint<ViewOpenStep>>,
 }
 
 impl Default for ReaderConfig {
@@ -55,6 +66,8 @@ impl Default for ReaderConfig {
             first_read: DEFAULT_FIRST_READ,
             cache: CacheConfig::default(),
             reload_secs: 10,
+            #[cfg(debug_assertions)]
+            view_open_failpoint: None,
         }
     }
 }
@@ -429,6 +442,8 @@ impl Shared {
                 )));
             }
         }
+        #[cfg(debug_assertions)]
+        let historical = snapshot.is_some();
         let snapshot = match snapshot {
             Some(id) => Some(
                 md.snapshot_by_id(id)
@@ -488,6 +503,11 @@ impl Shared {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        if historical && let Some(failpoint) = &self.config.view_open_failpoint {
+            failpoint.hit(ViewOpenStep::AfterPinning).await?;
+        }
+
         let suffixes = try_join_all(new_segments.iter().map(|s| self.open_segment(s)));
         let fetch = async {
             futures::try_join!(
