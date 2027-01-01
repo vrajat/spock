@@ -12,6 +12,7 @@ use tantivy::indexer::NoMergePolicy;
 use tokio::io::AsyncWriteExt;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
+use crate::failpoint::Failpoint;
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::deletes;
 use crate::format::schema::{
@@ -24,8 +25,19 @@ use crate::index::directory::DELETE_OPSTAMP;
 use crate::maintainer::tokens;
 use crate::table::settle::settle;
 use crate::table::snapshot::{DeleteRef, LiveSegment, SnapshotBuilder};
-use crate::writer::{Failpoint, Step};
 use crate::{Error, Result};
+
+/// A step of a merge, where a [`MergeFailpoint`] can act.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeStep {
+    /// After the segment is uploaded and before the Replace commit.
+    MergeBeforeCommit,
+    /// After a successful Replace commit, as if the response was lost.
+    MergeAfterCommit,
+}
+
+/// Failpoint configured for a merge step.
+pub type MergeFailpoint = Failpoint<MergeStep>;
 
 /// Merge settings.
 #[derive(Clone, Debug)]
@@ -42,7 +54,7 @@ pub struct MergeConfig {
     /// Where segments are downloaded and merged; the system temp dir if `None`.
     pub temp_dir: Option<PathBuf>,
     /// Test hook.
-    pub failpoint: Option<Failpoint>,
+    pub failpoint: Option<MergeFailpoint>,
 }
 
 impl Default for MergeConfig {
@@ -154,7 +166,7 @@ impl Merger {
                 .map_err(join_error)?;
             let url = store.url_of(&key);
             let data_file = file.data_file(&url)?;
-            self.hit(Step::MergeBeforeCommit).await?;
+            self.hit(MergeStep::MergeBeforeCommit).await?;
             match self.commit(builder, &picked.map, Some(&data_file)).await {
                 Ok(snapshot_id) => {
                     return Ok(MergeReport {
@@ -194,7 +206,7 @@ impl Merger {
                 None => builder.reclaim(map).await,
             };
             let result = match result {
-                Ok(_) => self.hit(Step::MergeAfterCommit).await,
+                Ok(_) => self.hit(MergeStep::MergeAfterCommit).await,
                 Err(e) => Err(e),
             };
             match result {
@@ -215,7 +227,7 @@ impl Merger {
     }
 
     /// Acts on the failpoint if it is set for `step` and has not fired.
-    async fn hit(&self, step: Step) -> Result<()> {
+    async fn hit(&self, step: MergeStep) -> Result<()> {
         match &self.config.failpoint {
             Some(fp) => fp.hit(step).await,
             None => Ok(()),

@@ -16,6 +16,7 @@ use spock::Error;
 use spock::catalog::{IndexRef, Root, SpockCatalog};
 use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::{TIMESTAMP_PROPERTY, TimestampConfig};
+use spock::maintainer::merge::{MergeFailpoint, MergeStep};
 use spock::maintainer::{MergeConfig, Merger};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
@@ -279,7 +280,10 @@ async fn merge_paused_during(
     let merger = Merger::new(
         index,
         MergeConfig {
-            failpoint: Some(Failpoint::pause(Step::MergeBeforeCommit, pause.clone())),
+            failpoint: Some(MergeFailpoint::pause(
+                MergeStep::MergeBeforeCommit,
+                pause.clone(),
+            )),
             ..merge_config()
         },
     );
@@ -398,7 +402,7 @@ async fn a_lost_commit_response_is_settled_as_committed() {
     let report = Merger::new(
         &index,
         MergeConfig {
-            failpoint: Some(Failpoint::fail(Step::MergeAfterCommit)),
+            failpoint: Some(MergeFailpoint::fail(MergeStep::MergeAfterCommit)),
             ..merge_config()
         },
     )

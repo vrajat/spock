@@ -3,6 +3,7 @@
 #[cfg(feature = "bench")]
 pub mod bench;
 pub mod catalog;
+pub mod failpoint;
 pub mod format;
 pub mod index;
 pub mod ingest;

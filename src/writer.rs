@@ -7,15 +7,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
 use roaring::RoaringTreemap;
-use tokio::sync::Notify;
 
 use crate::catalog::{IndexRef, Root, SpockCatalog};
+pub use crate::failpoint::{Action, Pause};
 use crate::format::analysis::AnalyzerConfig;
 use crate::format::schema::{
     ANALYZER_PROPERTY, Doc, FORMAT_PROPERTY, FORMAT_VERSION, TIMESTAMP_PROPERTY, TimestampConfig,
@@ -49,86 +48,9 @@ pub enum Step {
     BeforeCommit,
     /// After a successful commit, as if the response was lost: the error is unclear.
     AfterCommit,
-    /// A merge, after its segment is uploaded and right before its Replace commit.
-    MergeBeforeCommit,
-    /// After a merge's successful commit, as if the response was lost: the error is unclear.
-    MergeAfterCommit,
 }
-
-/// What a [`Failpoint`] does when its step is reached.
-#[derive(Clone, Debug)]
-pub enum Action {
-    /// Return an I/O error.
-    Fail,
-    /// Signal [`Pause::reached`], then wait for [`Pause::resume`].
-    Pause(Arc<Pause>),
-}
-
-/// A rendezvous for a paused writer: the test waits for `reached`, then calls `resume`.
-#[derive(Debug, Default)]
-pub struct Pause {
-    reached: Notify,
-    resume: Notify,
-}
-
-impl Pause {
-    pub fn new() -> Arc<Pause> {
-        Arc::default()
-    }
-
-    /// Waits until the writer is paused.
-    pub async fn reached(&self) {
-        self.reached.notified().await;
-    }
-
-    /// Lets the paused writer go on.
-    pub fn resume(&self) {
-        self.resume.notify_one();
-    }
-}
-
-/// A test hook: acts once, the first time its step is reached.
-#[derive(Clone, Debug)]
-pub struct Failpoint {
-    step: Step,
-    action: Action,
-    fired: Arc<AtomicBool>,
-}
-
-impl Failpoint {
-    pub fn fail(step: Step) -> Failpoint {
-        Failpoint::new(step, Action::Fail)
-    }
-
-    pub fn pause(step: Step, pause: Arc<Pause>) -> Failpoint {
-        Failpoint::new(step, Action::Pause(pause))
-    }
-
-    fn new(step: Step, action: Action) -> Failpoint {
-        Failpoint {
-            step,
-            action,
-            fired: Arc::default(),
-        }
-    }
-
-    /// Acts if this failpoint is set for `step` and has not fired.
-    pub(crate) async fn hit(&self, step: Step) -> Result<()> {
-        if self.step != step || self.fired.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
-        match &self.action {
-            Action::Fail => Err(Error::Io(std::io::Error::other(format!(
-                "injected failure at {step:?}"
-            )))),
-            Action::Pause(p) => {
-                p.reached.notify_one();
-                p.resume.notified().await;
-                Ok(())
-            }
-        }
-    }
-}
+/// Failpoint configured for a writer step.
+pub type Failpoint = crate::failpoint::Failpoint<Step>;
 
 /// Writer settings.
 #[derive(Clone, Debug)]
