@@ -14,9 +14,9 @@ use iceberg::{
     TableCreation, TableIdent,
 };
 
+use crate::catalog::iceberg_io;
 use crate::catalog::namespace::{IndexRef, Root};
 use crate::catalog::root::Head;
-use crate::storage::iceberg_io;
 use crate::{Error, Result};
 
 /// iceberg `Catalog` over one spock root. Commits are a new metadata file plus a root CAS.

@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use spock::catalog::iceberg_io;
 use spock::format::analysis::AnalyzerConfig;
 use spock::format::schema::{self, Attr, Doc, SpockSchema, TimestampConfig};
 use spock::format::segment::{
     self, BuildConfig, BuiltSegment, DEFAULT_FIRST_READ, FILE_BLOB, HOTCACHE_BLOB, MERGE_FANIN,
     META_BLOB, SegmentHead, SegmentMeta,
 };
-use spock::storage::{Kind, Store, iceberg_io};
+use spock::storage::{Kind, Store};
 use tantivy::collector::Count;
 use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
 use tantivy::directory::{

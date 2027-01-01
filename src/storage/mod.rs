@@ -1,6 +1,5 @@
-//! Object storage: the counted store, the local root CAS and iceberg's file IO over the store.
+//! Object storage: the counted store and local root CAS.
 
-pub mod iceberg_io;
 pub mod local_cas;
 pub mod store;
 
