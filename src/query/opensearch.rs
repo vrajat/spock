@@ -483,6 +483,48 @@ impl Default for Request {
     }
 }
 
+impl Request {
+    /// Returns a safe timestamp pruning interval for the narrow corpus-independent query
+    /// shape: one timestamp sort key and only timestamp ranges under mandatory clauses.
+    /// Any scoring, disjunction, exclusion, or alternate sort shape falls back to a full view.
+    pub(crate) fn timestamp_pruning_bounds(&self, timestamp_field: &str) -> Option<(i64, i64)> {
+        let [sort] = self.sort.as_deref()? else {
+            return None;
+        };
+        if sort.field != timestamp_field || sort.unmapped_type.is_some() {
+            return None;
+        }
+        if !only_mandatory_timestamp_ranges(&self.query, timestamp_field) {
+            return None;
+        }
+        let (mut lower, mut upper) = (None, None);
+        collect_timestamp_range_bounds(&self.query, timestamp_field, &mut lower, &mut upper);
+        Some((lower?, upper?))
+    }
+}
+
+fn only_mandatory_timestamp_ranges(clause: &Clause, configured: &str) -> bool {
+    match clause {
+        Clause::MatchAll => true,
+        Clause::Range {
+            field: RangeField::Timestamp(name),
+            ..
+        } => name == configured,
+        Clause::Bool(b) => {
+            b.should.is_empty()
+                && b.must_not.is_empty()
+                && b.minimum_should_match.is_none()
+                && b.boost.is_none()
+                && b.must
+                    .iter()
+                    .chain(&b.filter)
+                    .all(|c| only_mandatory_timestamp_ranges(c, configured))
+                && (!b.must.is_empty() || !b.filter.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// The HTTP `_search`/`_msearch` request representation: the public [`Request`] plus an
 /// optional parsed `terms` aggregation, which is accepted only on the HTTP routes. The
 /// public [`Request::parse`] keeps its pre-terms behavior.

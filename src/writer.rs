@@ -395,7 +395,8 @@ impl Writer {
                 "heap_mib must be at least {MIN_HEAP_MIB}"
             )));
         }
-        let (timestamp, granularity, partition_spec_id) = self.index_contracts().await?;
+        let (timestamp, granularity, partition_spec_id, timestamp_metrics) =
+            self.index_contracts().await?;
         let plan = Arc::new(self.plan(path, &timestamp).await?);
         self.hit(Step::Plan).await?;
 
@@ -430,7 +431,10 @@ impl Writer {
                             .build_unpartitioned(path, &plan, &analyzer_config, &timestamp)
                             .await?;
                         self.hit(Step::Build).await?;
-                        uploaded.push(self.upload(seg, partition_spec_id, false, None).await?);
+                        uploaded.push(
+                            self.upload(seg, partition_spec_id, false, None, timestamp_metrics)
+                                .await?,
+                        );
                     } else {
                         let spools = self
                             .spool_partitions(path, &plan, &timestamp, granularity)
@@ -458,8 +462,16 @@ impl Writer {
                                 self.hit(Step::Build).await?;
                                 first_segment = false;
                             }
-                            uploaded
-                                .push(self.upload(seg, partition_spec_id, true, partition).await?);
+                            uploaded.push(
+                                self.upload(
+                                    seg,
+                                    partition_spec_id,
+                                    true,
+                                    partition,
+                                    timestamp_metrics,
+                                )
+                                .await?,
+                            );
                         }
                     }
                     self.hit(Step::Upload).await?;
@@ -523,7 +535,7 @@ impl Writer {
     }
 
     /// Reads and validates the index's timestamp-field contract from its metadata.
-    async fn index_contracts(&self) -> Result<(TimestampConfig, PartitionGranularity, i32)> {
+    async fn index_contracts(&self) -> Result<(TimestampConfig, PartitionGranularity, i32, bool)> {
         let (_, table) = self.catalog.head(&self.index).await?;
         let properties = table.metadata().properties();
         let timestamp =
@@ -536,7 +548,9 @@ impl Writer {
                 self.index.url()
             )));
         }
-        Ok((timestamp, granularity, spec.spec_id()))
+        let timestamp_metrics =
+            segment::timestamp_metrics_enabled(table.metadata().current_schema(), &timestamp);
+        Ok((timestamp, granularity, spec.spec_id(), timestamp_metrics))
     }
 
     /// Pass 1: validates the whole batch and keeps each id's last op.
@@ -679,6 +693,7 @@ impl Writer {
         partition_spec_id: i32,
         partitioned: bool,
         partition: Option<i32>,
+        timestamp_metrics: bool,
     ) -> Result<Uploaded> {
         let store = self.index.store();
         let key = format!(
@@ -687,16 +702,18 @@ impl Writer {
             uuid::Uuid::new_v4()
         );
         let file = segment::write_segment(store, &key, &built).await?;
+        let timestamp_bounds = built.timestamp_bounds;
         tokio::task::spawn_blocking(move || drop(built))
             .await
             .map_err(join_error)?;
         let url = store.url_of(&key);
         Ok(Uploaded {
-            file: file.data_file_with_partition_value(
+            file: file.data_file_with_partition_value_and_bounds(
                 &url,
                 partition_spec_id,
                 partitioned,
                 partition,
+                timestamp_bounds.filter(|_| timestamp_metrics),
             )?,
             url,
         })

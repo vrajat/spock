@@ -847,6 +847,45 @@ async fn partitioned_day_and_hour_metadata_route_null_and_timed_documents() {
             PartitionGranularity::None => unreachable!(),
         };
         assert_eq!(values, expected_values, "{granularity:?} partition values");
+        for data_file in &files {
+            if data_file.partition().fields()[0].is_none() {
+                assert!(
+                    !data_file.lower_bounds().contains_key(&5),
+                    "untimed {granularity:?} file must omit the timestamp lower bound"
+                );
+                assert!(
+                    !data_file.upper_bounds().contains_key(&5),
+                    "untimed {granularity:?} file must omit the timestamp upper bound"
+                );
+                continue;
+            }
+
+            let (expected_lower, expected_upper) = match granularity {
+                PartitionGranularity::Day => (1_797_768_600_000_000i64, 1_797_772_200_000_000i64),
+                PartitionGranularity::Hour => {
+                    match data_file.partition().fields()[0].as_ref().unwrap() {
+                        iceberg::spec::Literal::Primitive(
+                            iceberg::spec::PrimitiveLiteral::Int(499_380),
+                        ) => (1_797_768_600_000_000i64, 1_797_768_600_000_000i64),
+                        iceberg::spec::Literal::Primitive(
+                            iceberg::spec::PrimitiveLiteral::Int(499_381),
+                        ) => (1_797_772_200_000_000i64, 1_797_772_200_000_000i64),
+                        other => panic!("unexpected hour partition literal: {other:?}"),
+                    }
+                }
+                PartitionGranularity::None => unreachable!(),
+            };
+            assert_eq!(
+                data_file.lower_bounds().get(&5),
+                Some(&iceberg::spec::Datum::timestamptz_micros(expected_lower)),
+                "{granularity:?} timestamp lower bound for source field 5"
+            );
+            assert_eq!(
+                data_file.upper_bounds().get(&5),
+                Some(&iceberg::spec::Datum::timestamptz_micros(expected_upper)),
+                "{granularity:?} timestamp upper bound for source field 5"
+            );
+        }
         assert_eq!(state(&index).await.len(), 3);
     }
 }

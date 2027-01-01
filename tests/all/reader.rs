@@ -12,17 +12,82 @@ use common::{
 };
 use iceberg::ErrorKind;
 use spock::Error;
+use spock::catalog::Root;
 use spock::format::analysis::AnalyzerConfig;
-use spock::format::schema::{Attr, Doc, TIMESTAMP_PROPERTY, TimestampConfig};
+use spock::format::schema::{Attr, Doc, PartitionGranularity, TIMESTAMP_PROPERTY, TimestampConfig};
 use spock::query::search::{Filter, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
 use spock::table::snapshot::SnapshotBuilder;
+use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
 
 async fn open(f: &Fixture) -> Reader {
     Reader::open(&f.index, ReaderConfig::default())
         .await
         .unwrap()
+}
+
+/// The selective open returns the same timestamp-filtered result after cold segments are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_pruning_skips_same_day_and_other_day_segments() {
+    let dir = TempDir::new().unwrap();
+    let root = Root::open(&format!("file://{}", dir.path().display())).unwrap();
+    let index = root.namespace("ns").unwrap().index("idx").unwrap();
+    Writer::create_index_with_partitioning(
+        &index,
+        &AnalyzerConfig::legacy(),
+        &Default::default(),
+        &TimestampConfig::new("@timestamp"),
+        PartitionGranularity::Day,
+    )
+    .await
+    .unwrap();
+
+    let mut segment_paths = Vec::new();
+    for (batch_id, timestamp) in [1_000i64, 3_000, 86_401_000].into_iter().enumerate() {
+        let path = dir.path().join(format!("batch-{batch_id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!("{{\"op\":\"upsert\",\"id\":\"doc-{batch_id}\",\"title\":\"day test\",\"body\":\"day test\",\"@timestamp\":{timestamp}}}\n"),
+        )
+        .unwrap();
+        let report = Writer::new(&index, WriterConfig::default())
+            .load(&path, batch_id as u64 + 1)
+            .await
+            .unwrap();
+        segment_paths.extend(report.segments);
+    }
+
+    let req = spock::query::opensearch::Request::parse(&serde_json::json!({
+        "query": {"range": {"@timestamp": {"gte": 1000, "lte": 1000}}},
+        "sort": [{"@timestamp": {"order": "asc"}}],
+        "size": 10
+    }))
+    .unwrap();
+    let baseline_reader = Reader::open(&index, ReaderConfig::default()).await.unwrap();
+    let baseline = baseline_reader.search_dsl(&req).await.unwrap();
+    drop(baseline_reader);
+    assert_eq!(baseline.hits.total.value, 1);
+    assert_eq!(baseline.hits.hits[0].id, "doc-0");
+
+    assert_eq!(segment_paths.len(), 3);
+    for url in segment_paths.into_iter().skip(1) {
+        let path = url.strip_prefix("file://").expect("local segment URL");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    let pruned = Reader::search_dsl_at(&index, ReaderConfig::default(), None, &req)
+        .await
+        .unwrap();
+    let mut baseline = serde_json::to_value(baseline).unwrap();
+    let mut pruned = serde_json::to_value(pruned).unwrap();
+    if let Some(object) = baseline.as_object_mut() {
+        object.remove("took");
+    }
+    if let Some(object) = pruned.as_object_mut() {
+        object.remove("took");
+    }
+    assert_eq!(pruned, baseline);
 }
 
 /// Done when: 3 segments give the same top 10 and scores as one in-memory Tantivy index over

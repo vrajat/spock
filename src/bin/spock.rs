@@ -362,15 +362,10 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                     std::fs::read(&file)?
                 };
                 let req = DslRequest::from_slice(&body).map_err(bad_dsl)?;
-                let reader = Reader::open(&a.index()?, ReaderConfig::default()).await?;
-                let view = match snapshot {
-                    Some(id) => reader.view_at(id).await?,
-                    None => reader.view(),
-                };
-                let response = view
-                    .search_dsl(&req)
-                    .await
-                    .map_err(|e| Error::Invalid(e.to_string()))?;
+                let response =
+                    Reader::search_dsl_at(&a.index()?, ReaderConfig::default(), snapshot, &req)
+                        .await
+                        .map_err(|e| Error::Invalid(e.to_string()))?;
                 println!("{}", serde_json::to_string(&response)?);
                 return Ok(());
             }

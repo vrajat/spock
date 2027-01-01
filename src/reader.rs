@@ -3,7 +3,7 @@
 //! A [`View`] is immutable: opening one takes five rounds, querying reads no metadata. A
 //! [`Reader`] swaps its current view with `ArcSwap`; a request in flight keeps its view.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ use crate::query::get;
 use crate::query::opensearch::{self, OsError, Request, Response};
 use crate::query::search::{Hit, SearchRequest, SearchResult, SearchTimings, SnapshotSearcher};
 use crate::storage::{Counters, Counts};
-use crate::table::snapshot::{LiveSegment, live_segments_at_counted};
+use crate::table::snapshot::{LiveSegment, live_segments_at_counted, timestamp_candidate_paths};
 use crate::{Error, Result};
 
 /// A step of a historical view open where a failpoint can act.
@@ -244,6 +244,61 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Opens the requested snapshot and runs an OpenSearch query without first opening the
+    /// complete snapshot. Timestamp-only mandatory range queries with one timestamp sort use
+    /// Iceberg metrics to restrict the segment suffixes opened; other requests use the full
+    /// snapshot so scoring and response behavior stay unchanged.
+    pub async fn search_dsl_at(
+        index: &IndexRef,
+        config: ReaderConfig,
+        snapshot: Option<i64>,
+        req: &Request,
+    ) -> std::result::Result<Response, OsError> {
+        let foyer = config.cache.open().await.map_err(Error::from)?;
+        let catalog =
+            SpockCatalog::for_reader(Root::from_store(index.store().clone()), foyer.clone());
+        let shared = Shared {
+            catalog,
+            index: index.clone(),
+            config,
+            foyer: foyer.clone(),
+            cache: BlockCache::new(foyer),
+            segments: Mutex::default(),
+            deletes: Mutex::default(),
+        };
+        let table = shared.head().await?;
+        let candidate_paths = if let Some(field) = TimestampConfig::from_property(
+            table
+                .metadata()
+                .properties()
+                .get(TIMESTAMP_PROPERTY)
+                .map(String::as_str),
+        )?
+        .field()
+        {
+            if let Some((lower, upper)) = req.timestamp_pruning_bounds(field) {
+                let pinned = match snapshot {
+                    Some(id) => table.metadata().snapshot_by_id(id),
+                    None => table.metadata().current_snapshot(),
+                };
+                if let Some(pinned) = pinned {
+                    timestamp_candidate_paths(&table, pinned, field, Some(lower), Some(upper))
+                        .await?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let view = shared
+            .open(&table, snapshot, candidate_paths.as_ref())
+            .await?;
+        view.search_dsl(req).await
+    }
+
     /// Opens a reader whose current view is the head of `index`.
     pub async fn open(index: &IndexRef, config: ReaderConfig) -> Result<Reader> {
         let foyer = config.cache.open().await?;
@@ -290,7 +345,7 @@ impl Reader {
     /// A view of the snapshot `id`, which later commits do not change.
     pub async fn view_at(&self, id: i64) -> Result<Arc<View>> {
         let table = self.shared.head().await?;
-        Ok(Arc::new(self.shared.open(&table, Some(id)).await?))
+        Ok(Arc::new(self.shared.open(&table, Some(id), None).await?))
     }
 
     /// Searches the current view.
@@ -343,7 +398,7 @@ impl Reader {
         let table = counters
             .count_rounds(1, s.catalog.table_at(&s.index, &head))
             .await?;
-        let view = Arc::new(s.open(&table, None).await?);
+        let view = Arc::new(s.open(&table, None, None).await?);
         self.current.store(view);
         s.prune();
         Ok(true)
@@ -399,11 +454,16 @@ impl Shared {
 
     async fn open_head(&self) -> Result<View> {
         let table = self.head().await?;
-        self.open(&table, None).await
+        self.open(&table, None, None).await
     }
 
     /// Opens the view of `snapshot` (the current one if `None`) of `table`: rounds 3 to 5.
-    async fn open(&self, table: &Table, snapshot: Option<i64>) -> Result<View> {
+    async fn open(
+        &self,
+        table: &Table,
+        snapshot: Option<i64>,
+        candidate_paths: Option<&BTreeSet<String>>,
+    ) -> Result<View> {
         let md = table.metadata();
         let location = table.metadata_location().unwrap_or_default().to_string();
         let analyzers = AnalyzerConfig::from_property(
@@ -465,7 +525,10 @@ impl Shared {
 
         // Rounds 3 and 4: the manifest list, then the manifests.
         let counters = self.index.store().counters();
-        let live = live_segments_at_counted(table, snapshot, Some(counters)).await?;
+        let mut live = live_segments_at_counted(table, snapshot, Some(counters)).await?;
+        if let Some(paths) = candidate_paths {
+            live.retain(|segment| paths.contains(&segment.path));
+        }
 
         // Round 5: the suffix of each new segment and each new native delete file. Open objects
         // are cloned now, so a concurrent prune cannot drop them under us.

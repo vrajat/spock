@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures::future::try_join_all;
+use futures::{TryStreamExt, future::try_join_all};
+use iceberg::expr::Reference;
 use iceberg::spec::{
-    DataContentType, DataFile, MAIN_BRANCH, ManifestContentType, ManifestEntryRef, ManifestFile,
-    ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotRef,
-    SnapshotReference, SnapshotRetention, Summary,
+    DataContentType, DataFile, Datum, MAIN_BRANCH, ManifestContentType, ManifestEntryRef,
+    ManifestFile, ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation,
+    PrimitiveType, Snapshot, SnapshotRef, SnapshotReference, SnapshotRetention, Summary, Type,
 };
 use iceberg::table::Table;
 use roaring::RoaringTreemap;
@@ -468,6 +469,71 @@ async fn metadata_round<T>(counters: Option<&Counters>, load: impl Future<Output
 /// `Invalid`.
 pub async fn live_segments_at(table: &Table, snapshot: &SnapshotRef) -> Result<Vec<LiveSegment>> {
     live_segments_at_counted(table, snapshot, None).await
+}
+
+/// Plans candidate data-file paths for an inclusive millisecond timestamp interval.
+/// `None` means that the table cannot safely use this planner and the caller should scan its
+/// normal live-file list. Iceberg's inclusive metrics evaluator retains files with unknown
+/// bounds, so this allowlist only removes files proven not to overlap the interval.
+pub(crate) async fn timestamp_candidate_paths(
+    table: &Table,
+    snapshot: &SnapshotRef,
+    timestamp_field: &str,
+    lower_ms: Option<i64>,
+    upper_ms: Option<i64>,
+) -> Result<Option<BTreeSet<String>>> {
+    if lower_ms.is_none() && upper_ms.is_none() {
+        return Ok(None);
+    }
+    let Some(field) = table
+        .metadata()
+        .current_schema()
+        .field_by_name(timestamp_field)
+    else {
+        return Ok(None);
+    };
+    if field.field_type.as_ref() != &Type::Primitive(PrimitiveType::Timestamptz) {
+        return Ok(None);
+    }
+
+    let micros = |ms: i64| ms.checked_mul(1_000);
+    let mut predicate = None;
+    if let Some(ms) = lower_ms {
+        let Some(value) = micros(ms) else {
+            return Ok(None);
+        };
+        predicate = Some(
+            Reference::new(timestamp_field)
+                .greater_than_or_equal_to(Datum::timestamptz_micros(value)),
+        );
+    }
+    if let Some(ms) = upper_ms {
+        let Some(value) = micros(ms) else {
+            return Ok(None);
+        };
+        let upper =
+            Reference::new(timestamp_field).less_than_or_equal_to(Datum::timestamptz_micros(value));
+        predicate = Some(match predicate {
+            Some(lower) => lower.and(upper),
+            None => upper,
+        });
+    }
+    let Some(predicate) = predicate else {
+        return Ok(None);
+    };
+
+    let scan = table
+        .scan()
+        .snapshot_id(snapshot.snapshot_id())
+        .with_filter(predicate)
+        .build()?;
+    let paths = scan
+        .plan_files()
+        .await?
+        .map_ok(|task| task.data_file_path().to_string())
+        .try_collect::<BTreeSet<_>>()
+        .await?;
+    Ok(Some(paths))
 }
 
 pub(crate) async fn live_segments_at_counted(

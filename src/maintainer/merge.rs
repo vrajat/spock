@@ -143,6 +143,10 @@ impl Merger {
             let timestamp = TimestampConfig::from_property(
                 properties.get(TIMESTAMP_PROPERTY).map(String::as_str),
             )?;
+            let timestamp_metrics = segment::timestamp_metrics_enabled(
+                builder.table().metadata().current_schema(),
+                &timestamp,
+            );
             let Some(picked) = self.pick(&builder).await? else {
                 return Ok(MergeReport {
                     attempts: attempt,
@@ -164,7 +168,9 @@ impl Merger {
                     Err(e) => return Err(e),
                 }
             }
-            let (built, dropped) = self.build(&picked, &analyzers, &timestamp).await?;
+            let (built, dropped) = self
+                .build(&picked, &analyzers, &timestamp, timestamp_metrics)
+                .await?;
             let store = self.index.store();
             let key = format!(
                 "{}data/{}.seg.puffin",
@@ -173,11 +179,18 @@ impl Merger {
             );
             let file = segment::write_segment(store, &key, &built).await?;
             let live_docs = u64::from(built.meta.max_doc);
+            let timestamp_bounds = built.timestamp_bounds;
             tokio::task::spawn_blocking(move || drop(built))
                 .await
                 .map_err(join_error)?;
             let url = store.url_of(&key);
-            let data_file = file.data_file(&url)?;
+            let data_file = file.data_file_with_partition_value_and_bounds(
+                &url,
+                0,
+                false,
+                None,
+                timestamp_bounds.filter(|_| timestamp_metrics),
+            )?;
             self.hit(MergeStep::MergeBeforeCommit).await?;
             match self.commit(builder, &picked.map, Some(&data_file)).await {
                 Ok(snapshot_id) => {
@@ -293,6 +306,7 @@ impl Merger {
         picked: &Picked,
         analyzers: &AnalyzerConfig,
         timestamp: &TimestampConfig,
+        timestamp_metrics: bool,
     ) -> Result<(segment::BuiltSegment, u64)> {
         let fields = SpockSchema::with_analyzers_and_timestamp(analyzers, timestamp);
         for head in &picked.heads {
@@ -353,7 +367,14 @@ impl Merger {
             .map(|(m, c)| u64::from(m.max_doc) - u64::from(*c))
             .sum::<u64>();
         let built = tokio::task::spawn_blocking(move || {
-            merge_dir(dir, &with_deletes, heap_mib, &analyzers, &timestamp)
+            merge_dir(
+                dir,
+                &with_deletes,
+                heap_mib,
+                &analyzers,
+                &timestamp,
+                timestamp_metrics,
+            )
         })
         .await
         .map_err(join_error)??;
@@ -385,6 +406,7 @@ fn merge_dir(
     heap_mib: usize,
     analyzers: &AnalyzerConfig,
     timestamp: &TimestampConfig,
+    timestamp_metrics: bool,
 ) -> Result<segment::BuiltSegment> {
     let index = Index::open_in_dir(dir.path())?;
     analyzers.register(&index)?;
@@ -430,7 +452,30 @@ fn merge_dir(
         ids = index.searchable_segment_ids()?;
     }
     writer.wait_merging_threads()?;
-    segment::finish_segment(dir, &index, flushed, analyzers)
+    let mut built = segment::finish_segment(dir, &index, flushed, analyzers)?;
+    if timestamp_metrics && let Some(name) = timestamp.field() {
+        let reader = index.reader()?;
+        let searcher = reader.searcher();
+        let [segment] = searcher.segment_readers() else {
+            return Err(Error::Invalid(format!(
+                "expected one segment, got {}",
+                searcher.segment_readers().len()
+            )));
+        };
+        let column = segment.fast_fields().date(name)?;
+        let mut bounds: Option<(i64, i64)> = None;
+        for doc in 0..built.meta.max_doc {
+            for value in column.values_for_doc(doc) {
+                let micros = value.into_timestamp_micros();
+                bounds = Some(match bounds {
+                    Some((min, max)) => (min.min(micros), max.max(micros)),
+                    None => (micros, micros),
+                });
+            }
+        }
+        built.timestamp_bounds = bounds;
+    }
+    Ok(built)
 }
 
 fn join_error(e: tokio::task::JoinError) -> Error {

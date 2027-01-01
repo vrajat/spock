@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, Struct};
+use iceberg::spec::{
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, PrimitiveType,
+    Schema, Struct, Type,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
@@ -45,6 +48,16 @@ const MIN_ARENA: usize = 15 << 20;
 const OVERHEAD: usize = 16 << 20;
 /// Most segments merged at once; merge memory grows with the fan-in.
 pub const MERGE_FANIN: usize = 10;
+
+/// Whether Iceberg timestamp metrics can be attached without risking a field-id/type mismatch.
+pub(crate) fn timestamp_metrics_enabled(schema: &Schema, timestamp: &TimestampConfig) -> bool {
+    timestamp.field().is_some_and(|name| {
+        schema.field_by_id(5).is_some_and(|field| {
+            field.name == name
+                && field.field_type.as_ref() == &Type::Primitive(PrimitiveType::Timestamptz)
+        })
+    })
+}
 
 /// Segment build settings. `heap_mib` is the Tantivy indexing heap (one thread);
 /// `analyzers` is the index's durable analysis, which sets each text field's analyzer;
@@ -201,6 +214,8 @@ pub struct BuiltSegment {
     pub files: Vec<(String, u64)>,
     pub meta: SegmentMeta,
     pub hotcache: Hotcache,
+    /// Inclusive timestamp bounds in UTC epoch microseconds, when at least one doc has a value.
+    pub timestamp_bounds: Option<(i64, i64)>,
     /// Segments flushed during indexing, before the merge rounds.
     pub flushed_segments: usize,
 }
@@ -227,10 +242,23 @@ where
     let mut writer = index.writer_with_num_threads::<tantivy::TantivyDocument>(1, half)?;
     writer.set_merge_policy(Box::new(NoMergePolicy));
     let mut queued = 0;
+    let mut timestamp_bounds: Option<(i64, i64)> = None;
     for doc in docs {
         let doc = doc?;
+        let document = s.document(&doc)?;
+        if let Some(ms) = doc.timestamp {
+            let micros = ms.checked_mul(1_000).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "timestamp {ms} is outside the Iceberg microsecond range"
+                ))
+            })?;
+            timestamp_bounds = Some(match timestamp_bounds {
+                Some((min, max)) => (min.min(micros), max.max(micros)),
+                None => (micros, micros),
+            });
+        }
         queued += doc_bytes(&doc);
-        writer.add_document(s.document(&doc)?)?;
+        writer.add_document(document)?;
         if queued >= half {
             writer.commit()?;
             queued = 0;
@@ -253,7 +281,9 @@ where
         ids = index.searchable_segment_ids()?;
     }
     writer.wait_merging_threads()?;
-    finish_segment(dir, &index, flushed_segments, &config.analyzers)
+    let mut built = finish_segment(dir, &index, flushed_segments, &config.analyzers)?;
+    built.timestamp_bounds = timestamp_bounds;
+    Ok(built)
 }
 
 /// Half of the heap after the fixed overhead: the Tantivy arena size, and the queue cap.
@@ -302,6 +332,7 @@ pub(crate) fn finish_segment(
         files,
         meta,
         hotcache,
+        timestamp_bounds: None,
         flushed_segments,
     })
 }
@@ -505,7 +536,7 @@ impl SegmentFile {
     /// The iceberg data file entry for this segment at `url`. `split_offsets` holds the
     /// suffix start (the meta blob offset), so a reader can ask for exactly the suffix.
     pub fn data_file(&self, url: &str) -> Result<DataFile> {
-        self.data_file_with_partition_value(url, 0, false, None)
+        self.data_file_with_partition_value_and_bounds(url, 0, false, None, None)
     }
 
     /// Data file with the transformed timestamp partition value, when partitioned.
@@ -521,12 +552,32 @@ impl SegmentFile {
         partitioned: bool,
         partition: Option<i32>,
     ) -> Result<DataFile> {
+        self.data_file_with_partition_value_and_bounds(
+            url,
+            partition_spec_id,
+            partitioned,
+            partition,
+            None,
+        )
+    }
+
+    /// Data file entry with optional Iceberg timestamp metrics. Bounds must only be supplied
+    /// when the current table schema maps the configured timestamp field to id 5/Timestamptz.
+    pub fn data_file_with_partition_value_and_bounds(
+        &self,
+        url: &str,
+        partition_spec_id: i32,
+        partitioned: bool,
+        partition: Option<i32>,
+        timestamp_bounds: Option<(i64, i64)>,
+    ) -> Result<DataFile> {
         let meta = self
             .blobs
             .iter()
             .find(|b| b.blob_type == META_BLOB)
             .ok_or_else(|| Error::Invalid(format!("{url}: no {META_BLOB} blob")))?;
-        DataFileBuilder::default()
+        let mut builder = DataFileBuilder::default();
+        builder
             .content(DataContentType::Data)
             .file_path(url.to_string())
             .file_format(DataFileFormat::Puffin)
@@ -538,7 +589,13 @@ impl SegmentFile {
             } else {
                 Struct::empty()
             })
-            .split_offsets(Some(vec![meta.offset as i64]))
+            .split_offsets(Some(vec![meta.offset as i64]));
+        if let Some((min, max)) = timestamp_bounds {
+            builder
+                .lower_bounds([(5, Datum::timestamptz_micros(min))].into())
+                .upper_bounds([(5, Datum::timestamptz_micros(max))].into());
+        }
+        builder
             .build()
             .map_err(|e| Error::Invalid(format!("segment entry: {e}")))
     }

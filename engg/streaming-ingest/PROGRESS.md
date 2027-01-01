@@ -1,10 +1,23 @@
 # Streaming ingest progress
 
+## 2027-01-01 — #69 implementation — streaming-ingest/pruning@1630418 + uncommitted
+
+- Added timestamp metrics in `src/format/segment.rs` with writer and merge integration. Added pinned Iceberg planning in `src/table/snapshot.rs`, a selective DSL open in `src/reader.rs`, and CLI routing through it. The full reader path remains the fallback.
+- All verification used `CARGO_TARGET_DIR=/home/rajat/code/spock/target`. `cargo test --test all writer::` passed 26, `cargo test --test all snapshot::` passed 10, `cargo test --test all merge::timestamped_segments_merge_and_reopen_with_the_date_field` passed 1, `cargo test --test all cli::` passed 7, and `cargo test --test all timestamp_pruning` passed 1.
+- The pruning fixture compares the timestamp-sorted result with the full snapshot, then repeats against unavailable same-partition and different-partition Puffin files. A separate bounds fixture verifies persisted hour/day metrics and omitted bounds for null timestamps.
+- The legacy merge test exercises the four-column schema. Partitioned merge remains gated on #70. The lead found no critical or major defects. The bounds engineer corrected a redundant merge local found by Clippy. `cargo clippy --lib --bin spock --test all -- -D warnings` and `cargo fmt --all -- --check` passed. Buildkite is pending.
+
+## 2027-01-01 — #69 kickoff — streaming-ingest/pruning@1630418 + uncommitted
+
+- [PR #73](https://git.alum.rkvv.in/RKVV/spock/pulls/73) passed [Buildkite #36](https://buildkite.com/vrajat/spock-forgejo/builds/36) on `d2cf6e9`. The architect squash-merged it as `1630418` and requested #69 in the [parent thread](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1370).
+- Created `.worktree-69` from the merged Forgejo main and started read-only exploration of bounds, snapshot scan planning, scoring, and focused coverage.
+- Next, settle the pruning path and delegate file ownership. #69 requires its own PR and a passing Buildkite run.
+
 ## 2027-01-01 — CI follow-up — streaming-ingest/partitioning@ab99e49 + uncommitted
 
 - [Buildkite run #35](https://buildkite.com/vrajat/spock-forgejo/builds/35) failed on `ab99e49`. The worker journal shows failures in both lint and test, with full job output behind Buildkite sign-in.
 - The writer engineer reproduced and fixed two Clippy findings in `src/writer.rs`. `CARGO_TARGET_DIR=/home/rajat/code/spock/target cargo clippy --lib --bin spock -- -D warnings` passed after correction. Rustfmt checks passed on the changed writer, CLI, format, snapshot, merge and test paths.
-- Recheck Buildkite after publishing the lint fix. The test job failure remains undiagnosed.
+- Superseded by the #69 kickoff entry. Buildkite passed on the lint fix. The first test job failure remains unclassified.
 
 ## 2027-01-01 — PR opened — streaming-ingest/partitioning@ab99e49
 
@@ -31,3 +44,13 @@
 1. Writer and CLI. Own `src/writer.rs`, `src/format/schema.rs`, `src/format/segment.rs`, and `src/bin/spock.rs`. Preserve existing create APIs, expose optional hour/day partitioning, and produce one data file per partition in an atomic snapshot. Verify with `cargo test --test all writer::`.
 2. Snapshot and maintenance safety. Own `src/table/snapshot.rs`, `src/format/deletes.rs`, and `src/maintainer/merge.rs`. Preserve partition keys on position deletes and keep data and delete manifests readable. Reject existing merge on partitioned tables until #70 provides partition-aware merge. Verify with `cargo test --test all snapshot::`.
 3. Integration coverage. Own `tests/all/writer.rs`. Verify day/hour metadata and routing, missing timestamp handling, immutable configuration, cross-partition overwrite and delete, and legacy unpartitioned behavior. Verify with `cargo test --test all partitioned`.
+
+### Issue #69 implementation plan
+
+1. Timestamp metrics. Own `src/format/segment.rs`, `src/writer.rs`, and `src/maintainer/merge.rs`. Record inclusive UTC timestamp bounds on DataFile field 5 when the Iceberg schema contains the configured timestamp column. Omit unknown bounds and preserve legacy schema compatibility. Recompute metrics over live documents in merged output. Verify with `cargo test --test all writer::` and focused merge coverage.
+2. Scan planning and bounded open. Own `src/reader.rs`, `src/table/snapshot.rs`, and `src/query/opensearch.rs`. Use Iceberg's timestamp predicate and `plan_files()` to select paths, with Spock's native manifest reader retaining suffix offsets and deletes. Preserve the existing unfiltered API and exact full-corpus BM25. Expose a cold DSL query entry point for a current or pinned snapshot and conservatively identify eligible requests. Verify with `cargo test --test all reader::`.
+3. Integration coverage. Own `tests/all/writer.rs` and `tests/all/reader.rs`. Use small fixtures to check persisted bounds, partition and same-partition pruning, delete visibility, and equality for the supported query surface. Verify with `cargo test --test all timestamp_pruning`.
+
+4. CLI entry point. Own `src/bin/spock.rs`. Route DSL queries through the cold request-aware reader entry point, including the explicitly pinned snapshot path. Verify with `cargo test --test all cli::`.
+
+The [architect approved](https://git.alum.rkvv.in/RKVV/spock/issues/48#issuecomment-1380) pruning timestamp-sorted searches where output stays exact. The cold path falls back for BM25 scoring and request shapes where equivalence cannot be established. Existing views and the server retain their eager reader lifecycle.
