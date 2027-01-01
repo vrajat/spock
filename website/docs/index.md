@@ -47,7 +47,7 @@ The design decisions:
 * Readers never write. They are the CLI, the Rust library, and `spock serve`, which speaks a subset of the OpenSearch API.
 * Segments are Puffin files, not Parquet, so other Iceberg engines cannot read the documents. Delete blobs are Spock-specific too, not Iceberg-standard deletion vectors.
 
-More in [How it works](how-it-works/index.md).
+More in [Architecture](architecture.md).
 
 ## Ingestion
 
@@ -121,6 +121,6 @@ A name (a namespace and an index) is a path under a root: `<root>/<namespace>/<i
       -d '{"query": {"match": {"body": "iceberg"}}, "size": 3}'
     ```
 
-    See [OpenSearch API](opensearch.md). The server is built with the `server` feature and never writes.
+    The server is built with the `server` feature and never writes.
 
-`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [How it works](how-it-works/index.md). The batch file format is in [Writes and commits](how-it-works/writes.md#batch-format).
+`spock get <id>` fetches one document. `spock ls`, `info`, `merge`, `expire` and `gc` list and maintain indexes. See [Architecture](architecture.md). The batch file format is in [Writes and commits](how-it-works/writes.md#batch-format).

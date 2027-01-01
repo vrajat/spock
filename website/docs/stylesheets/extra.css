@@ -138,3 +138,18 @@
 .md-typeset .calc-table .det { font-family: var(--site-sans); }
 .md-typeset .calc-table tr.tot td { border-block-start: 1.5px solid var(--ink); border-block-end: 0; font-weight: 700; }
 .calc-note:empty { display: none; }
+
+/* Keep 2x grid diagrams proportional to body prose on wide viewports. */
+.md-content__inner figure img { max-width: 640px; margin-inline: auto; }
+
+@media screen and (min-width: 540px) {
+  .md-content__inner table:not([class]) td:first-child:nth-last-child(2) { min-width: 12rem; }
+  .md-content__inner table:not([class]) td code { word-break: normal; overflow-wrap: normal; }
+}
+
+@media screen and (max-width: 540px) {
+  .pct svg { min-width: 0; }
+  .pct .val { display: none; }
+  .pct text { font-size: 14px; }
+  .pct .rowlabel, .pct .legend { font-size: 15px; }
+}

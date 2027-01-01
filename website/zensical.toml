@@ -12,8 +12,9 @@ nav = [
   {"Home" = "index.md"},
   {"What it costs to serve" = "cost.md"},
   {"Do reads scale?" = "scale.md"},
-  {"How it works" = [
-    "how-it-works/index.md",
+  {"Quickstart" = "quickstart.md"},
+  {"Architecture" = [
+    {"Overview" = "architecture.md"},
     {"Storage layout" = "how-it-works/layout.md"},
     {"Writes and commits" = "how-it-works/writes.md"},
     {"Reads" = "how-it-works/reads.md"},
@@ -28,7 +29,6 @@ nav = [
     {"Method and all numbers" = "benchmarks/method.md"},
   ]},
   {"What could be better" = "improvements.md"},
-  {"OpenSearch API" = "opensearch.md"},
 ]
 
 [project.theme]
@@ -37,6 +37,7 @@ features = [
   "navigation.instant",
   "navigation.indexes",
   "navigation.top",
+  "navigation.footer",
   "content.code.copy",
   "content.tabs.link",
 ]

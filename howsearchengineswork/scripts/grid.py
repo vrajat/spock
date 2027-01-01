@@ -17,7 +17,7 @@ ASSETS = Path(__file__).resolve().parents[1] / "docs" / "assets"
 FONT_DIR = Path(__file__).resolve().parent / "fonts"
 
 COLS = 60
-CELL_W, CELL_H = 24, 44  # drawn at 2x; pages display a cell at 12 x 22
+CELL_W, CELL_H = 24, 52  # drawn at 2x; pages display a cell at 12 x 26
 FONT_SIZE = 40
 CAP_HEIGHT = 29
 LINE = 3
@@ -47,7 +47,7 @@ def _texture(shade):
     for row in range(4):
         for col in range(2):
             x = col * 12 + (6 if row % 2 else 0) + 1
-            y = row * 11 + 4
+            y = row * (CELL_H // 4) + 4
             draw.rectangle((x, y, x + 3, y + 3), fill=ink)
     return tile
 
