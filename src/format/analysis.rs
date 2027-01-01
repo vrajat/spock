@@ -34,7 +34,6 @@ use tantivy::tokenizer::{
     WhitespaceTokenizer,
 };
 
-use crate::catalog::{IndexRef, Root, SpockCatalog};
 use crate::format::schema::{ANALYZER, ANALYZER_PROPERTY, ANALYZER_VERSION, MAX_TOKEN_BYTES};
 use crate::{Error, Result};
 
@@ -512,32 +511,6 @@ pub struct AnalysisReport {
     pub stage: AnalysisStage,
     /// The tokens produced, in stream order.
     pub tokens: Vec<TokenInfo>,
-}
-
-/// Reads an index's persisted [`AnalyzerConfig`] from its table metadata without opening any
-/// segments, so an empty index still resolves its analysis.
-pub async fn index_config(index: &IndexRef) -> Result<AnalyzerConfig> {
-    let store = index.store();
-    let catalog = SpockCatalog::new(Root::from_store(store.clone()));
-    let (_, table) = catalog.head(index).await?;
-    let md = table.metadata();
-    AnalyzerConfig::from_property(md.properties().get(ANALYZER_PROPERTY).map(String::as_str))
-        .map_err(|e| match e {
-            Error::Invalid(message) => Error::Invalid(format!("{}: {message}", index.url())),
-            other => other,
-        })
-}
-
-/// Resolves the analyzer for `field` or an explicit `analyzer` override from an index's
-/// persisted configuration and analyzes `input` with it. Only the index metadata is read, so
-/// an empty index works.
-pub async fn inspect_index(
-    index: &IndexRef,
-    field: Option<&str>,
-    analyzer: Option<&str>,
-    input: &str,
-) -> Result<AnalysisReport> {
-    index_config(index).await?.inspect(field, analyzer, input)
 }
 
 fn valid_name(name: &str) -> bool {

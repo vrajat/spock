@@ -6,8 +6,9 @@ use common::{new_index, new_index_analyzers};
 use spock::Error;
 use spock::format::analysis::{
     AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig, AnalyzerDef, FilterDef,
-    Language, TokenInfo, TokenizerDef, inspect_index,
+    Language, TokenInfo, TokenizerDef,
 };
+use spock::maintainer::inspect_index;
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter,
     TextAnalyzer, TokenizerManager,

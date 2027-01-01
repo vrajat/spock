@@ -16,6 +16,7 @@ use spock::format::schema::Attr;
 use spock::format::synonyms::SynonymConfig;
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, Merger, expire, gc, info as index_info,
+    inspect_index,
 };
 use spock::query::opensearch::{OsError, Request as DslRequest};
 use spock::query::search::{Filter, Hit, SearchRequest};
@@ -579,13 +580,8 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             field,
             analyzer,
         } => {
-            let report = spock::format::analysis::inspect_index(
-                &a.index()?,
-                field.as_deref(),
-                analyzer.as_deref(),
-                &input,
-            )
-            .await?;
+            let report =
+                inspect_index(&a.index()?, field.as_deref(), analyzer.as_deref(), &input).await?;
             let value = serde_json::to_value(&report)?;
             print_value(json, &value, |_| analyze_text(&report));
         }

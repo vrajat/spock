@@ -18,7 +18,9 @@ use crate::{Error, Result};
 
 pub use expire::{ExpireConfig, ExpireReport, expire};
 pub use gc::{GcConfig, GcReport, gc};
-pub use info::{BytesByKind, IndexInfo, SegmentInfo, SnapshotInfo, info};
+pub use info::{
+    BytesByKind, IndexInfo, SegmentInfo, SnapshotInfo, index_config, info, inspect_index,
+};
 pub use merge::{MergeConfig, MergeReport, Merger};
 
 /// The keys of every file that `table` keeps: its metadata file and the log of earlier ones,
