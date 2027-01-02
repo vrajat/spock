@@ -27,7 +27,7 @@ sinks:
     inputs:
       - spock_shape
     endpoints:
-      - http://spock-serve:9200
+      - http://spock:9200
     mode: bulk
     bulk:
       index: docker-logs

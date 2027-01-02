@@ -28,26 +28,10 @@ services:
       mc mb --ignore-existing local/spock-buffer
       "
 
-  spock-init:
+  spock:
     image: ghcr.io/vrajat/spock:latest
     depends_on:
       minio-init:
-        condition: service_completed_successfully
-    environment:
-      SPOCK_ROOT: s3://spock/indexes
-      SPOCK_NAMESPACE: prod
-      AWS_ENDPOINT_URL: http://minio:9000
-      AWS_ALLOW_HTTP: "true"
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
-      AWS_REGION: us-east-1
-      AWS_EC2_METADATA_DISABLED: "true"
-    command: ["create", "--index", "docker-logs", "--timestamp-field", "@timestamp"]
-
-  spock-serve:
-    image: ghcr.io/vrajat/spock:latest
-    depends_on:
-      spock-init:
         condition: service_completed_successfully
     environment:
       SPOCK_ROOT: s3://spock/indexes
@@ -64,12 +48,11 @@ services:
       - spock-cache:/var/cache/spock
     command:
       - serve
+      - --writer
       - --listen
       - 0.0.0.0:9200
       - --cache-dir
       - /var/cache/spock
-      - --cache-disk-mib
-      - "1024"
       - --ingest-index
       - docker-logs
       - --buffer-bucket
@@ -77,35 +60,10 @@ services:
       - --buffer-region
       - us-east-1
 
-  spock-ingest:
-    image: ghcr.io/vrajat/spock:latest
-    depends_on:
-      spock-init:
-        condition: service_completed_successfully
-    environment:
-      SPOCK_ROOT: s3://spock/indexes
-      SPOCK_NAMESPACE: prod
-      AWS_ENDPOINT_URL: http://minio:9000
-      AWS_ALLOW_HTTP: "true"
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
-      AWS_REGION: us-east-1
-      AWS_EC2_METADATA_DISABLED: "true"
-    command:
-      - ingest
-      - --index
-      - docker-logs
-      - --buffer-bucket
-      - spock-buffer
-      - --buffer-region
-      - us-east-1
-      - --poll-ms
-      - "500"
-
   vector:
     image: timberio/vector:latest-alpine
     depends_on:
-      - spock-serve
+      - spock
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./vector.yaml:/etc/vector/vector.yaml:ro
@@ -114,7 +72,7 @@ services:
   grafana:
     image: grafana/grafana:latest
     depends_on:
-      - spock-serve
+      - spock
     ports:
       - "3000:3000"
     environment:

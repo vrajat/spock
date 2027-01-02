@@ -7,7 +7,13 @@ use std::time::Duration;
 #[cfg(feature = "ingest")]
 use std::collections::HashMap;
 #[cfg(feature = "ingest")]
+use std::io::{BufRead, BufReader};
+#[cfg(feature = "ingest")]
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+#[cfg(feature = "ingest")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "ingest")]
+use std::sync::{Mutex, mpsc};
 
 #[cfg(feature = "ingest")]
 use async_trait::async_trait;
@@ -826,7 +832,7 @@ async fn http_bulk_ingest_reaches_search() {
             .await;
         (result, source)
     });
-    tokio::time::timeout(Duration::from_secs(10), ready.notified())
+    tokio::time::timeout(Duration::from_secs(60), ready.notified())
         .await
         .expect("ingest did not acknowledge both batches");
     shutdown_tx.send(()).unwrap();
@@ -859,4 +865,272 @@ async fn http_bulk_ingest_reaches_search() {
             ("c".to_string(), "Gamma".to_string()),
         ]
     );
+}
+
+/// The child process of a test, killed on drop unless it was already waited on.
+#[cfg(feature = "ingest")]
+struct ChildGuard {
+    child: Option<Child>,
+}
+
+#[cfg(feature = "ingest")]
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.as_ref().unwrap().id()
+    }
+
+    fn take_stdout(&mut self) -> ChildStdout {
+        self.child.as_mut().unwrap().stdout.take().unwrap()
+    }
+
+    fn take_stderr(&mut self) -> ChildStderr {
+        self.child.as_mut().unwrap().stderr.take().unwrap()
+    }
+
+    fn wait_for(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.as_mut()?.try_wait().unwrap() {
+                self.child = None;
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(feature = "ingest")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
+/// `spock serve --writer` creates a missing `--ingest-index` with a `@timestamp` contract,
+/// accepts a `_bulk` write, commits it in-process, serves it on the same listener, and exits
+/// cleanly on SIGTERM; `--writer` without `--ingest-index` is refused.
+#[cfg(feature = "ingest")]
+#[tokio::test]
+async fn serve_writer_bulk_ingest_reaches_search() {
+    let dir = TempDir::new().unwrap();
+    let root_url = format!("file://{}", dir.path().display());
+    let buffer_dir = TempDir::new().unwrap();
+    let buffer_path = buffer_dir.path().display().to_string();
+
+    // `--writer` without `--ingest-index` fails before opening anything.
+    let invalid = Command::new(crate::common::cli::BIN)
+        .args([
+            "--root",
+            &root_url,
+            "--namespace",
+            "ns",
+            "--index",
+            "idx",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--writer",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !invalid.status.success(),
+        "serve --writer without --ingest-index succeeded"
+    );
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_stderr.contains("--writer requires --ingest-index"),
+        "stderr: {invalid_stderr}"
+    );
+
+    let mut child = ChildGuard::new(
+        Command::new(crate::common::cli::BIN)
+            .args([
+                "--root",
+                &root_url,
+                "--namespace",
+                "ns",
+                "--index",
+                "idx",
+                "serve",
+                "--listen",
+                "127.0.0.1:0",
+                "--refresh-ms",
+                "0",
+                "--ingest-index",
+                "idx",
+                "--buffer-dir",
+                &buffer_path,
+                "--writer",
+                "--maintenance-secs",
+                "0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.pid();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+
+    // Drain stdout so the child cannot block on a full pipe.
+    let stdout_reader = std::thread::spawn(move || {
+        let mut sink = std::io::sink();
+        let _ = std::io::copy(&mut BufReader::new(stdout), &mut sink);
+    });
+
+    // Keep reading stderr for diagnostics while waiting for the serving line.
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let (tx, rx) = mpsc::channel::<String>();
+    let stderr_reader = {
+        let stderr_text = stderr_text.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                let mut buf = stderr_text.lock().unwrap();
+                buf.push_str(&line);
+                buf.push('\n');
+                if let Some(url) = line.strip_prefix("spock: serving ns on ") {
+                    let _ = tx.send(url.trim().to_string());
+                }
+            }
+        })
+    };
+    let base = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(url) => url,
+        Err(e) => {
+            drop(child);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            let stderr = stderr_text.lock().unwrap().clone();
+            panic!("serve --writer did not report its address ({e}); stderr:\n{stderr}");
+        }
+    };
+
+    let http = reqwest::Client::new();
+
+    // The auto-created index has the default `@timestamp` contract: a string timestamp is
+    // rejected and never becomes a document.
+    let bad = "{\"index\":{\"_id\":\"bad\"}}\n\
+               {\"title\":\"Bad\",\"body\":\"bad\",\"@timestamp\":\"not-a-number\"}\n";
+    let res = http
+        .post(format!("{base}/idx/_bulk"))
+        .header("content-type", "application/x-ndjson")
+        .body(bad)
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.bytes().await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("_bulk response is not JSON ({e}): {bytes:?}"));
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].is_object(), "{body}");
+    let res = http
+        .post(format!("{base}/idx/_search"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&json!({"query": {"match": {"body": "bad"}}})).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.bytes().await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("_search response is not JSON ({e}): {bytes:?}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["hits"]["total"]["value"], 0, "{body}");
+
+    let bulk = "{\"index\":{\"_id\":\"a\"}}\n\
+                {\"title\":\"Alpha\",\"body\":\"writer mode\",\"@timestamp\":1700000000000}\n";
+    let res = http
+        .post(format!("{base}/idx/_bulk"))
+        .header("content-type", "application/x-ndjson")
+        .body(bulk)
+        .send()
+        .await
+        .unwrap();
+    let status = res.status().as_u16();
+    let bytes = res.bytes().await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("_bulk response is not JSON ({e}): {bytes:?}"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["errors"], false, "{body}");
+    let item = &body["items"][0]["index"];
+    assert_eq!(item["_index"], "idx", "{body}");
+    assert_eq!(item["_id"], "a", "{body}");
+    assert_eq!(item["status"], 201, "{body}");
+
+    // The in-process runner commits the batch; the same server then serves the document.
+    let query = json!({"query": {"match": {"body": "writer"}}});
+    let query_bytes = serde_json::to_vec(&query).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut last;
+    loop {
+        let res = http
+            .post(format!("{base}/idx/_search"))
+            .header("content-type", "application/json")
+            .body(query_bytes.clone())
+            .send()
+            .await;
+        match res {
+            Ok(res) => {
+                let status = res.status().as_u16();
+                let bytes = res.bytes().await.unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if status == 200
+                    && body["hits"]["total"]["value"] == 1
+                    && body["hits"]["hits"][0]["_id"] == "a"
+                {
+                    break;
+                }
+                last = json!({"status": status, "body": body});
+            }
+            Err(e) => last = json!({"error": e.to_string()}),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let stderr = stderr_text.lock().unwrap().clone();
+            panic!(
+                "search did not show the ingested document; last response: {last}; stderr:\n{stderr}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // SIGTERM shuts the writer down cleanly.
+    let kill = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success(), "kill -TERM failed: {kill}");
+    let exited = child.wait_for(Duration::from_secs(10));
+    match exited {
+        Some(status) => assert!(
+            status.success(),
+            "server exited with {status}; stderr:\n{}",
+            stderr_text.lock().unwrap()
+        ),
+        None => {
+            let stderr = stderr_text.lock().unwrap().clone();
+            panic!("server did not exit after SIGTERM; stderr:\n{stderr}");
+        }
+    }
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
 }

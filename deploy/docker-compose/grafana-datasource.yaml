@@ -5,7 +5,7 @@ datasources:
     uid: spock-docker-logs
     type: grafana-opensearch-datasource
     access: proxy
-    url: http://spock-serve:9200
+    url: http://spock:9200
     isDefault: true
     jsonData:
       database: docker-logs

@@ -10,16 +10,18 @@ data:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: spock-serve
+  name: spock-writer
 spec:
-  replicas: 2
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
-      app: spock-serve
+      app: spock-writer
   template:
     metadata:
       labels:
-        app: spock-serve
+        app: spock-writer
     spec:
       containers:
         - name: spock
@@ -29,12 +31,11 @@ spec:
                 name: spock-env
           args:
             - serve
+            - --writer
             - --listen
             - 0.0.0.0:9200
             - --cache-dir
             - /var/cache/spock
-            - --cache-disk-mib
-            - "1024"
             - --ingest-index
             - k8s-logs
             - --buffer-bucket
@@ -54,10 +55,10 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: spock-serve
+  name: spock-writer
 spec:
   selector:
-    app: spock-serve
+    app: spock-writer
   ports:
     - name: http
       port: 9200
@@ -66,18 +67,16 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: spock-ingest
+  name: spock-reader
 spec:
-  replicas: 1
-  strategy:
-    type: Recreate
+  replicas: 2
   selector:
     matchLabels:
-      app: spock-ingest
+      app: spock-reader
   template:
     metadata:
       labels:
-        app: spock-ingest
+        app: spock-reader
     spec:
       containers:
         - name: spock
@@ -86,15 +85,32 @@ spec:
             - configMapRef:
                 name: spock-env
           args:
-            - ingest
-            - --index
-            - k8s-logs
-            - --buffer-bucket
-            - my-buffer-bucket
-            - --buffer-region
-            - us-east-1
-            - --poll-ms
-            - "500"
+            - serve
+            - --listen
+            - 0.0.0.0:9200
+            - --cache-dir
+            - /var/cache/spock
+          ports:
+            - containerPort: 9200
+              name: http
+          volumeMounts:
+            - name: cache
+              mountPath: /var/cache/spock
+      volumes:
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spock-reader
+spec:
+  selector:
+    app: spock-reader
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -130,7 +146,7 @@ data:
         inputs:
           - spock_shape
         endpoints:
-          - http://spock-serve:9200
+          - http://spock-writer:9200
         mode: bulk
         bulk:
           index: k8s-logs

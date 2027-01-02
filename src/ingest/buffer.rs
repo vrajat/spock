@@ -4,8 +4,9 @@
 //! [`BatchSink`] and [`BatchSource`] traits. Buffer errors become crate [`Error`] values so
 //! callers never depend on `opendata-buffer` types.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -103,24 +104,44 @@ impl BufferStore {
 /// `object_store`'s local filesystem does not implement `PutMode::Update`, which the buffer
 /// queue uses for every manifest write after creation. This wrapper checks the current
 /// version against the expected e_tag and then overwrites. Its mutex serializes writes
-/// within one `LocalStore` instance, and each `open` creates its own instance, so the check
-/// and write are not atomic across instances or processes. The e_tag comparison rejects
-/// a stale update, and a local buffer is intended for a single writer process.
+/// within one process and is shared by every `LocalStore` for the same directory, so a sink
+/// and a source over one local buffer cannot lose each other's manifest updates. The check
+/// and write are not atomic across processes. The e_tag comparison rejects a stale update,
+/// and a local buffer is intended for a single writer process.
 struct LocalStore {
     inner: LocalFileSystem,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl LocalStore {
     async fn new(path: &str) -> Result<Self> {
         tokio::fs::create_dir_all(path).await?;
+        let key = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
         let inner = LocalFileSystem::new_with_prefix(path)
             .map_err(|e| Error::Buffer(format!("local buffer store {path:?}: {e}")))?;
         Ok(Self {
             inner,
-            lock: Mutex::new(()),
+            lock: local_store_lock(&key),
         })
     }
+}
+
+/// The process-wide mutex for one local buffer directory. Entries are weak, so an unused
+/// directory releases its lock once its stores are dropped.
+fn local_store_lock(path: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 impl fmt::Display for LocalStore {

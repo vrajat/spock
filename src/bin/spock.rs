@@ -228,7 +228,9 @@ enum Command {
         #[arg(long, default_value_t = spock::server::DEFAULT_MAX_MSEARCH_ITEMS)]
         max_msearch_items: usize,
         /// Index that accepts `_bulk` writes into the buffer; without it the server is read-only.
-        /// Consume the buffer with `spock ingest` without `--append-only` (that mode rejects `_bulk` deletes).
+        /// With `--writer` this process also consumes the buffer, runs maintenance, and creates
+        /// the index if missing; otherwise consume the buffer with `spock ingest` without
+        /// `--append-only` (that mode rejects `_bulk` deletes).
         #[cfg(feature = "ingest")]
         #[arg(long)]
         ingest_index: Option<String>,
@@ -254,6 +256,23 @@ enum Command {
         #[cfg(feature = "ingest")]
         #[arg(long)]
         buffer_manifest: Option<String>,
+        /// Accept `_bulk` writes, run the in-process ingest consumer and periodic maintenance
+        /// on `--ingest-index` (requires --ingest-index). The index is created if missing, using
+        /// `--timestamp-field`; an existing index keeps its own contract. No separate
+        /// `spock ingest` may run on the same buffer: this process is the sole writer.
+        #[cfg(feature = "ingest")]
+        #[arg(long)]
+        writer: bool,
+        /// Seconds between periodic merge, expire and gc cycles in `--writer` mode (requires
+        /// --writer); 0 disables maintenance.
+        #[cfg(feature = "ingest")]
+        #[arg(long, default_value_t = 60, requires = "writer")]
+        maintenance_secs: u64,
+        /// Timestamp field contract for an index created by `--writer` (requires --writer);
+        /// used only when `--ingest-index` does not exist yet.
+        #[cfg(feature = "ingest")]
+        #[arg(long, default_value = "@timestamp", requires = "writer")]
+        timestamp_field: String,
     },
     /// Consume buffered batches and load them into the index until interrupted.
     ///
@@ -347,6 +366,199 @@ impl spock::ingest::BatchSink for SharedBufferSink {
             None => Err(Error::Invalid("ingest buffer sink is closed".into())),
         }
     }
+}
+
+/// Resolves when the process receives Ctrl-C or SIGTERM.
+#[cfg(any(feature = "server", feature = "ingest"))]
+async fn shutdown_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let term = async {
+        match term.as_mut() {
+            Some(t) => {
+                t.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = term => {}
+    }
+}
+
+/// Resolves when `stop` becomes `true`; resolves immediately if it already is.
+#[cfg(all(feature = "server", feature = "ingest"))]
+async fn shutdown_on(mut stop: tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Runs merge, expire and gc on `index` every `interval`, starting after the first interval.
+/// A failed cycle is logged and the next tick still runs; shutdown cancels an in-flight cycle.
+#[cfg(all(feature = "server", feature = "ingest"))]
+async fn maintenance_loop(
+    index: IndexRef,
+    interval: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|value| *value) => break,
+            _ = ticks.tick() => {}
+        }
+        let cycle = async {
+            Merger::new(&index, MergeConfig::default()).merge().await?;
+            expire(&index, &ExpireConfig::default()).await?;
+            gc(&index, &GcConfig::default()).await?;
+            Ok::<(), Error>(())
+        };
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|value| *value) => break,
+            result = cycle => {
+                if let Err(e) = result {
+                    eprintln!("spock: maintenance failed: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// Serves, ingests and runs maintenance in one process until shutdown.
+///
+/// Shutdown is ordered: the HTTP server stops gracefully first (in-flight `_bulk` puts
+/// finish), then the ingest runner stops and its source is closed, then the buffer sink and
+/// the reader cache are closed. A runner error stops the server and returns that error after
+/// cleanup; errors keep the order server, runner, source, sink, cache.
+#[cfg(all(feature = "server", feature = "ingest"))]
+#[allow(clippy::too_many_arguments)]
+async fn serve_writer(
+    namespace: spock::catalog::Namespace,
+    config: spock::server::ServerConfig,
+    listener: tokio::net::TcpListener,
+    buffer_sink: std::sync::Arc<SharedBufferSink>,
+    runner: IngestRunner,
+    mut source: BufferSource,
+    maintenance_index: IndexRef,
+    maintenance_secs: u64,
+) -> Result<()> {
+    enum Event {
+        Signal,
+        Server(std::result::Result<std::io::Result<()>, tokio::task::JoinError>),
+        Runner(
+            Box<
+                std::result::Result<
+                    (Result<spock::writer::ingest::IngestReport>, BufferSource),
+                    tokio::task::JoinError,
+                >,
+            >,
+        ),
+    }
+
+    let (server_tx, server_rx) = tokio::sync::watch::channel(false);
+    let (ingest_tx, ingest_rx) = tokio::sync::watch::channel(false);
+    let (maintenance_tx, maintenance_rx) = tokio::sync::watch::channel(false);
+
+    let maintenance_task = if maintenance_secs > 0 {
+        let interval = Duration::from_secs(maintenance_secs);
+        Some(tokio::spawn(maintenance_loop(
+            maintenance_index,
+            interval,
+            maintenance_rx,
+        )))
+    } else {
+        None
+    };
+
+    let cache = config.reader.cache.clone();
+    let mut server_task = tokio::spawn(spock::server::serve(
+        namespace,
+        config,
+        listener,
+        shutdown_on(server_rx),
+    ));
+    let mut runner_task = tokio::spawn(async move {
+        let outcome = runner.run(&mut source, shutdown_on(ingest_rx)).await;
+        (outcome, source)
+    });
+
+    let event = tokio::select! {
+        biased;
+        () = shutdown_signal() => Event::Signal,
+        result = &mut server_task => Event::Server(result),
+        result = &mut runner_task => Event::Runner(Box::new(result)),
+    };
+
+    let served_result;
+    let runner_joined;
+    match event {
+        Event::Signal => {
+            let _ = maintenance_tx.send(true);
+            let _ = server_tx.send(true);
+            served_result = server_task.await;
+            let _ = ingest_tx.send(true);
+            runner_joined = runner_task.await;
+        }
+        Event::Server(result) => {
+            served_result = result;
+            let _ = maintenance_tx.send(true);
+            let _ = ingest_tx.send(true);
+            runner_joined = runner_task.await;
+        }
+        Event::Runner(result) => {
+            runner_joined = *result;
+            let _ = maintenance_tx.send(true);
+            let _ = server_tx.send(true);
+            let _ = ingest_tx.send(true);
+            served_result = server_task.await;
+        }
+    }
+
+    if let Some(task) = maintenance_task {
+        let _ = task.await;
+    }
+
+    let mut runner_error: Option<Error> = None;
+    let mut source_error: Option<Error> = None;
+    match runner_joined {
+        Ok((outcome, source)) => {
+            if let Err(e) = outcome {
+                runner_error = Some(e);
+            }
+            if let Err(e) = source.close().await {
+                source_error = Some(e);
+            }
+        }
+        Err(e) => {
+            runner_error = Some(Error::Buffer(format!("ingest runner task failed: {e}")));
+        }
+    }
+    let sink_error = buffer_sink.close().await.err();
+    let cache_error = cache.close().await.err();
+
+    let served_outcome: Result<()> = match served_result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(e) => Err(Error::Io(std::io::Error::other(format!(
+            "server task failed: {e}"
+        )))),
+    };
+    served_outcome?;
+    if let Some(e) = runner_error {
+        return Err(e);
+    }
+    if let Some(e) = source_error {
+        return Err(e);
+    }
+    if let Some(e) = sink_error {
+        return Err(e);
+    }
+    if let Some(e) = cache_error {
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// A DSL file that is not a valid request: bad arguments, exit code 2.
@@ -666,7 +878,17 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             buffer_prefix,
             #[cfg(feature = "ingest")]
             buffer_manifest,
+            #[cfg(feature = "ingest")]
+            writer,
+            #[cfg(feature = "ingest")]
+            maintenance_secs,
+            #[cfg(feature = "ingest")]
+            timestamp_field,
         } => {
+            #[cfg(feature = "ingest")]
+            if writer && ingest_index.is_none() {
+                return Err(Error::Invalid("--writer requires --ingest-index".into()).into());
+            }
             let (root, ns, _) = a.parts()?;
             let ns = ns.ok_or_else(|| {
                 Error::Invalid("give --namespace (or SPOCK_NAMESPACE)".to_string())
@@ -699,12 +921,29 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                 config.reader.first_read = n;
             }
             #[cfg(feature = "ingest")]
+            let mut ingest_runner: Option<IngestRunner> = None;
+            #[cfg(feature = "ingest")]
+            let mut ingest_source: Option<BufferSource> = None;
+            #[cfg(feature = "ingest")]
+            let mut maintenance_index: Option<IndexRef> = None;
+            #[cfg(feature = "ingest")]
             let buffer_sink = match ingest_index {
                 Some(index) => {
                     let target = namespace.index(&index)?;
-                    SpockCatalog::new(Root::from_store(root.store().clone()))
-                        .head(&target)
-                        .await?;
+                    let catalog = SpockCatalog::new(Root::from_store(root.store().clone()));
+                    match catalog.head(&target).await {
+                        Ok(_) => {}
+                        Err(Error::NotFound(_)) if writer => {
+                            Writer::create_index_with_timestamp(
+                                &target,
+                                &AnalyzerConfig::legacy(),
+                                &SynonymConfig::default(),
+                                &TimestampConfig::new(&timestamp_field),
+                            )
+                            .await?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                     let store = match (buffer_dir, buffer_bucket, buffer_region) {
                         (Some(dir), None, None) => {
                             BufferStore::Local(dir.to_string_lossy().into_owned())
@@ -721,16 +960,44 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
                     let manifest_path = buffer_manifest.unwrap_or_else(|| {
                         format!("{}/manifest", buffer_prefix.trim_end_matches('/'))
                     });
-                    let sink = BufferSink::open(BufferConfig {
+                    let buffer_config = BufferConfig {
                         store,
                         data_path_prefix: buffer_prefix,
                         manifest_path,
-                    })
-                    .await?;
+                    };
+                    let sink = BufferSink::open(buffer_config.clone()).await?;
                     let shared = std::sync::Arc::new(SharedBufferSink {
                         inner: tokio::sync::Mutex::new(Some(sink)),
                     });
                     config.ingest_sinks.insert(index, shared.clone());
+                    if writer {
+                        let setup = async {
+                            let runner = IngestRunner::new(
+                                &target,
+                                WriterConfig::default(),
+                                IngestConfig {
+                                    poll_interval: Duration::from_millis(500),
+                                },
+                            );
+                            let resume_from = runner.resume_from().await?;
+                            let source = BufferSource::open(buffer_config, resume_from).await?;
+                            Ok::<_, Error>((runner, source))
+                        }
+                        .await;
+                        match setup {
+                            Ok((runner, source)) => {
+                                ingest_runner = Some(runner);
+                                ingest_source = Some(source);
+                                maintenance_index = Some(target);
+                            }
+                            Err(e) => {
+                                if let Err(close_error) = shared.close().await {
+                                    eprintln!("spock: closing buffer sink failed: {close_error}");
+                                }
+                                return Err(e.into());
+                            }
+                        }
+                    }
                     Some(shared)
                 }
                 None => {
@@ -750,24 +1017,23 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("spock: serving {ns} on http://{}", listener.local_addr()?);
-            let stop = async {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-                let term = async {
-                    match term.as_mut() {
-                        Some(t) => {
-                            t.recv().await;
-                        }
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    () = term => {}
-                }
-            };
+            #[cfg(feature = "ingest")]
+            if writer {
+                serve_writer(
+                    namespace,
+                    config,
+                    listener,
+                    buffer_sink.expect("writer mode opens the buffer sink"),
+                    ingest_runner.expect("writer mode builds the ingest runner"),
+                    ingest_source.expect("writer mode opens the buffer source"),
+                    maintenance_index.expect("writer mode has the ingest index"),
+                    maintenance_secs,
+                )
+                .await?;
+                return Ok(());
+            }
             let cache = config.reader.cache.clone();
-            let served = spock::server::serve(namespace, config, listener, stop).await;
+            let served = spock::server::serve(namespace, config, listener, shutdown_signal()).await;
             #[cfg(feature = "ingest")]
             let sink_closed = match &buffer_sink {
                 Some(sink) => sink.close().await,
@@ -830,23 +1096,7 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             );
             let resume_from = runner.resume_from().await?;
             let mut source = BufferSource::open(config, resume_from).await?;
-            let stop = async {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-                let term = async {
-                    match term.as_mut() {
-                        Some(t) => {
-                            t.recv().await;
-                        }
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    () = term => {}
-                }
-            };
-            let outcome = runner.run(&mut source, stop).await;
+            let outcome = runner.run(&mut source, shutdown_signal()).await;
             let closed = source.close().await;
             let report = match outcome {
                 Ok(report) => {
