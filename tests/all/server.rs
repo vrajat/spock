@@ -4,11 +4,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "ingest")]
+use std::collections::HashMap;
+#[cfg(feature = "ingest")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(feature = "ingest")]
+use async_trait::async_trait;
+#[cfg(feature = "ingest")]
+use bytes::Bytes;
 use serde_json::{Value, json};
 use spock::cache::CacheConfig;
 use spock::catalog::{IndexRef, Namespace, Root};
+#[cfg(feature = "ingest")]
+use spock::format::analysis::AnalyzerConfig;
+#[cfg(feature = "ingest")]
+use spock::format::schema::TimestampConfig;
+#[cfg(feature = "ingest")]
+use spock::format::synonyms::SynonymConfig;
+#[cfg(feature = "ingest")]
+use spock::ingest::buffer::{BufferConfig, BufferSink, BufferSource, BufferStore};
+#[cfg(feature = "ingest")]
+use spock::ingest::{BatchSink, BatchSource, BufferedBatch};
 use spock::server::{ServerConfig, serve};
 use spock::storage::Kind;
+#[cfg(feature = "ingest")]
+use spock::writer::ingest::{IngestConfig, IngestRunner};
 use spock::writer::{Writer, WriterConfig};
 use tempfile::TempDir;
 
@@ -96,6 +117,16 @@ impl Server {
             .await;
         assert_eq!(status, 200, "{v}");
         v
+    }
+
+    /// Stops the server and waits for its task to release the state it holds.
+    #[cfg(feature = "ingest")]
+    async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.task.abort();
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -539,4 +570,293 @@ async fn two_indexes_in_one_server_share_one_cache() {
     cfg.reader.cache.close().await.unwrap();
     other.open().await.unwrap();
     other.close().await.unwrap();
+}
+
+/// Counts accepted `_bulk` puts and owns the real `BufferSink` so the test can close it.
+#[cfg(feature = "ingest")]
+struct CountingSink {
+    inner: tokio::sync::Mutex<Option<BufferSink>>,
+    puts: AtomicUsize,
+}
+
+#[cfg(feature = "ingest")]
+impl CountingSink {
+    fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
+    }
+
+    async fn close(&self) {
+        self.inner
+            .lock()
+            .await
+            .take()
+            .expect("sink already closed")
+            .close()
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "ingest")]
+#[async_trait]
+impl BatchSink for CountingSink {
+    async fn put(&self, payload: Bytes) -> spock::Result<()> {
+        let inner = self.inner.lock().await;
+        inner.as_ref().expect("sink closed").put(payload).await?;
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Signals once `expected` batches have been acknowledged.
+#[cfg(feature = "ingest")]
+struct AckingSource {
+    inner: BufferSource,
+    expected: usize,
+    acked: usize,
+    ready: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(feature = "ingest")]
+#[async_trait]
+impl BatchSource for AckingSource {
+    async fn next_batch(&mut self) -> spock::Result<Option<BufferedBatch>> {
+        self.inner.next_batch().await
+    }
+
+    async fn ack(&mut self, seq: u64) -> spock::Result<()> {
+        self.inner.ack(seq).await?;
+        self.acked += 1;
+        if self.acked == self.expected {
+            self.ready.notify_one();
+        }
+        Ok(())
+    }
+}
+
+/// `POST /{index}/_bulk` and `POST /_bulk` validate against the HTTP body limit, write through
+/// a configured `BufferSink`, are committed by an `IngestRunner`, and become searchable; each
+/// rejected request returns an OpenSearch error and never reaches the sink.
+#[cfg(feature = "ingest")]
+#[tokio::test]
+async fn http_bulk_ingest_reaches_search() {
+    let dir = TempDir::new().unwrap();
+    let ns = root(dir.path()).namespace("ns").unwrap();
+    let index = ns.index("idx").unwrap();
+    Writer::create_index_with_timestamp(
+        &index,
+        &AnalyzerConfig::legacy(),
+        &SynonymConfig::default(),
+        &TimestampConfig::new("@timestamp"),
+    )
+    .await
+    .unwrap();
+
+    let buffer_dir = TempDir::new().unwrap();
+    let buffer_config =
+        BufferConfig::new(BufferStore::Local(buffer_dir.path().display().to_string()));
+    let sink = Arc::new(CountingSink {
+        inner: tokio::sync::Mutex::new(Some(
+            BufferSink::open(buffer_config.clone()).await.unwrap(),
+        )),
+        puts: AtomicUsize::new(0),
+    });
+
+    let mut cfg = config(Duration::ZERO);
+    cfg.max_request_bytes = 512;
+    cfg.ingest_sinks = HashMap::from([("idx".to_string(), sink.clone() as Arc<dyn BatchSink>)]);
+    let server = Server::start(ns.clone(), cfg).await;
+
+    let oversized = format!(
+        "{{\"index\":{{\"_index\":\"idx\",\"_id\":\"big\"}}}}\n\
+         {{\"title\":\"t\",\"body\":\"{}\"}}\n",
+        "x".repeat(600)
+    );
+    let invalid: Vec<(&str, String, u16)> = vec![
+        // Empty body.
+        ("/idx/_bulk", String::new(), 400),
+        // Malformed source line.
+        (
+            "/idx/_bulk",
+            "{\"index\":{\"_id\":\"x\"}}\n{not json\n".to_string(),
+            400,
+        ),
+        // Path-less `_bulk` without `_index` on its action lines.
+        (
+            "/_bulk",
+            "{\"index\":{\"_id\":\"x\"}}\n{\"title\":\"t\",\"body\":\"b\"}\n".to_string(),
+            400,
+        ),
+        // Path-less `_bulk` targeting two indexes.
+        (
+            "/_bulk",
+            "{\"index\":{\"_index\":\"idx\",\"_id\":\"x\"}}\n{\"title\":\"t\",\"body\":\"b\"}\n\
+             {\"index\":{\"_index\":\"other\",\"_id\":\"y\"}}\n{\"title\":\"t\",\"body\":\"b\"}\n"
+                .to_string(),
+            400,
+        ),
+        // Path index disagrees with the action `_index`.
+        (
+            "/idx/_bulk",
+            "{\"index\":{\"_index\":\"other\",\"_id\":\"x\"}}\n{\"title\":\"t\",\"body\":\"b\"}\n"
+                .to_string(),
+            400,
+        ),
+        // A string timestamp violates the target index's timestamp contract.
+        (
+            "/idx/_bulk",
+            "{\"index\":{\"_id\":\"x\"}}\n\
+             {\"title\":\"t\",\"body\":\"b\",\"@timestamp\":\"not-a-number\"}\n"
+                .to_string(),
+            400,
+        ),
+        // Target index has no configured sink.
+        (
+            "/missing/_bulk",
+            "{\"index\":{\"_id\":\"x\"}}\n{\"title\":\"t\",\"body\":\"b\"}\n".to_string(),
+            404,
+        ),
+        // Body larger than `max_request_bytes`.
+        ("/idx/_bulk", oversized, 413),
+    ];
+    for (path, raw, expected) in &invalid {
+        let (status, ctype, body) = server
+            .send("POST", path, Some(&Value::String(raw.clone())))
+            .await;
+        assert_eq!(status, *expected, "POST {path}: {body}");
+        assert!(
+            ctype.starts_with("application/json"),
+            "POST {path}: content type {ctype:?}"
+        );
+        assert!(
+            body["error"].is_object(),
+            "POST {path}: no error object in {body}"
+        );
+    }
+    assert_eq!(sink.puts(), 0, "a rejected request reached the sink");
+
+    // Index `a` and create `b` under the path index.
+    let (status, ctype, body) = server
+        .send(
+            "POST",
+            "/idx/_bulk",
+            Some(&Value::String(
+                "{\"index\":{\"_id\":\"a\"}}\n\
+                 {\"title\":\"Alpha\",\"body\":\"first document\",\"lang\":\"en\"}\n\
+                 {\"create\":{\"_id\":\"b\"}}\n\
+                 {\"title\":\"Beta\",\"body\":\"second document\",\"@timestamp\":1700000000000}\n"
+                    .to_string(),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    assert_eq!(body["errors"], false, "{body}");
+    assert!(body["took"].is_u64(), "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["index"]["_index"], "idx");
+    assert_eq!(items[0]["index"]["_id"], "a");
+    assert_eq!(items[0]["index"]["status"], 201);
+    assert_eq!(items[0]["index"]["result"], "created");
+    assert_eq!(items[1]["create"]["_index"], "idx");
+    assert_eq!(items[1]["create"]["_id"], "b");
+    assert_eq!(items[1]["create"]["status"], 201);
+    assert_eq!(items[1]["create"]["result"], "created");
+    assert_eq!(sink.puts(), 1);
+
+    // Index `c` and delete `b` with `_index` on every action line.
+    let (status, ctype, body) = server
+        .send(
+            "POST",
+            "/_bulk",
+            Some(&Value::String(
+                "{\"index\":{\"_index\":\"idx\",\"_id\":\"c\"}}\n\
+                 {\"title\":\"Gamma\",\"body\":\"third document\"}\n\
+                 {\"delete\":{\"_index\":\"idx\",\"_id\":\"b\"}}\n"
+                    .to_string(),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(ctype.starts_with("application/json"), "{ctype}");
+    assert_eq!(body["errors"], false, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{body}");
+    assert_eq!(items[0]["index"]["_index"], "idx");
+    assert_eq!(items[0]["index"]["_id"], "c");
+    assert_eq!(items[0]["index"]["status"], 201);
+    assert_eq!(items[0]["index"]["result"], "created");
+    assert_eq!(items[1]["delete"]["_index"], "idx");
+    assert_eq!(items[1]["delete"]["_id"], "b");
+    assert_eq!(items[1]["delete"]["status"], 200);
+    assert_eq!(items[1]["delete"]["result"], "deleted");
+    assert_eq!(sink.puts(), 2);
+
+    server.shutdown().await;
+    sink.close().await;
+
+    // Each accepted HTTP request is one buffer batch, committed by the runner.
+    let writer = WriterConfig::default();
+    let ingest = IngestConfig {
+        poll_interval: Duration::from_millis(10),
+    };
+    let resume_from = IngestRunner::new(&index, writer.clone(), ingest.clone())
+        .resume_from()
+        .await
+        .unwrap();
+    assert_eq!(resume_from, 0);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let mut source = AckingSource {
+        inner: BufferSource::open(buffer_config, resume_from)
+            .await
+            .unwrap(),
+        expected: 2,
+        acked: 0,
+        ready: ready.clone(),
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner_index = index.clone();
+    let runner_task = tokio::spawn(async move {
+        let runner = IngestRunner::new(&runner_index, writer, ingest);
+        let result = runner
+            .run(&mut source, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        (result, source)
+    });
+    tokio::time::timeout(Duration::from_secs(10), ready.notified())
+        .await
+        .expect("ingest did not acknowledge both batches");
+    shutdown_tx.send(()).unwrap();
+    let (result, source) = runner_task.await.unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.batches, 2);
+    assert_eq!(report.last_batch_id, Some(2));
+    source.inner.close().await.unwrap();
+
+    // A fresh read-only server sees exactly the accepted docs.
+    let read = Server::start(ns, config(Duration::ZERO)).await;
+    let v = read.get("/idx/_search").await;
+    assert_eq!(v["hits"]["total"]["value"], 2, "{v}");
+    let mut hits: Vec<_> = v["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["_id"].as_str().unwrap().to_string(),
+                hit["_source"]["title"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    hits.sort();
+    assert_eq!(
+        hits,
+        [
+            ("a".to_string(), "Alpha".to_string()),
+            ("c".to_string(), "Gamma".to_string()),
+        ]
+    );
 }

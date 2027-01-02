@@ -3,10 +3,12 @@
 //! `GET /` (an OpenSearch-compatible cluster info shape so Grafana detects OpenSearch),
 //! `GET|POST /{index}/_search`, `GET|POST /{index}/_count`, `GET /{index}/_doc/{id}`,
 //! `POST /_msearch`, `GET /{index}/_mapping`, `GET /{index}/_field_caps`, `GET /_cat/indices`
-//! and `GET /{index}/_settings/{name}`. The server only reads. Indexes open on first use and
-//! are kept; each request pins the view that is current when it starts, and the first request
-//! after the refresh interval re-reads the root and moves the index to a new head if there is
-//! one.
+//! and `GET /{index}/_settings/{name}`. With the `ingest` feature, `POST /_bulk` and
+//! `POST /{index}/_bulk` are also registered: they validate a batch against the target
+//! index's contract and write it to that index's configured sink, while the read routes stay
+//! read-only. Indexes open on first use and are kept; each request pins the view that is
+//! current when it starts, and the first request after the refresh interval re-reads the root
+//! and moves the index to a new head if there is one.
 //!
 //! Request work is bounded: [`ServerConfig::max_request_bytes`] caps any request body (a
 //! larger body is a 413 `content_too_large_exception` before any index read), and
@@ -21,6 +23,8 @@
 //! cache also flushes registered blocks on a timer, so even a future that is polled once and
 //! then parked cannot stall the reads that wait on its blocks.
 
+#[cfg(feature = "ingest")]
+mod bulk;
 mod discovery;
 mod handlers;
 mod index;
@@ -47,7 +51,7 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_MSEARCH_ITEMS: usize = 64;
 
 /// Server settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Reader settings of every index. The Foyer cache in `reader.cache` is opened once and
     /// shared by every index.
@@ -60,6 +64,26 @@ pub struct ServerConfig {
     /// Largest accepted `_msearch` item count (header/body pairs). Larger requests get a 400
     /// `illegal_argument_exception` before parsing or executing any item. Default 64.
     pub max_msearch_items: usize,
+    /// Sinks that accept `_bulk` requests, by index name. An index without a sink is a 404.
+    #[cfg(feature = "ingest")]
+    pub ingest_sinks:
+        std::collections::HashMap<String, std::sync::Arc<dyn crate::ingest::BatchSink>>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("ServerConfig");
+        d.field("reader", &self.reader)
+            .field("refresh", &self.refresh)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_msearch_items", &self.max_msearch_items);
+        #[cfg(feature = "ingest")]
+        d.field(
+            "ingest_sinks",
+            &self.ingest_sinks.keys().collect::<Vec<_>>(),
+        );
+        d.finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -69,6 +93,8 @@ impl Default for ServerConfig {
             refresh: Duration::from_secs(1),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_msearch_items: DEFAULT_MAX_MSEARCH_ITEMS,
+            #[cfg(feature = "ingest")]
+            ingest_sinks: std::collections::HashMap::new(),
         }
     }
 }
@@ -139,7 +165,7 @@ pub fn router_with(namespace: Namespace, config: ServerConfig) -> Router {
         config,
         indexes: Mutex::default(),
     });
-    Router::new()
+    let router = Router::new()
         .route("/", get(handlers::info))
         .route(
             "/{index}/_search",
@@ -154,7 +180,12 @@ pub fn router_with(namespace: Namespace, config: ServerConfig) -> Router {
         .route("/{index}/_mapping", get(discovery::mapping))
         .route("/{index}/_field_caps", get(discovery::field_caps))
         .route("/_cat/indices", get(discovery::cat_indices))
-        .route("/{index}/_settings/{name}", get(discovery::settings))
+        .route("/{index}/_settings/{name}", get(discovery::settings));
+    #[cfg(feature = "ingest")]
+    let router = router
+        .route("/_bulk", post(bulk::bulk))
+        .route("/{index}/_bulk", post(bulk::bulk_index));
+    router
         .fallback(handlers::not_found)
         .layer(DefaultBodyLimit::max(max_request_bytes))
         .layer(axum::middleware::map_response(handlers::json_errors))

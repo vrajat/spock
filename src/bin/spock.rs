@@ -10,12 +10,16 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
+#[cfg(all(feature = "server", feature = "ingest"))]
+use spock::catalog::SpockCatalog;
 use spock::catalog::{IndexRef, Root};
 use spock::format::TimestampConfig;
 use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, AnalyzerConfig};
 use spock::format::schema::Attr;
 use spock::format::schema::PartitionGranularity;
 use spock::format::synonyms::SynonymConfig;
+#[cfg(all(feature = "server", feature = "ingest"))]
+use spock::ingest::buffer::BufferSink;
 #[cfg(feature = "ingest")]
 use spock::ingest::buffer::{BufferConfig, BufferSource, BufferStore};
 use spock::maintainer::{
@@ -222,6 +226,33 @@ enum Command {
         /// Largest accepted `_msearch` item count (header/body pairs); more return a 400 error.
         #[arg(long, default_value_t = spock::server::DEFAULT_MAX_MSEARCH_ITEMS)]
         max_msearch_items: usize,
+        /// Index that accepts `_bulk` writes into the buffer; without it the server is read-only.
+        /// Consume the buffer with `spock ingest` without `--append-only` (that mode rejects `_bulk` deletes).
+        #[cfg(feature = "ingest")]
+        #[arg(long)]
+        ingest_index: Option<String>,
+        /// Local directory of the ingest buffer store (requires --ingest-index); conflicts with
+        /// the S3 buffer options.
+        #[cfg(feature = "ingest")]
+        #[arg(long, conflicts_with_all = ["buffer_bucket", "buffer_region"])]
+        buffer_dir: Option<PathBuf>,
+        /// S3 bucket of the ingest buffer store (requires --ingest-index and --buffer-region).
+        #[cfg(feature = "ingest")]
+        #[arg(long, requires = "buffer_region")]
+        buffer_bucket: Option<String>,
+        /// S3 region of the ingest buffer store (requires --ingest-index and --buffer-bucket).
+        #[cfg(feature = "ingest")]
+        #[arg(long, requires = "buffer_bucket")]
+        buffer_region: Option<String>,
+        /// Path prefix for buffered `_bulk` batch payloads (requires --ingest-index).
+        #[cfg(feature = "ingest")]
+        #[arg(long, default_value = "ingest")]
+        buffer_prefix: String,
+        /// Path of the buffer queue manifest (requires --ingest-index);
+        /// defaults to `<buffer-prefix>/manifest`.
+        #[cfg(feature = "ingest")]
+        #[arg(long)]
+        buffer_manifest: Option<String>,
     },
     /// Consume buffered batches and load them into the index until interrupted.
     ///
@@ -282,6 +313,35 @@ impl<E: Into<Error>> From<E> for Failure {
     fn from(e: E) -> Failure {
         let e = e.into();
         Failure(exit_code(&e), e)
+    }
+}
+
+/// A buffer sink shared with the server, closed once after serving ends.
+#[cfg(all(feature = "server", feature = "ingest"))]
+struct SharedBufferSink {
+    inner: tokio::sync::Mutex<Option<BufferSink>>,
+}
+
+#[cfg(all(feature = "server", feature = "ingest"))]
+impl SharedBufferSink {
+    async fn close(&self) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        match guard.take() {
+            Some(sink) => sink.close().await,
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(feature = "server", feature = "ingest"))]
+#[async_trait::async_trait]
+impl spock::ingest::BatchSink for SharedBufferSink {
+    async fn put(&self, payload: bytes::Bytes) -> Result<()> {
+        let guard = self.inner.lock().await;
+        match guard.as_ref() {
+            Some(sink) => <BufferSink as spock::ingest::BatchSink>::put(sink, payload).await,
+            None => Err(Error::Invalid("ingest buffer sink is closed".into())),
+        }
     }
 }
 
@@ -590,6 +650,18 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             first_read,
             max_request_bytes,
             max_msearch_items,
+            #[cfg(feature = "ingest")]
+            ingest_index,
+            #[cfg(feature = "ingest")]
+            buffer_dir,
+            #[cfg(feature = "ingest")]
+            buffer_bucket,
+            #[cfg(feature = "ingest")]
+            buffer_region,
+            #[cfg(feature = "ingest")]
+            buffer_prefix,
+            #[cfg(feature = "ingest")]
+            buffer_manifest,
         } => {
             let (root, ns, _) = a.parts()?;
             let ns = ns.ok_or_else(|| {
@@ -622,6 +694,56 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             if let Some(n) = first_read {
                 config.reader.first_read = n;
             }
+            #[cfg(feature = "ingest")]
+            let buffer_sink = match ingest_index {
+                Some(index) => {
+                    let target = namespace.index(&index)?;
+                    SpockCatalog::new(Root::from_store(root.store().clone()))
+                        .head(&target)
+                        .await?;
+                    let store = match (buffer_dir, buffer_bucket, buffer_region) {
+                        (Some(dir), None, None) => {
+                            BufferStore::Local(dir.to_string_lossy().into_owned())
+                        }
+                        (None, Some(bucket), Some(region)) => BufferStore::S3 { region, bucket },
+                        _ => {
+                            return Err(Error::Invalid(
+                                "give --buffer-dir, or both --buffer-bucket and --buffer-region"
+                                    .into(),
+                            )
+                            .into());
+                        }
+                    };
+                    let manifest_path = buffer_manifest.unwrap_or_else(|| {
+                        format!("{}/manifest", buffer_prefix.trim_end_matches('/'))
+                    });
+                    let sink = BufferSink::open(BufferConfig {
+                        store,
+                        data_path_prefix: buffer_prefix,
+                        manifest_path,
+                    })
+                    .await?;
+                    let shared = std::sync::Arc::new(SharedBufferSink {
+                        inner: tokio::sync::Mutex::new(Some(sink)),
+                    });
+                    config.ingest_sinks.insert(index, shared.clone());
+                    Some(shared)
+                }
+                None => {
+                    if buffer_dir.is_some()
+                        || buffer_bucket.is_some()
+                        || buffer_region.is_some()
+                        || buffer_manifest.is_some()
+                        || buffer_prefix != "ingest"
+                    {
+                        return Err(Error::Invalid(
+                            "buffer options (--buffer-dir, --buffer-bucket, --buffer-region, --buffer-prefix, --buffer-manifest) require --ingest-index".into(),
+                        )
+                        .into());
+                    }
+                    None
+                }
+            };
             let listener = tokio::net::TcpListener::bind(listen).await?;
             eprintln!("spock: serving {ns} on http://{}", listener.local_addr()?);
             let stop = async {
@@ -642,7 +764,23 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             };
             let cache = config.reader.cache.clone();
             let served = spock::server::serve(namespace, config, listener, stop).await;
-            served.and(cache.close().await)?;
+            #[cfg(feature = "ingest")]
+            let sink_closed = match &buffer_sink {
+                Some(sink) => sink.close().await,
+                None => Ok(()),
+            };
+            #[cfg(not(feature = "ingest"))]
+            let sink_closed: Result<()> = Ok(());
+            let cache_closed = cache.close().await;
+            if let Err(e) = served {
+                return Err(e.into());
+            }
+            if let Err(e) = sink_closed {
+                return Err(e.into());
+            }
+            if let Err(e) = cache_closed {
+                return Err(e.into());
+            }
         }
         #[cfg(feature = "ingest")]
         Command::Ingest {
