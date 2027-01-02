@@ -3,3 +3,77 @@ rust = { version = "stable", profile = "default" }
 python = "3.11"
 uv = "latest"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.155"
+
+[tasks.release]
+description = "Tag and push a release to rkvv then origin (triggers the GitHub release workflow)"
+usage = '''
+arg "<version>" help="Release version, with or without a leading v (for example 0.1.0 or v0.1.0)"
+flag "-n --dry-run" help="Print the commands without creating the tag or pushing"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+raw="${usage_version?}"
+version="${raw#v}"
+case "$version" in
+  ""|*[!0-9A-Za-z._-]*)
+    echo "release: invalid version: ${raw} (use for example 0.1.0 or v0.1.0)" >&2
+    exit 1
+    ;;
+esac
+tag="v${version}"
+
+if [ ! -f .github/workflows/release.yml ]; then
+  echo "release: .github/workflows/release.yml is missing at the repository root" >&2
+  exit 1
+fi
+
+if ! git diff --quiet || ! git diff --cached --quiet; then
+  echo "release: working tree has uncommitted changes; commit or stash them before tagging ${tag}" >&2
+  exit 1
+fi
+
+if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+  echo "release: tag ${tag} already exists locally" >&2
+  exit 1
+fi
+
+remotes=(rkvv origin)
+for remote in "${remotes[@]}"; do
+  if ! git remote get-url "${remote}" >/dev/null 2>&1; then
+    echo "release: remote ${remote} is not configured" >&2
+    exit 1
+  fi
+done
+
+if [ "${usage_dry_run:-false}" = "true" ]; then
+  echo "git tag -a ${tag} -m \"spock ${tag}\""
+  for remote in "${remotes[@]}"; do
+    echo "git push ${remote} refs/tags/${tag}"
+  done
+  exit 0
+fi
+
+for remote in "${remotes[@]}"; do
+  set +e
+  git ls-remote --exit-code --tags "${remote}" "refs/tags/${tag}" >/dev/null 2>&1
+  rc=$?
+  set -e
+  if [ "${rc}" -eq 0 ]; then
+    echo "release: tag ${tag} already exists on ${remote}" >&2
+    exit 1
+  elif [ "${rc}" -ne 2 ]; then
+    echo "release: could not query tags on ${remote} (git ls-remote exit ${rc})" >&2
+    exit 1
+  fi
+done
+
+git tag -a "${tag}" -m "spock ${tag}"
+for remote in "${remotes[@]}"; do
+  git push "${remote}" "refs/tags/${tag}"
+done
+printf 'Pushed %s to rkvv and origin; the Release workflow will build the binaries, publish the GitHub Release, and push the GHCR image.\n' "${tag}"
+'''
