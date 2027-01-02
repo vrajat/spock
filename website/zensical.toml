@@ -13,6 +13,7 @@ nav = [
   {"What it costs to serve" = "cost.md"},
   {"Do reads scale?" = "scale.md"},
   {"Quickstart" = "quickstart.md"},
+  {"Installation" = "installation.md"},
   {"Architecture" = [
     {"Overview" = "architecture.md"},
     {"Storage layout" = "how-it-works/layout.md"},

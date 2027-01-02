@@ -1,0 +1,13 @@
+.git
+.github
+.worktree*
+target
+website
+howsearchengineswork
+docs
+engg
+fixtures
+tests
+scripts
+tools
+ops
