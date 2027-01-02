@@ -32,6 +32,9 @@ use crate::table::settle::settle;
 use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder, live_segments_at_counted};
 use crate::{Error, Result};
 
+/// Table property set to `"true"` when `spock ingest` manages the index.
+pub const INGEST_MANAGED: &str = "spock.ingest-managed";
+
 /// The last committed batch id stored on `table`, or `None` when none has been recorded.
 pub(crate) fn last_batch_id(table: &Table) -> Result<Option<u64>> {
     let Some(value) = table.metadata().properties().get(LAST_BATCH_ID) else {
@@ -388,6 +391,37 @@ impl Writer {
         Err(Error::Conflict)
     }
 
+    /// Marks the index as managed by `spock ingest`, so direct loads reject writes unless
+    /// forced. Retries the metadata commit on `Conflict`.
+    #[cfg(feature = "ingest")]
+    pub(crate) async fn mark_ingest_managed(&self) -> Result<()> {
+        for _ in 0..self.config.max_attempts {
+            let (head, table) = self.catalog.head(&self.index).await?;
+            if table
+                .metadata()
+                .properties()
+                .get(INGEST_MANAGED)
+                .map(String::as_str)
+                == Some("true")
+            {
+                return Ok(());
+            }
+            let base_location = head.pointer.metadata_location.clone();
+            let mut builder = table.metadata().clone().into_builder(Some(base_location));
+            builder = builder.set_properties(HashMap::from([(
+                INGEST_MANAGED.to_string(),
+                "true".to_string(),
+            )]))?;
+            let metadata = builder.build()?.metadata;
+            match self.catalog.commit(&self.index, &head, metadata).await {
+                Ok(_) => return Ok(()),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
     /// Loads the batch read from `input` (stdin): it is copied to a temp file first, because
     /// pass 2 reads it again.
     pub async fn load_reader<R: Read + Send + 'static>(
@@ -395,11 +429,30 @@ impl Writer {
         input: R,
         batch_id: u64,
     ) -> Result<LoadReport> {
+        self.load_reader_inner(input, batch_id, false).await
+    }
+
+    /// [`Writer::load_reader`] for `spock ingest`: bypasses the ingest-managed guard.
+    #[cfg(feature = "ingest")]
+    pub(crate) async fn load_reader_ingest<R: Read + Send + 'static>(
+        &self,
+        input: R,
+        batch_id: u64,
+    ) -> Result<LoadReport> {
+        self.load_reader_inner(input, batch_id, true).await
+    }
+
+    async fn load_reader_inner<R: Read + Send + 'static>(
+        &self,
+        input: R,
+        batch_id: u64,
+        allow_managed: bool,
+    ) -> Result<LoadReport> {
         let dir = self.config.temp_dir.clone();
         let tmp = tokio::task::spawn_blocking(move || copy_to_temp(input, dir.as_deref()))
             .await
             .map_err(join_error)??;
-        let result = self.load(tmp.path(), batch_id).await;
+        let result = self.load_inner(tmp.path(), batch_id, allow_managed).await;
         tokio::task::spawn_blocking(move || drop(tmp))
             .await
             .map_err(join_error)?;
@@ -408,13 +461,22 @@ impl Writer {
 
     /// Loads the batch file at `path` (`.jsonl` or `.jsonl.gz`) as batch `batch_id`.
     pub async fn load(&self, path: &Path, batch_id: u64) -> Result<LoadReport> {
+        self.load_inner(path, batch_id, false).await
+    }
+
+    async fn load_inner(
+        &self,
+        path: &Path,
+        batch_id: u64,
+        allow_managed: bool,
+    ) -> Result<LoadReport> {
         if self.config.heap_mib < MIN_HEAP_MIB {
             return Err(Error::Invalid(format!(
                 "heap_mib must be at least {MIN_HEAP_MIB}"
             )));
         }
         let (timestamp, granularity, partition_spec_id, timestamp_metrics) =
-            self.index_contracts().await?;
+            self.index_contracts(allow_managed).await?;
         let plan = Arc::new(self.plan(path, &timestamp).await?);
         if self.config.append_only && plan.is_empty() {
             return Err(Error::Invalid("batch is empty".into()));
@@ -559,8 +621,12 @@ impl Writer {
     }
 
     /// Reads and validates the index's timestamp-field contract from its metadata.
-    async fn index_contracts(&self) -> Result<(TimestampConfig, PartitionGranularity, i32, bool)> {
+    async fn index_contracts(
+        &self,
+        allow_managed: bool,
+    ) -> Result<(TimestampConfig, PartitionGranularity, i32, bool)> {
         let (_, table) = self.catalog.head(&self.index).await?;
+        self.check_ingest_managed(&table, allow_managed)?;
         let properties = table.metadata().properties();
         let timestamp =
             TimestampConfig::from_property(properties.get(TIMESTAMP_PROPERTY).map(String::as_str))?;
@@ -600,6 +666,25 @@ impl Writer {
         let builder = SnapshotBuilder::new(&self.catalog, &self.index).await?;
         self.check_batch_id(builder.table(), batch_id, first)?;
         Ok(builder)
+    }
+
+    /// Refuses direct loads of an index managed by `spock ingest`, unless forced or the caller
+    /// is the ingest runner.
+    fn check_ingest_managed(&self, table: &Table, allow_managed: bool) -> Result<()> {
+        let managed = table
+            .metadata()
+            .properties()
+            .get(INGEST_MANAGED)
+            .map(String::as_str)
+            == Some("true");
+        if managed && !allow_managed && !self.config.force {
+            return Err(Error::Invalid(format!(
+                "{}: index is managed by `spock ingest`; write through `spock ingest` \
+                 or pass `--force` to `spock load`",
+                self.index.url()
+            )));
+        }
+        Ok(())
     }
 
     /// Refuses a batch id that is not greater than the head's, unless forced: `Invalid` the

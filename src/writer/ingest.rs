@@ -28,10 +28,11 @@ impl Default for IngestConfig {
     }
 }
 
-/// What an ingestion run committed and acknowledged.
+/// What an ingestion run processed and acknowledged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IngestReport {
-    /// Batches committed and acknowledged.
+    /// Batches processed and acknowledged (including batches already committed by a fenced
+    /// consumer during handoff recovery).
     pub batches: u64,
     /// Batch id of the last committed batch, if any.
     pub last_batch_id: Option<u64>,
@@ -70,6 +71,7 @@ impl IngestRunner {
         shutdown: impl Future<Output = ()>,
     ) -> Result<IngestReport> {
         tokio::pin!(shutdown);
+        self.writer.mark_ingest_managed().await?;
         let mut report = IngestReport::default();
         loop {
             let batch = tokio::select! {
@@ -88,9 +90,22 @@ impl IngestRunner {
             let batch_id = seq.checked_add(1).ok_or_else(|| {
                 Error::Buffer(format!("batch sequence {seq} overflows the batch id"))
             })?;
-            self.writer
-                .load_reader(Cursor::new(payload), batch_id)
-                .await?;
+            match self
+                .writer
+                .load_reader_ingest(Cursor::new(payload), batch_id)
+                .await
+            {
+                Ok(_) => {}
+                Err(e @ Error::Invalid(_)) | Err(e @ Error::LostRace { .. }) => {
+                    // An older fenced consumer may have won the commit for this batch id even
+                    // after its ack failed. If the batch id is already committed, ack confirms
+                    // this consumer is active and unfenced.
+                    if self.resume_from().await? < batch_id {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
             source.ack(seq).await?;
             report.batches += 1;
             report.last_batch_id = Some(batch_id);

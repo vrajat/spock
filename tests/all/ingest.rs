@@ -1,6 +1,8 @@
 //! Issue #82: streaming ingest crash recovery, concurrent merge rebase, and consumer fencing.
+//! Issue #89: fenced-consumer late-commit recovery and the ingest-managed guard.
 
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +17,8 @@ use spock::maintainer::{MergeConfig, MergeMode, MergePolicyConfig, Merger};
 use spock::query::search::SearchRequest;
 use spock::reader::{Reader, ReaderConfig};
 use spock::table::snapshot::LAST_BATCH_ID;
-use spock::writer::ingest::{IngestConfig, IngestRunner};
-use spock::writer::{Pause, Writer, WriterConfig};
+use spock::writer::ingest::{IngestConfig, IngestReport, IngestRunner};
+use spock::writer::{Failpoint, INGEST_MANAGED, Pause, Step, Writer, WriterConfig};
 use spock::{Error, Result};
 use tempfile::TempDir;
 use tokio::sync::{Notify, oneshot};
@@ -39,13 +41,15 @@ fn payload(id: &str) -> Bytes {
     Bytes::from(format!("{line}\n"))
 }
 
-async fn last_batch_id(index: &IndexRef) -> Option<u64> {
+async fn property(index: &IndexRef, name: &str) -> Option<String> {
     let catalog = SpockCatalog::new(Root::from_store(index.store().clone()));
     let (_, table) = catalog.head(index).await.unwrap();
-    table
-        .metadata()
-        .properties()
-        .get(LAST_BATCH_ID)
+    table.metadata().properties().get(name).cloned()
+}
+
+async fn last_batch_id(index: &IndexRef) -> Option<u64> {
+    property(index, LAST_BATCH_ID)
+        .await
         .and_then(|value| value.parse().ok())
 }
 
@@ -71,6 +75,44 @@ async fn wait_signal(signal: &Notify, what: &str) {
     tokio::time::timeout(Duration::from_secs(10), signal.notified())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+async fn wait_pause(pause: &Pause, what: &str) {
+    tokio::time::timeout(Duration::from_secs(10), pause.reached())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+async fn task_result<T>(task: tokio::task::JoinHandle<T>, what: &str) -> T {
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .expect("task panicked")
+}
+
+fn writer_config(failpoint: Option<Failpoint>) -> WriterConfig {
+    WriterConfig {
+        heap_mib: 46,
+        failpoint,
+        ..WriterConfig::default()
+    }
+}
+
+fn ingest_config() -> IngestConfig {
+    IngestConfig {
+        poll_interval: Duration::from_millis(10),
+    }
+}
+
+async fn buffer_with(ids: &[&str]) -> (TempDir, BufferConfig) {
+    let dir = TempDir::new().unwrap();
+    let config = BufferConfig::new(BufferStore::Local(dir.path().display().to_string()));
+    let sink = BufferSink::open(config.clone()).await.unwrap();
+    for id in ids {
+        sink.put(payload(id)).await.unwrap();
+    }
+    sink.close().await.unwrap();
+    (dir, config)
 }
 
 /// A source whose ack fails without acknowledging, as if the process crashed after commit.
@@ -120,6 +162,63 @@ impl<S: BatchSource> BatchSource for GateSource<S> {
         }
         Ok(())
     }
+}
+
+/// Signals shutdown once the configured sequence is acknowledged.
+struct ShutdownAfterAck<S> {
+    inner: S,
+    last_seq: u64,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl<S> ShutdownAfterAck<S> {
+    fn new(inner: S, last_seq: u64) -> (Self, oneshot::Receiver<()>) {
+        let (shutdown, receiver) = oneshot::channel();
+        (
+            Self {
+                inner,
+                last_seq,
+                shutdown: Some(shutdown),
+            },
+            receiver,
+        )
+    }
+
+    fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+#[async_trait]
+impl<S: BatchSource> BatchSource for ShutdownAfterAck<S> {
+    async fn next_batch(&mut self) -> Result<Option<BufferedBatch>> {
+        self.inner.next_batch().await
+    }
+
+    async fn ack(&mut self, seq: u64) -> Result<()> {
+        self.inner.ack(seq).await?;
+        if seq == self.last_seq
+            && let Some(shutdown) = self.shutdown.take()
+        {
+            let _ = shutdown.send(());
+        }
+        Ok(())
+    }
+}
+
+async fn run_until_acked(
+    runner: IngestRunner,
+    source: BufferSource,
+    last_seq: u64,
+) -> Result<IngestReport> {
+    let (mut source, shutdown) = ShutdownAfterAck::new(source, last_seq);
+    let result = runner
+        .run(&mut source, async move {
+            let _ = shutdown.await;
+        })
+        .await;
+    let _ = source.into_inner().close().await;
+    result
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -260,4 +359,171 @@ async fn streaming_ingest_recovers_merges_and_fences() {
     );
     let _ = first_source.close().await;
     second_source.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_recovers_after_fenced_consumer_late_commit_invalid() {
+    let (_index_dir, index) = new_index().await;
+    let (_buffer_dir, buffer_config) = buffer_with(&["a", "b"]).await;
+
+    let c1_pause = Pause::new();
+    let c1_runner = IngestRunner::new(
+        &index,
+        writer_config(Some(Failpoint::pause(Step::BeforeCommit, c1_pause.clone()))),
+        ingest_config(),
+    );
+    assert_eq!(c1_runner.resume_from().await.unwrap(), 0);
+    let mut c1_source = BufferSource::open(buffer_config.clone(), 0).await.unwrap();
+    let c1_task = tokio::spawn(async move {
+        let result = c1_runner
+            .run(&mut c1_source, std::future::pending::<()>())
+            .await;
+        let _ = c1_source.close().await;
+        result
+    });
+    wait_pause(&c1_pause, "c1 before commit").await;
+
+    // c2 takes over the buffer consumer, fencing c1, and pauses before checking the head.
+    let c2_pause = Pause::new();
+    let c2_runner = IngestRunner::new(
+        &index,
+        writer_config(Some(Failpoint::pause(Step::Plan, c2_pause.clone()))),
+        ingest_config(),
+    );
+    assert_eq!(c2_runner.resume_from().await.unwrap(), 0);
+    let c2_source = BufferSource::open(buffer_config.clone(), 0).await.unwrap();
+    let c2_task = tokio::spawn(run_until_acked(c2_runner, c2_source, 1));
+    wait_pause(&c2_pause, "c2 plan").await;
+
+    // Fenced c1 still wins the commit for batch 1, then fails its ack.
+    c1_pause.resume();
+    let c1_result = task_result(c1_task, "c1 run").await;
+    assert!(
+        matches!(c1_result, Err(Error::Fenced)),
+        "expected c1 to fail at ack with Fenced, got {c1_result:?}"
+    );
+    assert_eq!(last_batch_id(&index).await, Some(1));
+
+    // c2 sees batch 1 already committed, acknowledges seq 0, and continues with seq 1.
+    c2_pause.resume();
+    let report = task_result(c2_task, "c2 run").await.unwrap();
+    assert_eq!(report.batches, 2);
+    assert_eq!(report.last_batch_id, Some(2));
+    assert_eq!(last_batch_id(&index).await, Some(2));
+
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 2);
+    for id in ["a", "b"] {
+        assert!(docs.contains_key(id), "missing doc {id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_recovers_after_fenced_consumer_late_commit_lost_race() {
+    let (_index_dir, index) = new_index().await;
+    let (_buffer_dir, buffer_config) = buffer_with(&["a", "b"]).await;
+
+    let c1_pause = Pause::new();
+    let c1_runner = IngestRunner::new(
+        &index,
+        writer_config(Some(Failpoint::pause(Step::BeforeCommit, c1_pause.clone()))),
+        ingest_config(),
+    );
+    let mut c1_source = BufferSource::open(buffer_config.clone(), 0).await.unwrap();
+    let c1_task = tokio::spawn(async move {
+        let result = c1_runner
+            .run(&mut c1_source, std::future::pending::<()>())
+            .await;
+        let _ = c1_source.close().await;
+        result
+    });
+    wait_pause(&c1_pause, "c1 before commit").await;
+
+    // c2 passes the head check and pauses before its own commit attempt.
+    let c2_pause = Pause::new();
+    let c2_runner = IngestRunner::new(
+        &index,
+        writer_config(Some(Failpoint::pause(Step::BeforeCommit, c2_pause.clone()))),
+        ingest_config(),
+    );
+    let c2_source = BufferSource::open(buffer_config.clone(), 0).await.unwrap();
+    let c2_task = tokio::spawn(run_until_acked(c2_runner, c2_source, 1));
+    wait_pause(&c2_pause, "c2 before commit").await;
+
+    // Fenced c1 commits batch 1 first, so c2 conflicts and retries into LostRace.
+    c1_pause.resume();
+    let c1_result = task_result(c1_task, "c1 run").await;
+    assert!(
+        matches!(c1_result, Err(Error::Fenced)),
+        "expected c1 to fail at ack with Fenced, got {c1_result:?}"
+    );
+    assert_eq!(last_batch_id(&index).await, Some(1));
+
+    // c2 recovers from LostRace, acknowledges seq 0, and continues with seq 1.
+    c2_pause.resume();
+    let report = task_result(c2_task, "c2 run").await.unwrap();
+    assert_eq!(report.batches, 2);
+    assert_eq!(report.last_batch_id, Some(2));
+    assert_eq!(last_batch_id(&index).await, Some(2));
+
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 2);
+    for id in ["a", "b"] {
+        assert!(docs.contains_key(id), "missing doc {id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_managed_guard_rejects_direct_load_unless_forced() {
+    let (_index_dir, index) = new_index().await;
+    let (_buffer_dir, buffer_config) = buffer_with(&["a", "b"]).await;
+
+    // The runner marks the index managed, then commits both buffered batches.
+    let runner = IngestRunner::new(&index, writer_config(None), ingest_config());
+    let source = BufferSource::open(buffer_config, 0).await.unwrap();
+    let report = run_until_acked(runner, source, 1).await.unwrap();
+    assert_eq!(report.batches, 2);
+    assert_eq!(report.last_batch_id, Some(2));
+    assert_eq!(
+        property(&index, INGEST_MANAGED).await.as_deref(),
+        Some("true")
+    );
+    assert_eq!(last_batch_id(&index).await, Some(2));
+
+    // A direct load of the next batch id is refused while `spock ingest` manages the index.
+    let writer = Writer::new(&index, writer_config(None));
+    let error = writer
+        .load_reader(Cursor::new(payload("c")), 3)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Invalid(message)
+                if message.contains("spock ingest") && message.contains("--force")
+        ),
+        "expected managed guard error, got {error:?}"
+    );
+    assert_eq!(last_batch_id(&index).await, Some(2));
+
+    // `--force` overrides the managed guard and advances the batch id.
+    let forced = Writer::new(
+        &index,
+        WriterConfig {
+            force: true,
+            ..writer_config(None)
+        },
+    );
+    let report = forced
+        .load_reader(Cursor::new(payload("c")), 3)
+        .await
+        .unwrap();
+    assert_eq!(report.batch_id, 3);
+    assert_eq!(last_batch_id(&index).await, Some(3));
+
+    let docs = state(&index).await;
+    assert_eq!(docs.len(), 3);
+    for id in ["a", "b", "c"] {
+        assert!(docs.contains_key(id), "missing doc {id}");
+    }
 }

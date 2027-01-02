@@ -203,6 +203,10 @@ async fn following_switches_views_and_in_flight_requests_finish_on_the_old_one()
 
     // A new segment of matching docs.
     let late = write_segment(&f.index, (0..80).map(|i| doc("late", i)).collect()).await;
+    // Baseline before publishing the snapshot: the follower can refresh as soon as the append
+    // commits, so a baseline taken after the append returns could miss the switch. The append
+    // reads metadata with whole GETs and makes no range GET, so its range count is unchanged.
+    let before_publish = counts(store);
     SnapshotBuilder::new(&f.catalog, &f.index)
         .await
         .unwrap()
@@ -210,7 +214,6 @@ async fn following_switches_views_and_in_flight_requests_finish_on_the_old_one()
         .await
         .unwrap();
     let committed = Instant::now();
-    let committed_counts = counts(store);
 
     let switched = loop {
         let v = reader.view();
@@ -224,7 +227,7 @@ async fn following_switches_views_and_in_flight_requests_finish_on_the_old_one()
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     let took = committed.elapsed();
-    let switch = counts(store).since(&committed_counts);
+    let switch = counts(store).since(&before_publish);
     println!("switch took {took:?}: {}", describe(&switch));
     assert!(
         took <= Duration::from_millis(1_000 + 1_000),
@@ -280,12 +283,6 @@ async fn a_failed_refresh_keeps_the_old_view() {
     reader.follow();
     let snapshot = reader.view().snapshot_id();
     let late = write_segment(&f.index, vec![doc("late", 1)]).await;
-    SnapshotBuilder::new(&f.catalog, &f.index)
-        .await
-        .unwrap()
-        .append(vec![late.file.clone()], &batch(2))
-        .await
-        .unwrap();
     std::fs::remove_file(
         f.dir.path().join(
             late.file
@@ -295,6 +292,12 @@ async fn a_failed_refresh_keeps_the_old_view() {
         ),
     )
     .unwrap();
+    SnapshotBuilder::new(&f.catalog, &f.index)
+        .await
+        .unwrap()
+        .append(vec![late.file.clone()], &batch(2))
+        .await
+        .unwrap();
     let start = Instant::now();
     while reader.last_error().is_none() {
         assert!(

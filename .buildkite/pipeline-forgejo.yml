@@ -3,6 +3,8 @@ agents:
 
 env:
   CARGO_TARGET_DIR: "/var/lib/buildkite-agent/cargo-target/spock"
+  # Keep test temp files off the small /tmp tmpfs; /var/tmp is on the root disk.
+  TMPDIR: "/var/tmp"
 
 steps:
   - label: ":rust: lint"

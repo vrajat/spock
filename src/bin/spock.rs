@@ -99,7 +99,8 @@ enum Command {
         /// The batch id; it must be greater than the index's last one.
         #[arg(long)]
         batch_id: u64,
-        /// Accept a batch id that is not greater than the last one.
+        /// Accept a batch id that is not greater than the last one, and override the
+        /// ingest-managed guard set by `spock ingest`.
         #[arg(long)]
         force: bool,
         /// Append immutable documents; IDs must be unique across batches and deletes are rejected.
@@ -259,6 +260,9 @@ enum Command {
     /// Must be the only writer advancing batch ids on the index while it runs: it resumes
     /// from `spock.last-batch-id` and assumes buffer sequence `seq` commits as batch id
     /// `seq + 1`.
+    ///
+    /// A run marks the index with `spock.ingest-managed`; direct `spock load` writes to a
+    /// managed index require `--force`.
     ///
     /// An S3 buffer endpoint uses opendata-common's object_store environment: set
     /// AWS_ENDPOINT_URL (or AWS_ENDPOINT), AWS_ALLOW_HTTP=true, AWS_ACCESS_KEY_ID and
