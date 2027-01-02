@@ -4293,6 +4293,7 @@ dependencies = [
  "iceberg",
  "libc",
  "mixtrics",
+ "object_store",
  "opendal",
  "opendal-http-transport-reqwest",
  "opendata-buffer",

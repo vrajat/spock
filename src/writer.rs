@@ -3,6 +3,9 @@
 //!
 //! Readers see the batch only when the root CAS succeeds; files of a failed run are orphans.
 
+#[cfg(feature = "ingest")]
+pub mod ingest;
+
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -28,6 +31,17 @@ use crate::ingest::plan::{OpKind, Plan};
 use crate::table::settle::settle;
 use crate::table::snapshot::{Batch, LAST_BATCH_ID, SnapshotBuilder, live_segments_at_counted};
 use crate::{Error, Result};
+
+/// The last committed batch id stored on `table`, or `None` when none has been recorded.
+pub(crate) fn last_batch_id(table: &Table) -> Result<Option<u64>> {
+    let Some(value) = table.metadata().properties().get(LAST_BATCH_ID) else {
+        return Ok(None);
+    };
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| Error::Invalid(format!("{LAST_BATCH_ID} is {value:?}")))
+}
 
 /// Smallest `heap_mib` the segment build accepts.
 pub const MIN_HEAP_MIB: usize = 46;
@@ -591,12 +605,9 @@ impl Writer {
     /// Refuses a batch id that is not greater than the head's, unless forced: `Invalid` the
     /// first time, `LostRace` after a conflict.
     fn check_batch_id(&self, table: &Table, batch_id: u64, first: bool) -> Result<()> {
-        let Some(last) = table.metadata().properties().get(LAST_BATCH_ID) else {
+        let Some(last) = last_batch_id(table)? else {
             return Ok(());
         };
-        let last: u64 = last
-            .parse()
-            .map_err(|_| Error::Invalid(format!("{LAST_BATCH_ID} is {last:?}")))?;
         if batch_id > last || self.config.force {
             Ok(())
         } else if first {

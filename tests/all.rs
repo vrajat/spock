@@ -20,6 +20,9 @@ mod expire;
 #[cfg(feature = "server")]
 #[path = "all/grafana.rs"]
 mod grafana;
+#[cfg(feature = "ingest")]
+#[path = "all/ingest.rs"]
+mod ingest;
 #[path = "all/merge.rs"]
 mod merge;
 #[path = "all/merge_memory.rs"]

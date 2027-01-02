@@ -16,6 +16,8 @@ use spock::format::analysis::{AnalysisReport, AnalysisSource, AnalysisStage, Ana
 use spock::format::schema::Attr;
 use spock::format::schema::PartitionGranularity;
 use spock::format::synonyms::SynonymConfig;
+#[cfg(feature = "ingest")]
+use spock::ingest::buffer::{BufferConfig, BufferSource, BufferStore};
 use spock::maintainer::{
     ExpireConfig, GcConfig, IndexInfo, MergeConfig, MergeMode, Merger, expire, gc,
     info as index_info, inspect_index,
@@ -23,6 +25,8 @@ use spock::maintainer::{
 use spock::query::opensearch::{OsError, Request as DslRequest};
 use spock::query::search::{Filter, Hit, SearchRequest};
 use spock::reader::{Reader, ReaderConfig};
+#[cfg(feature = "ingest")]
+use spock::writer::ingest::{IngestConfig, IngestRunner};
 use spock::writer::{Writer, WriterConfig};
 use spock::{Error, Result};
 
@@ -218,6 +222,42 @@ enum Command {
         /// Largest accepted `_msearch` item count (header/body pairs); more return a 400 error.
         #[arg(long, default_value_t = spock::server::DEFAULT_MAX_MSEARCH_ITEMS)]
         max_msearch_items: usize,
+    },
+    /// Consume buffered batches and load them into the index until interrupted.
+    ///
+    /// Must be the only writer advancing batch ids on the index while it runs: it resumes
+    /// from `spock.last-batch-id` and assumes buffer sequence `seq` commits as batch id
+    /// `seq + 1`.
+    ///
+    /// An S3 buffer endpoint uses opendata-common's object_store environment: set
+    /// AWS_ENDPOINT_URL (or AWS_ENDPOINT), AWS_ALLOW_HTTP=true, AWS_ACCESS_KEY_ID and
+    /// AWS_SECRET_ACCESS_KEY for a custom endpoint.
+    #[cfg(feature = "ingest")]
+    Ingest {
+        /// Local directory of the buffer store; conflicts with the S3 buffer options.
+        #[arg(long, conflicts_with_all = ["buffer_bucket", "buffer_region"])]
+        buffer_dir: Option<PathBuf>,
+        /// S3 bucket of the buffer store (requires --buffer-region).
+        #[arg(long, requires = "buffer_region")]
+        buffer_bucket: Option<String>,
+        /// S3 region of the buffer store (requires --buffer-bucket).
+        #[arg(long, requires = "buffer_bucket")]
+        buffer_region: Option<String>,
+        /// Path prefix for buffered batch payloads.
+        #[arg(long, default_value = "ingest")]
+        buffer_prefix: String,
+        /// Path of the buffer queue manifest; defaults to `<buffer-prefix>/manifest`.
+        #[arg(long)]
+        buffer_manifest: Option<String>,
+        /// Append immutable documents; IDs must be unique across batches and deletes are rejected.
+        #[arg(long)]
+        append_only: bool,
+        /// Milliseconds between polls when the buffer has no batch.
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+        /// Tantivy heap of the segment build in MiB.
+        #[arg(long)]
+        heap_mib: Option<usize>,
     },
 }
 
@@ -603,6 +643,81 @@ async fn run(cli: Cli) -> std::result::Result<(), Failure> {
             let cache = config.reader.cache.clone();
             let served = spock::server::serve(namespace, config, listener, stop).await;
             served.and(cache.close().await)?;
+        }
+        #[cfg(feature = "ingest")]
+        Command::Ingest {
+            buffer_dir,
+            buffer_bucket,
+            buffer_region,
+            buffer_prefix,
+            buffer_manifest,
+            append_only,
+            poll_ms,
+            heap_mib,
+        } => {
+            let store = match (buffer_dir, buffer_bucket, buffer_region) {
+                (Some(dir), None, None) => BufferStore::Local(dir.to_string_lossy().into_owned()),
+                (None, Some(bucket), Some(region)) => BufferStore::S3 { region, bucket },
+                _ => {
+                    return Err(Error::Invalid(
+                        "give --buffer-dir, or both --buffer-bucket and --buffer-region".into(),
+                    )
+                    .into());
+                }
+            };
+            let manifest_path = buffer_manifest
+                .unwrap_or_else(|| format!("{}/manifest", buffer_prefix.trim_end_matches('/')));
+            let config = BufferConfig {
+                store,
+                data_path_prefix: buffer_prefix,
+                manifest_path,
+            };
+            let mut writer_config = WriterConfig {
+                append_only,
+                ..WriterConfig::default()
+            };
+            if let Some(h) = heap_mib {
+                writer_config.heap_mib = h;
+            }
+            let runner = IngestRunner::new(
+                &a.index()?,
+                writer_config,
+                IngestConfig {
+                    poll_interval: Duration::from_millis(poll_ms),
+                },
+            );
+            let resume_from = runner.resume_from().await?;
+            let mut source = BufferSource::open(config, resume_from).await?;
+            let stop = async {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let term = async {
+                    match term.as_mut() {
+                        Some(t) => {
+                            t.recv().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    () = term => {}
+                }
+            };
+            let outcome = runner.run(&mut source, stop).await;
+            let closed = source.close().await;
+            let report = match outcome {
+                Ok(report) => {
+                    closed?;
+                    report
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let value = json!({"batches": report.batches, "last_batch_id": report.last_batch_id});
+            print_value(json, &value, |_| match report.last_batch_id {
+                Some(last) => format!("ingested {} batches, last batch {}", report.batches, last),
+                None => format!("ingested {} batches", report.batches),
+            });
         }
         Command::Info => {
             let info = index_info(&a.index()?).await?;

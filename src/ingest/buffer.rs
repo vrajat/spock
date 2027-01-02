@@ -4,12 +4,20 @@
 //! [`BatchSink`] and [`BatchSource`] traits. Buffer errors become crate [`Error`] values so
 //! callers never depend on `opendata-buffer` types.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::storage::config::{AwsObjectStoreConfig, LocalObjectStoreConfig};
+use futures::stream::BoxStream;
+use object_store::local::LocalFileSystem;
+use object_store::path::Path as StorePath;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use tokio::sync::Mutex;
 
 use super::{BatchSink, BatchSource, BufferedBatch};
@@ -90,6 +98,122 @@ impl BufferStore {
     }
 }
 
+/// Local store wrapper adding best-effort conditional updates for tests and development.
+///
+/// `object_store`'s local filesystem does not implement `PutMode::Update`, which the buffer
+/// queue uses for every manifest write after creation. This wrapper checks the current
+/// version against the expected e_tag and then overwrites. Its mutex serializes writes
+/// within one `LocalStore` instance, and each `open` creates its own instance, so the check
+/// and write are not atomic across instances or processes. The e_tag comparison rejects
+/// a stale update, and a local buffer is intended for a single writer process.
+struct LocalStore {
+    inner: LocalFileSystem,
+    lock: Mutex<()>,
+}
+
+impl LocalStore {
+    async fn new(path: &str) -> Result<Self> {
+        tokio::fs::create_dir_all(path).await?;
+        let inner = LocalFileSystem::new_with_prefix(path)
+            .map_err(|e| Error::Buffer(format!("local buffer store {path:?}: {e}")))?;
+        Ok(Self {
+            inner,
+            lock: Mutex::new(()),
+        })
+    }
+}
+
+impl fmt::Display for LocalStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl fmt::Debug for LocalStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LocalStore {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let version = match &opts.mode {
+            PutMode::Update(version) => version.clone(),
+            _ => return self.inner.put_opts(location, payload, opts).await,
+        };
+        let _guard = self.lock.lock().await;
+        let current = self.inner.head(location).await?;
+        if current.e_tag != version.e_tag || current.version != version.version {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "local object version changed".into(),
+            });
+        }
+        self.inner
+            .put_opts(
+                location,
+                payload,
+                PutOptions {
+                    mode: PutMode::Overwrite,
+                    ..opts
+                },
+            )
+            .await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &StorePath) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &StorePath, to: &StorePath) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
 /// A [`BatchSink`] that stores each batch as one buffer batch.
 pub struct BufferSink {
     producer: buffer::Producer,
@@ -99,10 +223,17 @@ pub struct BufferSink {
 impl BufferSink {
     /// Open a producer for `config`.
     pub async fn open(config: BufferConfig) -> Result<Self> {
-        let producer = buffer::Producer::new(
-            config.producer_config(),
-            Arc::new(common::clock::SystemClock),
-        )
+        let producer = match &config.store {
+            BufferStore::Local(path) => buffer::Producer::with_object_store(
+                config.producer_config(),
+                Arc::new(LocalStore::new(path).await?),
+                Arc::new(common::clock::SystemClock),
+            ),
+            _ => buffer::Producer::new(
+                config.producer_config(),
+                Arc::new(common::clock::SystemClock),
+            ),
+        }
         .map_err(map_error)?;
         Ok(Self {
             producer,
@@ -148,10 +279,21 @@ impl BufferSource {
     ///
     /// Opening a consumer fences any earlier consumer of the same manifest.
     pub async fn open(config: BufferConfig, resume_from: u64) -> Result<Self> {
-        let consumer =
-            buffer::Consumer::new(config.consumer_config(), last_acked_before(resume_from))
+        let consumer = match &config.store {
+            BufferStore::Local(path) => {
+                buffer::Consumer::with_object_store(
+                    config.consumer_config(),
+                    Arc::new(LocalStore::new(path).await?),
+                    last_acked_before(resume_from),
+                )
                 .await
-                .map_err(map_error)?;
+            }
+            _ => {
+                buffer::Consumer::new(config.consumer_config(), last_acked_before(resume_from))
+                    .await
+            }
+        }
+        .map_err(map_error)?;
         Ok(Self { consumer })
     }
 
