@@ -35,11 +35,13 @@ PY
       "$status_url"
 }
 
+completed=0
+
 finish() {
   local result=$?
-  trap - EXIT
+  trap - EXIT TERM INT HUP
   local state=failure
-  if (( result == 0 )); then
+  if (( result == 0 && completed == 1 )); then
     state=success
   fi
   if ! report_status "$state"; then
@@ -49,6 +51,9 @@ finish() {
 }
 
 trap finish EXIT
+trap 'completed=0; exit 143' TERM
+trap 'completed=0; exit 130' INT
+trap 'completed=0; exit 129' HUP
 if ! report_status pending; then
   echo "Could not set the Forgejo commit status to pending; continuing CI" >&2
 fi
@@ -66,3 +71,5 @@ if [[ "$(buildkite-agent step get outcome --step lint)" != passed ]]; then
   echo "Spock CI lint step did not pass" >&2
   exit 1
 fi
+
+completed=1
