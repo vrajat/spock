@@ -46,11 +46,13 @@ def message(grid, y, label, *, reply=False):
 
 
 def architecture():
-    grid = Grid(24, "one index: a writer, storage, and readers")
-    grid.panel(2, 2, 19, ("short-lived job",), "batch writer")
-    grid.arrow((11, 5), (11, 7))
-    grid.text(13, 5, "PUT segment, delete, and metadata files,")
-    grid.text(13, 6, "then swap root.json")
+    grid = Grid(24, "one index: collectors, writer, storage, and readers")
+    grid.panel(2, 2, 23, ("POST /_bulk -> buffer",), "collectors")
+    grid.arrow((25, 3.5), (27.7, 3.5))
+    grid.panel(29, 2, 29, ("spock ingest / spock load",), "writer")
+    grid.arrow((43, 5), (43, 7))
+    grid.text(41, 5, "PUT segment, delete, and metadata,", align="r")
+    grid.text(41, 6, "then swap root.json", align="r")
     grid.box(2, 9, 56, 6, "object storage: one Iceberg table per index")
     grid.panel(4, 11, 13, ("pointer",), "root.json", state="active")
     grid.panel(19, 11, 17, ("and manifests",), "metadata")
@@ -64,14 +66,14 @@ def architecture():
 
 
 def ingestion():
-    grid = Grid(9, "from batch file to searchable")
+    grid = Grid(9, "from log stream to searchable")
     chain(grid, 2, (
-        (10, ("file", "ready"), "batch", "plain"),
-        (12, ("builds a", "segment"), "writer", "plain"),
+        (11, ("_bulk ->", "buffer"), "stream", "plain"),
+        (14, ("builds a", "segment"), "spock ingest", "plain"),
         (13, ("swap", "root.json"), "commit", "active"),
-        (12, ("see the", "batch"), "readers", "plain"),
+        (9, ("see", "logs"), "readers", "plain"),
     ))
-    grid.text(21, 6, "seconds to minutes", align="c")
+    grid.text(24, 6, "seconds", align="c")
     grid.text(58, 6, "about 0.2 s later", align="r")
     grid.save("ingestion")
 

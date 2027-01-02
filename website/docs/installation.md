@@ -87,6 +87,6 @@ Choose the features for what you need:
 | `cargo build --release --features server` | CLI and the read-only `spock serve`; no `_bulk` ingest endpoints or `ingest` command, and no `ingest` dependencies |
 | `cargo build --release` | CLI only (`create`, `load`, `query`, `merge`, `expire`, `gc`, and so on) |
 
-The binaries are written to `target/release/`. The `server,ingest` build is the one used for the release tarballs and container image, and is required for the streaming write path in [Quickstart](quickstart.md#3-write-container-logs-to-spock).
+The binaries are written to `target/release/`. The `server,ingest` build is the one used for the release tarballs and container image, and is required for the streaming write path in [Quickstart](quickstart.md#3-running-the-streaming-pipeline-from-the-cli).
 
 For how batches commit and become visible to readers, see [Writes and commits](how-it-works/writes.md) and [Reads](how-it-works/reads.md).

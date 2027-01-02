@@ -1,0 +1,177 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spock-env
+data:
+  SPOCK_ROOT: "s3://my-bucket/indexes"
+  SPOCK_NAMESPACE: "prod"
+  AWS_REGION: "us-east-1"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spock-serve
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: spock-serve
+  template:
+    metadata:
+      labels:
+        app: spock-serve
+    spec:
+      containers:
+        - name: spock
+          image: ghcr.io/vrajat/spock:latest
+          envFrom:
+            - configMapRef:
+                name: spock-env
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:9200
+            - --cache-dir
+            - /var/cache/spock
+            - --cache-disk-mib
+            - "1024"
+            - --ingest-index
+            - k8s-logs
+            - --buffer-bucket
+            - my-buffer-bucket
+            - --buffer-region
+            - us-east-1
+          ports:
+            - containerPort: 9200
+              name: http
+          volumeMounts:
+            - name: cache
+              mountPath: /var/cache/spock
+      volumes:
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spock-serve
+spec:
+  selector:
+    app: spock-serve
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spock-ingest
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: spock-ingest
+  template:
+    metadata:
+      labels:
+        app: spock-ingest
+    spec:
+      containers:
+        - name: spock
+          image: ghcr.io/vrajat/spock:latest
+          envFrom:
+            - configMapRef:
+                name: spock-env
+          args:
+            - ingest
+            - --index
+            - k8s-logs
+            - --buffer-bucket
+            - my-buffer-bucket
+            - --buffer-region
+            - us-east-1
+            - --poll-ms
+            - "500"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vector-k8s-config
+data:
+  vector.yaml: |
+    sources:
+      kubernetes_logs:
+        type: kubernetes_logs
+
+    transforms:
+      spock_shape:
+        type: remap
+        inputs:
+          - kubernetes_logs
+        source: |
+          doc = {
+            "_id": uuid_v4(),
+            "title": string(.kubernetes.container_name) ?? "pod",
+            "body": string(.message) ?? "",
+            "@timestamp": to_unix_timestamp(parse_timestamp!(.timestamp, "%+"), unit: "milliseconds"),
+            "namespace": string(.kubernetes.pod_namespace) ?? "",
+            "pod": string(.kubernetes.pod_name) ?? "",
+            "container": string(.kubernetes.container_name) ?? "",
+            "node": string(.kubernetes.pod_node_name) ?? ""
+          }
+          . = doc
+
+    sinks:
+      spock:
+        type: elasticsearch
+        inputs:
+          - spock_shape
+        endpoints:
+          - http://spock-serve:9200
+        mode: bulk
+        bulk:
+          index: k8s-logs
+        id_key: _id
+        api_version: v8
+        batch:
+          timeout_secs: 2
+          max_events: 500
+        encoding:
+          except_fields:
+            - _id
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vector-logs
+spec:
+  selector:
+    matchLabels:
+      app: vector-logs
+  template:
+    metadata:
+      labels:
+        app: vector-logs
+    spec:
+      containers:
+        - name: vector
+          image: timberio/vector:latest-alpine
+          args: ["--config", "/etc/vector/vector.yaml"]
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: config
+              mountPath: /etc/vector/vector.yaml
+              subPath: vector.yaml
+              readOnly: true
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: config
+          configMap:
+            name: vector-k8s-config

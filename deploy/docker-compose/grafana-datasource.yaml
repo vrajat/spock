@@ -1,0 +1,15 @@
+apiVersion: 1
+
+datasources:
+  - name: Spock Docker Logs
+    uid: spock-docker-logs
+    type: grafana-opensearch-datasource
+    access: proxy
+    url: http://spock-serve:9200
+    isDefault: true
+    jsonData:
+      database: docker-logs
+      flavor: opensearch
+      version: "0.1.0"
+      timeField: "@timestamp"
+      logMessageField: body
