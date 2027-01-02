@@ -1,7 +1,7 @@
 [project]
 site_name = "spock"
 site_url = "https://spock.vrajat.com"
-site_description = "A proof of concept that explores the cost of serving a slow-changing search index: full-text search where each index is one Apache Iceberg table of Tantivy segments on S3."
+site_description = "Stateless full-text and log search on object storage: each index is an Apache Iceberg v3 table of Tantivy segments on S3, with an OpenSearch-compatible API."
 docs_dir = "docs"
 site_dir = "site"
 repo_url = "https://github.com/vrajat/spock"
@@ -10,10 +10,8 @@ extra_css = ["stylesheets/site.css", "stylesheets/extra.css"]
 extra_javascript = ["javascripts/cost-calculator.js"]
 nav = [
   {"Home" = "index.md"},
-  {"What it costs to serve" = "cost.md"},
-  {"Do reads scale?" = "scale.md"},
-  {"Quickstart" = "quickstart.md"},
   {"Installation" = "installation.md"},
+  {"Quickstart" = "quickstart.md"},
   {"Architecture" = [
     {"Overview" = "architecture.md"},
     {"Storage layout" = "how-it-works/layout.md"},
@@ -22,8 +20,10 @@ nav = [
     {"Cache" = "how-it-works/cache.md"},
     {"Maintenance" = "how-it-works/maintenance.md"},
   ]},
-  {"Benchmarks" = [
+  {"Benchmarks & Cost" = [
     "benchmarks/index.md",
+    {"What it costs to serve" = "cost.md"},
+    {"Do reads scale?" = "scale.md"},
     {"Reads" = "benchmarks/reads.md"},
     {"Writes" = "benchmarks/writes.md"},
     {"Segment cache" = "benchmarks/segment-cache.md"},

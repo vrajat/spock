@@ -1,6 +1,6 @@
 # What could be better
 
-The POC stops at the benchmarks. The measurements point to a few changes that would make serving cheaper and keep it cheap as batches pile up. Retries are built. The rest are not. Each one is a common practice in search engines or in Iceberg, and each estimate below comes from the W1M numbers on S3.
+The W1M benchmarks pointed to a set of improvements that keep serving cheap as batches pile up. Retries, hour/day timestamp partitioning, timestamp-range pruning, and per-partition logarithmic compaction (`spock merge`) are now built; the remaining items are listed below with estimates from the W1M numbers on S3.
 
 | Change | Problem it addresses | Who does this today | Expected effect |
 |---|---|---|---|
@@ -33,7 +33,7 @@ Most of the changes below either keep the segment count small or let a query ski
 
 **Problem.** One batch makes one segment. With a batch every 15 minutes and no merging, the index gains 96 segments a day, and a cold query costs more than 20 times the $0.01 target. `spock merge` exists, but someone has to run it.
 
-**Change.** After each batch, merge small segments into larger ones in tiers: many small recent segments merge often, and the large segment is rewritten rarely.
+**Change.** `spock merge` now defaults to per-partition `LogMergePolicy` compaction on partitioned tables: small recent segments merge in logarithmic tiers while large segments stay untouched. What remains is automatic background or post-commit triggering so an operator does not have to schedule `spock merge` separately.
 
 **Prior art.** Lucene's TieredMergePolicy keeps the segment count roughly logarithmic in the index size. Quickwit's StableLogMergePolicy was designed for splits on object storage: small splits merge until they reach a target size, then are never touched again.
 
@@ -55,7 +55,7 @@ Most of the changes below either keep the segment count small or let a query ski
 
 **Problem.** Every query visits every segment, even when it filters on a field such as a date or a tenant.
 
-**Change.** Give the Iceberg table a partition spec on an attribute (for example, the day or the tenant), and record each segment's lower and upper bounds for attribute fields in its data-file entry. Planning then drops segments that cannot match a query's filter.
+**Change.** Iceberg hour/day timestamp partitioning and timestamp-range pruning (`plan_files()` for timestamp-sorted DSL queries) are now built. What remains is extending partitioning and bounds pruning to non-timestamp attributes (such as tenant or service) and stats-preserving pruning for BM25-scored queries.
 
 **Prior art.**
 

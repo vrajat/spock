@@ -7,21 +7,13 @@ This guide walks through setting up Spock to store Docker or Kubernetes containe
 
 ## Installation
 
-Use the [install script](installation.md#install-script) to get the prebuilt `spock` binary, or build from source with both the `server` and `ingest` features enabled so the streaming write path is available:
+Use the [install script](installation.md#install-script) to get the prebuilt `spock` binary (built with `server` and `ingest` features):
 
 ```sh
 curl -fsSL https://spock.vrajat.com/install.sh | sh
 ```
 
-Or build `spock` from source:
-
-```sh
-git clone https://github.com/vrajat/spock.git
-cd spock
-cargo build --release --features server,ingest
-```
-
-Both the installed binary and `target/release/spock` contain the CLI (`create`, `load`, `query`, `merge`, `expire`, `gc`), the HTTP server (`serve`, including the `_bulk` endpoints), and the ingest consumer (`ingest`). A `--features server` build has a read-only server and cannot accept `_bulk` or run `spock ingest`; a plain build has only the CLI. See [Installation](installation.md) for Docker, supported platforms, and feature combinations.
+See [Installation](installation.md) for Docker, supported platforms, and building from source (`--features server,ingest` vs `--features server`).
 
 ## 1. Create a logs index
 
